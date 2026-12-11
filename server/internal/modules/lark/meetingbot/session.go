@@ -348,21 +348,25 @@ func (sess *session) seekAudioPosition(atSec float64) {
 	sess.mu.Unlock()
 }
 
+func (sess *session) seedAudioPosition(atSec float64) {
+	if atSec <= 0 {
+		return
+	}
+	sess.mu.Lock()
+	if !sess.audioHasPos {
+		sess.audioSamples = int64(atSec*audioSampleRateHz + 0.5)
+	}
+	sess.mu.Unlock()
+}
+
 func (sess *session) audioPositionSec() float64 {
 	sess.mu.Lock()
-	hasPos := sess.audioHasPos
 	samples := sess.audioSamples
-	started := sess.startedAt
 	sess.mu.Unlock()
-	if hasPos {
-		return float64(samples) / audioSampleRateHz
+	if samples <= 0 {
+		return 0
 	}
-	if !started.IsZero() {
-		if d := sess.svc.clock().UTC().Sub(started).Seconds(); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return float64(samples) / audioSampleRateHz
 }
 
 func (sess *session) setAudioUplink(u *audioUplink) {
@@ -598,6 +602,9 @@ func (sess *session) requestEnd(reason string) {
 
 func (sess *session) openFeed(ctx context.Context, recordingID, attendance string) error {
 	cb := recordingwire.CaptureCallbacks{
+		OnReady: func(ready recordingwire.CaptureReady) {
+			sess.seedAudioPosition(ready.From)
+		},
 		OnStop: func() {
 			sess.requestEnd("owner_stop")
 		},
@@ -1031,7 +1038,11 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) (bool, []pendin
 
 func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwire.RecordingUpload {
 	if sess.clock != nil {
-		sess.clock.MaybeCalibrate(now, sess.captions)
+		if complete {
+			sess.clock.CalibrateFinal(now, sess.captions)
+		} else {
+			sess.clock.MaybeCalibrate(now, sess.captions)
+		}
 	}
 	segs := make([]kbwire.RecordingSegment, 0, len(sess.seedSegments)+len(sess.captions))
 	segs = append(segs, sess.seedSegments...)

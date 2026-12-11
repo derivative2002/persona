@@ -90,3 +90,36 @@ func TestCaptionClockMedianOffsetCalibration(t *testing.T) {
 		t.Fatalf("calibrated span = [%v, %v], want [12.5, 15.5]", s, e)
 	}
 }
+
+func TestCaptionClockArrivalTimeFinalCalibration(t *testing.T) {
+	joined := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	firstAudio := joined.Add(16 * time.Second)
+	clk := newCaptionClock(joined)
+	clk.SetAudioAnchor(firstAudio)
+
+	// Captions arrive without start/end timestamps ~35 s after Persona's hub lines in a short (< 5 min) meeting.
+	captions := []captionEntry{
+		{sentenceID: "s1", text: "Let us review the deployment timeline today.", seenAt: firstAudio.Add(40 * time.Second)},
+		{sentenceID: "s2", text: "Alice will verify the staging rollout tomorrow.", seenAt: firstAudio.Add(55 * time.Second)},
+		{sentenceID: "s3", text: "We should keep the default feature flag off.", seenAt: firstAudio.Add(70 * time.Second)},
+	}
+	clk.ObserveHubLine(recordingwire.CaptureLine{N: 1, Start: 5.0, End: 8.0, Text: "Let us review the deployment timeline today"})
+	clk.ObserveHubLine(recordingwire.CaptureLine{N: 2, Start: 20.0, End: 24.0, Text: "Alice will verify the staging rollout tomorrow."})
+	clk.ObserveHubLine(recordingwire.CaptureLine{N: 3, Start: 35.0, End: 39.0, Text: "We should keep the default feature flag off!"})
+
+	// MaybeCalibrate waits for calibrateFirstAfter (5m).
+	if clk.MaybeCalibrate(joined.Add(3*time.Minute), captions) {
+		t.Fatal("MaybeCalibrate should not run before calibrateFirstAfter")
+	}
+	// CalibrateFinal aligns arrival-time captions at wrap-up even in a 3-minute meeting.
+	if !clk.CalibrateFinal(joined.Add(3*time.Minute), captions) {
+		t.Fatal("expected CalibrateFinal to apply offset at wrap-up")
+	}
+	if math.Abs(clk.offsetSec-(-35.0)) > 0.01 {
+		t.Fatalf("offsetSec = %v, want ~-35.0", clk.offsetSec)
+	}
+	s, e := clk.CaptionSpan(0, 0, captions[0].seenAt)
+	if math.Abs(s-5.0) > 0.01 || math.Abs(e-5.0) > 0.01 {
+		t.Fatalf("calibrated arrival span = [%v, %v], want [5, 5]", s, e)
+	}
+}

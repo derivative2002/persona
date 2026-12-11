@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -607,28 +608,42 @@ func transcriptionShown(t *MeetingTranscription) any {
 }
 
 // TranscriptOfRecord is a recording's text of record: in device mode the upload's segments; in hub mode the hub's
-// sentences, and each upload segment the hub's sentences, taken together (their union), cover no more than half of,
-// in time order (the hub's first at the same start), with Source set (SourceHub, SourceDevice). The phone's text is
-// made on the device in the recording's language only, so in hub mode it fills only where the hub has none. Persona's
-// echo stays in it, marked (Echo: the hub's by the echo rule, the phone's as uploaded); what is built from the meeting
-// reads it through MeetingLines.
+// sentences, and each upload segment the hub's sentences, taken together (their union), cover no more than half of
+// and do not already duplicate by text within a nearby lag window (for example zero-length server captions delivered
+// tens of seconds after speech), in time order (the hub's first at the same start), with Source set (SourceHub,
+// SourceDevice). The phone's text is made on the device in the recording's language only, so in hub mode it fills
+// only where the hub has none. Persona's echo stays in it, marked (Echo: the hub's by the echo rule, the phone's as
+// uploaded); what is built from the meeting reads it through MeetingLines.
 func TranscriptOfRecord(hubMode bool, device, hub []kbwire.RecordingSegment) []kbwire.RecordingSegment {
 	if !hubMode {
 		return slices.Clone(device)
 	}
 	out := make([]kbwire.RecordingSegment, 0, len(hub)+len(device))
 	spans := make([][2]float64, 0, len(hub))
+	hubNorms := make([]normHubSegment, 0, len(hub))
 	for _, sg := range hub {
 		sg.Source = SourceHub
 		out = append(out, sg)
 		spans = append(spans, [2]float64{sg.Start, sg.End})
+		if runes := transcriptNormRunes(sg.Text); len(runes) > 0 {
+			hubNorms = append(hubNorms, normHubSegment{
+				start: sg.Start,
+				end:   sg.End,
+				runes: runes,
+				text:  string(runes),
+			})
+		}
 	}
 	union := UnionSpans(spans)
 	for _, sg := range device {
-		if CoveredByUnion(sg.Start, sg.End, union) <= 0.5 {
-			sg.Source = SourceDevice
-			out = append(out, sg)
+		if CoveredByUnion(sg.Start, sg.End, union) > 0.5 {
+			continue
 		}
+		if deviceSegmentDuplicatesHub(sg, hubNorms) {
+			continue
+		}
+		sg.Source = SourceDevice
+		out = append(out, sg)
 	}
 	slices.SortStableFunc(out, func(a, b kbwire.RecordingSegment) int {
 		switch {
@@ -639,5 +654,96 @@ func TranscriptOfRecord(hubMode bool, device, hub []kbwire.RecordingSegment) []k
 		}
 		return 0
 	})
+	return out
+}
+
+const (
+	// Caption delivery from meeting bots can lag hub ASR by ~20-45 s and arrive without per-utterance timestamps
+	// (start == end). Look back up to 60 s and forward 15 s when matching against nearby hub lines.
+	captionLagLookbackSec  = 60.0
+	captionLagLookaheadSec = 15.0
+	captionShortLagBackSec = 45.0
+	captionShortLagFwdSec  = 5.0
+	zeroLenDupContainment  = 0.6
+	timedDupContainment    = 0.75
+)
+
+type normHubSegment struct {
+	start, end float64
+	runes      []rune
+	text       string
+}
+
+func deviceSegmentDuplicatesHub(sg kbwire.RecordingSegment, hub []normHubSegment) bool {
+	if len(hub) == 0 {
+		return false
+	}
+	dev := transcriptNormRunes(sg.Text)
+	if len(dev) == 0 {
+		return false
+	}
+	zeroLen := sg.End <= sg.Start
+	if len(dev) < 4 {
+		if !zeroLen {
+			return false
+		}
+		want := string(dev)
+		winFrom, winTo := sg.Start-captionShortLagBackSec, sg.End+captionShortLagFwdSec
+		for _, h := range hub {
+			if h.end >= winFrom && h.start <= winTo && h.text == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !zeroLen && len(dev) < 8 {
+		return false
+	}
+	winFrom, winTo := sg.Start-captionLagLookbackSec, sg.End+captionLagLookaheadSec
+	hubBigrams := map[[2]rune]struct{}{}
+	for _, h := range hub {
+		if h.end < winFrom || h.start > winTo {
+			continue
+		}
+		for i := 1; i < len(h.runes); i++ {
+			hubBigrams[[2]rune{h.runes[i-1], h.runes[i]}] = struct{}{}
+		}
+	}
+	if len(hubBigrams) == 0 {
+		return false
+	}
+	devBigrams := map[[2]rune]struct{}{}
+	matched := 0
+	for i := 1; i < len(dev); i++ {
+		bg := [2]rune{dev[i-1], dev[i]}
+		if _, seen := devBigrams[bg]; seen {
+			continue
+		}
+		devBigrams[bg] = struct{}{}
+		if _, ok := hubBigrams[bg]; ok {
+			matched++
+		}
+	}
+	if len(devBigrams) == 0 {
+		return false
+	}
+	threshold := timedDupContainment
+	if zeroLen {
+		threshold = zeroLenDupContainment
+	}
+	return float64(matched)/float64(len(devBigrams)) >= threshold
+}
+
+func transcriptNormRunes(s string) []rune {
+	out := make([]rune, 0, len(s))
+	for _, r := range s {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
+		r = unicode.ToLower(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			out = append(out, r)
+		}
+	}
 	return out
 }

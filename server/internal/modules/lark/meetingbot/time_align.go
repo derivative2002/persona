@@ -148,6 +148,29 @@ func (c *captionClock) MaybeCalibrate(now time.Time, captions []captionEntry) bo
 	return c.calibrateNow(captions)
 }
 
+// CalibrateFinal runs calibration once at meeting wrap-up even for meetings shorter than
+// calibrateFirstAfter, so final caption uploads align with Persona's hub lines.
+func (c *captionClock) CalibrateFinal(now time.Time, captions []captionEntry) bool {
+	if len(c.hubLines) < minCalibrationMatches || len(captions) < minCalibrationMatches {
+		return false
+	}
+	if !c.lastCalibrated.IsZero() && now.Sub(c.lastCalibrated) < calibrateEvery {
+		return false
+	}
+	c.lastCalibrated = now
+	return c.calibrateNow(captions)
+}
+
+func (c *captionClock) rawStartForCalibration(cap captionEntry) (float64, bool) {
+	if raw, ok := c.RawSeconds(cap.startTimeMs); ok {
+		return raw, true
+	}
+	if anchor := c.anchor(); !anchor.IsZero() && !cap.seenAt.IsZero() {
+		return cap.seenAt.Sub(anchor).Seconds(), true
+	}
+	return 0, false
+}
+
 func (c *captionClock) calibrateNow(captions []captionEntry) bool {
 	if len(c.hubLines) < minCalibrationMatches || len(captions) < minCalibrationMatches {
 		return false
@@ -163,7 +186,7 @@ func (c *captionClock) calibrateNow(captions []captionEntry) bool {
 		if norm == "" {
 			continue
 		}
-		raw, ok := c.RawSeconds(cap.startTimeMs)
+		raw, ok := c.rawStartForCalibration(cap)
 		if !ok {
 			continue
 		}
