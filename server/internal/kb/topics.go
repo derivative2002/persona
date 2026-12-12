@@ -369,8 +369,9 @@ func (e *Engine) listTopics(has func([]string) bool) []Entry {
 // forgetTopicSources takes deleted sources out of the knowledge points: the forgotten chats, and the timelines of the
 // projects that lost lines to the forgetting (a point does not say which line it came from, so every point of such a
 // project's timeline loses it; the project's mark goes back to zero and what is left of its timeline is distilled
-// again). A point or candidate left with no source goes, and a topic left with neither is removed; its slug is
-// returned so its index row goes too. Callers hold neither topicMu nor metaMu.
+// again). A point or candidate left with no source goes, and a topic left with neither is removed, unless it is held as
+// a group (topic_organize_group.go), which stays with nothing in it; the slug of a topic removed is returned so its
+// index row goes too. Callers hold neither topicMu nor metaMu.
 func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(string, []string) error) ([]string, error) {
 	if len(chats) == 0 && len(projects) == 0 {
 		return nil, nil
@@ -410,6 +411,12 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 			continue
 		}
 		if len(f.Points) == 0 && len(f.Pending) == 0 {
+			if heldBy(&t.Tagging, groupField) != "" { // a group stays with nothing in it: topics sit under it (topic_organize_group.go)
+				if err := s.writeTopic(t, f, now); err != nil {
+					return removed, err
+				}
+				continue
+			}
 			if unindex != nil {
 				if err := unindex(KindTopic, []string{t.Slug}); err != nil {
 					return removed, err

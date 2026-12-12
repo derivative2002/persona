@@ -83,6 +83,9 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 	// The fingerprints: the tree for every edit, the points for an edit that moves them.
 	changed := map[string]bool{}
 	for _, ed := range b.Edits {
+		if ed.NewGroup != nil { // no topic yet: its slug, name and room are checked below, with the edits
+			continue
+		}
 		t, ok := s.Topic(ed.Topic)
 		if !ok || treeFingerprint(t) != ed.TreeFingerprint {
 			changed[ed.Topic] = true
@@ -115,16 +118,41 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 	call := organizeCall{writer: UserWriter, now: now}
 	all := s.Topics()
 	parents := TopicParents(all)
+	// The groups the batch makes come first, each checked as it would be made (a slug and a name nobody has now, room
+	// under the topic limit), so that a parent edit after it may name it.
+	groups, groupOps := map[string]*Topic{}, map[string]TopicOpResult{}
+	for _, ed := range b.Edits {
+		if ed.NewGroup != nil {
+			r, g := e.checkNewGroup(ed.Topic, *ed.NewGroup, all, call)
+			groupOps[ed.Topic] = r
+			if g != nil {
+				groups[ed.Topic] = g
+				all = append(all, g)
+			}
+		}
+	}
 	type step struct {
 		t      *Topic
 		f      topicFile
 		points []TopicPoint
 		to     *string
+		made   bool // a group of the batch: made before any parent is set
 	}
 	var steps []step
 	failed := false
 	for _, ed := range b.Edits {
 		t, _ := s.Topic(ed.Topic)
+		if ed.NewGroup != nil {
+			if t = groups[ed.Topic]; t == nil { // dropped: nothing is made, so nothing sits anywhere
+				res.Ops = append(res.Ops, groupOps[ed.Topic])
+				if ed.Parent != nil {
+					res.Ops = append(res.Ops, TopicOpResult{Topic: ed.Topic, Op: kbwire.TopicOpParent, Outcome: kbwire.TopicOpDropped,
+						Reason: kbwire.TopicOpNoChange, Detail: "the group was not made"})
+				}
+				failed = true
+				continue
+			}
+		}
 		f, err := s.topicFile(ed.Topic)
 		if err != nil {
 			return done(res, err, false)
@@ -133,11 +161,14 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 		if err := samePoints(f.Points, points); err != nil {
 			return done(res, err, false)
 		}
+		if ed.NewGroup != nil {
+			ops = append([]TopicOpResult{groupOps[ed.Topic]}, ops...)
+		}
 		var to *string
 		if ed.Parent != nil {
 			r, p := e.checkParent(t, *ed.Parent, parents, all, call)
-			if want := *ed.Parent; want != "" { // by slug only, and the same topic
-				if pt, ok := s.Topic(want); !ok || !ed.ParentCreated.IsZero() && !pt.Created.UTC().Equal(ed.ParentCreated) {
+			if want := *ed.Parent; want != "" { // by slug only, and the same topic (a group of this batch is made first)
+				if pt, ok := s.Topic(want); groups[want] == nil && (!ok || !ed.ParentCreated.IsZero() && !pt.Created.UTC().Equal(ed.ParentCreated)) {
 					detail := want
 					if ok {
 						detail += ": made again since"
@@ -159,7 +190,7 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 			failed = true
 		}
 		res.Ops = append(res.Ops, ops...)
-		steps = append(steps, step{t, f, points, to})
+		steps = append(steps, step{t, f, points, to, ed.NewGroup != nil})
 	}
 	if failed {
 		res.Stale = true
@@ -167,15 +198,29 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 		return done(res, nil, true)
 	}
 
-	// Recorded first (applying, with the whole plan), then every topic written, then marked applied.
+	// Recorded first (applying, with the whole plan), then every group made, then every topic written, then marked applied.
 	var plan []topicUndo
 	for _, st := range steps {
-		plan = append(plan, e.organizePlan(st.t, st.f, st.points, st.to, call))
+		u := e.organizePlan(st.t, st.f, st.points, st.to, call)
+		u.Group = st.made
+		plan = append(plan, u)
+	}
+	for i := range b.Edits { // a parent that is a group of this batch is the one made now: finishing a stop checks it
+		if p := b.Edits[i].Parent; p != nil && groups[*p] != nil {
+			b.Edits[i].ParentCreated = groups[*p].Created.UTC()
+		}
 	}
 	b.Inflight = &organizeInflight{Resume: kbwire.TopicBatchPending, Edits: len(b.Edits), Undo: len(b.Undo), Applier: b.Applier, Decided: b.Decided}
 	b.State, b.Decided, b.Applier, b.Undo = kbwire.TopicBatchApplying, now, UserWriter, append(b.Undo, plan...)
 	if err := s.writeOrganize(l, now); err != nil {
 		return res, err
+	}
+	for _, st := range steps { // the groups first: a parent may be one
+		if st.made {
+			if err := e.createGroup(st.t, call); err != nil {
+				return res, e.settleInflight(&l, id, now, err)
+			}
+		}
 	}
 	for _, st := range steps {
 		if err := e.writeOrganized(st.t, st.f, st.points, st.to, call); err != nil {
@@ -285,11 +330,18 @@ func (e *Engine) putBack(u topicUndo, index int, now time.Time) ([]TopicOpResult
 		return TopicOpResult{Topic: u.Topic, Op: op, Index: index, Outcome: kbwire.TopicOpSkipped, Reason: reason, Detail: detail}
 	}
 	t, ok := s.Topic(u.Topic)
+	if !ok && u.Group { // a stop in the group's making leaves a directory that is no topic yet
+		if err := e.dropHalfMadeGroup(u.Topic); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case !ok:
 		return []TopicOpResult{skip(kbwire.TopicOpTopic, kbwire.TopicOpChanged, "gone")}, nil
 	case !u.Created.IsZero() && !t.Created.UTC().Equal(u.Created):
 		return []TopicOpResult{skip(kbwire.TopicOpTopic, kbwire.TopicOpChanged, "made again since")}, nil
+	case u.Group: // made by the batch: taken away when it is empty still (topic_organize_group.go)
+		return e.putBackGroup(t, u, index)
 	}
 	var out []TopicOpResult
 	if len(u.Paths) > 0 {

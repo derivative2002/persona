@@ -75,10 +75,12 @@ type organizeInflight struct {
 }
 
 // topicUndo is what applying a batch changed on one topic, made at Created (a topic made again under the same slug is
-// another, and an undo leaves it).
+// another, and an undo leaves it). Group: the batch made the topic, as a group (topic_organize_group.go), which an
+// undo takes away when it is still empty.
 type topicUndo struct {
 	Topic   string        `json:"topic"`
 	Created time.Time     `json:"created,omitzero"`
+	Group   bool          `json:"group,omitempty"`
 	Parent  *parentChange `json:"parent,omitempty"`
 	Paths   []pathChange  `json:"paths,omitempty"`
 }
@@ -244,12 +246,25 @@ func (e *Engine) putBackInflight(b *organizeBatch, now time.Time) (gone bool, er
 // next try writes only what is still missing. Callers hold applyMu and topicMu.
 func (e *Engine) finishInflight(b *organizeBatch, now time.Time) error {
 	made := map[string]time.Time{}
+	groups := map[string]TopicGroup{}
 	for _, ed := range b.Edits {
 		made[ed.Topic] = ed.ParentCreated
+		if ed.NewGroup != nil {
+			groups[ed.Topic] = *ed.NewGroup
+		}
 	}
-	parents := TopicParents(e.Store.Topics())
 	call := organizeCall{writer: UserWriter, now: now}
 	var err error
+	for _, u := range b.inflightPlan() { // the groups first: a parent may be one
+		if u.Group {
+			left, ferr := e.finishGroup(u, groups[u.Topic], call)
+			for _, why := range left {
+				e.logf("organizing batch %s: %s", b.ID, why)
+			}
+			err = errors.Join(err, ferr)
+		}
+	}
+	parents := TopicParents(e.Store.Topics()) // with the groups in
 	for _, u := range b.inflightPlan() {
 		left, ferr := e.finishPart(u, made[u.Topic], parents, call)
 		for _, why := range left {

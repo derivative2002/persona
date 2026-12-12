@@ -1110,6 +1110,7 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
 
 | Field | Edit |
 | --- | --- |
+| `new_group` | `{name, note}`: the topic `id`, which is not there yet, made as a group: a topic with a name and one line and no points of its own, for other topics to sit under (below) |
 | `parent` | The topic to sit under, by slug (or name); `""` is the top level |
 | `move_points` | `[{ids, to}]`: points filed under a subtopic that exists or a new one; `to: []` is the topic itself |
 | `rename_path` | `[{path, name}]`: a subtopic's last level renamed; what is under it moves along (onto a sibling's name, the two join) |
@@ -1155,6 +1156,24 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   set); the pipeline writes only a free parent and holds nothing.
   The user's own `parent` (`PUT`, `kb_update`) takes over an extension's hold. Nobody holds a point's path: the points
   are the curation's.
+- **New groups**: `new_group` on a topic `id` that does not exist yet makes it as a group, a topic with no points of its own
+  for others to sit under. The call carries a `parent` if the group is to sit under a topic itself, and nothing that arranges
+  points; it carries no `expected_fingerprint`, there being no topic to read (one sent is answered in `ignored`). What stands
+  in for the fingerprint is that the slug and the name are free, and a call that checks them can be dropped with its reason:
+  a slug that is not a plain one, or no name or one over 40 characters (`bad_name`), a slug a topic or a directory has
+  (`slug_taken`), a name or slug that another topic has as its name, slug or alias, read as `findTopic` reads them
+  (`name_taken`, naming that topic), and a knowledge base of 150 topics already (`too_many_topics`): the limit the pipeline
+  stops opening topics at, which counts every topic on disk, one with no points too, so a group takes a place. A group
+  dropped takes its `parent` with it. The group is written, as every edit is, with its undo recorded first.
+  Whoever makes a group holds it as one (the user, for a confirmed batch): `locked_fields` names `group` and
+  `provenance.group.by` says who, in the topic's `meta` from `kb.get`; `unlock` does not take it. The hold keeps forgetting
+  sources from removing the group: a topic left with no points and no candidates is removed, and a group that the pipeline
+  once filed a candidate under would go with the last of them, leaving the topics under it with a parent that is gone.
+  A group that is held stays, with nothing in it. A topic with no points that never had any is left alone, as ever. The
+  topic list leaves a group out, and `?groups=1` adds it once a topic with points sits under it. `undo_batch` takes a
+  group away again when it is empty, no points, no candidates and no topic under it (the batch's own parents are put
+  back first, newest first), and names it when it is not (`skipped`, `not_empty`, with what it holds), leaving it and its
+  parent as they are.
 - **Pending for the user**: `pending: true` checks the edits and keeps them in a pending batch, nothing written (a
   knowledge base's first grouping, which the user sees before it lands); a writer keeps at most 50 waiting. The user
   answers with `kb.update` from the hub or an app (no extension) or `PUT /api/v1/kb/topics/<id>/organizing` with
@@ -1164,7 +1183,10 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   - every topic must still be the one the edits were made for, with the same parent and holder; one whose points the
     edits move must have the same points too. New points or a reworded one line do not stop a parent edit;
   - every edit must still apply, checked in order on the tree as the ones before it leave it, and a parent must be
-    the very topic the edit named: by its slug, not another topic that took the name, nor one made again under it;
+    the very topic the edit named: by its slug, not another topic that took the name, nor one made again under it. A
+    pending batch may make groups, and a call that joins it may name one as its `parent` (by slug or name; a dry run of
+    it knows the group too) before it exists. Confirming makes every group first, then sets the parents, and each group
+    must still have a free slug and name and room under the topic limit, or the batch turns stale and nothing is made;
   - otherwise nothing is written, the batch turns `stale` and the answer names what stopped it. A write that fails
     partway is put back and the batch waits again. A stop partway is finished instead: the user said yes, so the next
     organizing call writes what is missing where a topic is still as the confirmation found it, counts as written what
@@ -1188,6 +1210,15 @@ For example, an extension moves two points of a topic `greenhouse` into a new su
 ```json
 {"kind": "topics", "id": "greenhouse", "expected_fingerprint": "<fingerprint from kb.get>", "dry_run": true,
  "move_points": [{"ids": ["p5", "p6"], "to": ["Watering", "Drip lines"]}], "why": "split the large subtopic"}
+```
+
+Grouping flat topics for the user to confirm once: the group first, in a pending batch, then the topics that go under it:
+
+```json
+{"kind": "topics", "id": "workshop", "new_group": {"name": "Workshop", "note": "Tools and what is kept in the shed"},
+ "pending": true, "why": "first grouping"}
+{"kind": "topics", "id": "tools", "expected_fingerprint": "<fingerprint from kb.get>", "parent": "workshop",
+ "pending": true, "batch": "<batch from the first answer>"}
 ```
 
 ## Who uses it

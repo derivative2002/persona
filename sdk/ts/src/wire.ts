@@ -8882,13 +8882,26 @@ export interface KBTopicFold {
 }
 
 /**
+ * A topic made to hold other topics: a name and one line, no points of its own. The call that makes it names its slug
+ * as the topic.
+ */
+export interface KBTopicGroup {
+  /** At most 40 characters, and no other topic's name, slug or alias. */
+  name: string;
+  /** One line on what the group holds. */
+  note?: string;
+}
+
+/**
  * What became of one organizing edit.
  */
 export interface KBTopicOpResult {
   /** The topic the edit is of. */
   topic: string;
   op: KBTopicOpKind;
-  /** Its place in its list (0 for parent and merge_into); for an undo, the call of the batch it undoes. */
+  /**
+   * Its place in its list (0 for new_group, parent and merge_into); for an undo, the call of the batch it undoes.
+   */
   index: number;
   outcome: KBTopicOpOutcome;
   reason?: KBTopicOpReason;
@@ -8897,11 +8910,11 @@ export interface KBTopicOpResult {
 }
 
 /**
- * The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back) or topic (a
- * topic gone or made again).
+ * The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back), new_group (a
+ * group taken away again) or topic (a topic gone or made again).
  */
-export type KBTopicOpKind = "parent" | "move_points" | "rename_path" | "fold_path" | "merge_into" | "paths" | "topic";
-export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"];
+export type KBTopicOpKind = "new_group" | "parent" | "move_points" | "rename_path" | "fold_path" | "merge_into" | "paths" | "topic";
+export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["new_group", "parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"];
 
 /** A KBTopicOpKind this app does not know, kept as it came. */
 export interface UnknownKBTopicOpKind {
@@ -8942,8 +8955,8 @@ export function parseKBTopicOpOutcome(raw: string): KBTopicOpOutcome | UnknownKB
 /**
  * Why an organizing edit was dropped or skipped.
  */
-export type KBTopicOpReason = "point_not_found" | "path_not_found" | "bad_path" | "bad_name" | "no_change" | "parent_self" | "parent_cycle" | "parent_not_found" | "held" | "too_many_points" | "merge_self" | "merge_not_found" | "rejected" | "stale" | "changed";
-export const KBTOPIC_OP_REASONS: readonly KBTopicOpReason[] = ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle", "parent_not_found", "held", "too_many_points", "merge_self", "merge_not_found", "rejected", "stale", "changed"];
+export type KBTopicOpReason = "point_not_found" | "path_not_found" | "bad_path" | "bad_name" | "no_change" | "parent_self" | "parent_cycle" | "parent_not_found" | "held" | "too_many_points" | "merge_self" | "merge_not_found" | "rejected" | "stale" | "changed" | "name_taken" | "slug_taken" | "too_many_topics" | "not_empty";
+export const KBTOPIC_OP_REASONS: readonly KBTopicOpReason[] = ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle", "parent_not_found", "held", "too_many_points", "merge_self", "merge_not_found", "rejected", "stale", "changed", "name_taken", "slug_taken", "too_many_topics", "not_empty"];
 
 /** A KBTopicOpReason this app does not know, kept as it came. */
 export interface UnknownKBTopicOpReason {
@@ -9017,6 +9030,7 @@ export interface KBTopicBatchEdit {
   topic: string;
   /**
    * The topic itself, its parent and who holds it, when the edits were checked: a confirmation needs it unchanged.
+   * Empty for a new group, which is no topic yet: a confirmation checks that its slug and name are free still.
    */
   tree_fingerprint: string;
   /**
@@ -9025,6 +9039,8 @@ export interface KBTopicBatchEdit {
   points_fingerprint?: string;
   /** When the topic parent names was made: a confirmation sets the parent only under that same topic. */
   parent_created?: string;
+  /** The topic is made as a group (a confirmation makes it before any parent is set); absent when not. */
+  new_group?: KBTopicGroup;
   /** The parent set, empty for the top level; absent when none. */
   parent?: string;
   move_points?: KBTopicMove[];
@@ -9278,6 +9294,13 @@ export interface KBUpdateParams {
   evidence?: KBEvidence[];
   /** Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it. */
   unlock?: string[];
+  /**
+   * Topics, organizing: make the topic id (its slug, which must be free) as a group: a name and one line, no points
+   * of its own, for other topics to sit under. It takes parent, why, dry_run, pending and batch, and no
+   * expected_fingerprint (there is no topic to read yet); in a pending batch, a later call's parent may name the
+   * group.
+   */
+  new_group?: KBTopicGroup;
   /**
    * Topics, organizing: the slug of the topic to sit under, empty for the top level. Needs expected_fingerprint; a
    * topic changed since is stale and nothing is written.

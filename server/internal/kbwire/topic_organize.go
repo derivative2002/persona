@@ -30,9 +30,18 @@ type TopicFold struct {
 	Path []string `json:"path"`
 }
 
-// TopicEdits are one topic's organizing edits: Parent (the slug of the topic to sit under, "" for the top level), then
-// the subtopic edits, applied in this order: moves, renames, folds.
+// TopicGroup is a topic made to hold other topics: a name and one line, and no points of its own. The call that makes
+// it names its slug as the topic.
+type TopicGroup struct {
+	Name string `json:"name"`
+	Note string `json:"note,omitempty"`
+}
+
+// TopicEdits are one topic's organizing edits: NewGroup (makes the topic, which does not exist yet, as a group; the
+// only edit besides Parent that it takes), Parent (the slug of the topic to sit under, "" for the top level), then the
+// subtopic edits, applied in this order: moves, renames, folds.
 type TopicEdits struct {
+	NewGroup   *TopicGroup   `json:"new_group,omitempty"`
 	Parent     *string       `json:"parent,omitempty"`
 	MovePoints []TopicMove   `json:"move_points,omitempty"`
 	RenamePath []TopicRename `json:"rename_path,omitempty"`
@@ -41,7 +50,8 @@ type TopicEdits struct {
 
 // TopicOrganize is what kb.update adds for organizing a topic (topics only): the edits, and how they apply.
 // ExpectedFingerprint is the topic's fingerprint as the caller read it (Detail.Fingerprint); the call is refused whole
-// when the topic changed since. DryRun checks and writes nothing; Pending checks and keeps the edits in a pending
+// when the topic changed since. A call that makes a new group has none: there is no topic to read yet. DryRun checks
+// and writes nothing; Pending checks and keeps the edits in a pending
 // batch for the user to confirm. Batch adds the call's changes to a batch an earlier call of the same writer opened.
 // ConfirmBatch and RejectBatch are the user's answer to a pending batch; UndoBatch puts back what an applied batch
 // changed. A batch action goes alone.
@@ -58,10 +68,11 @@ type TopicOrganize struct {
 }
 
 // TopicOpKind names the edit an outcome is about: one of the edit lists, or, in an undo's answer, the points a topic
-// got back (paths) or a topic that is gone or was made again (topic).
+// got back (paths), a group taken away again (new_group) or a topic that is gone or was made again (topic).
 type TopicOpKind string
 
 const (
+	TopicOpNewGroup   TopicOpKind = "new_group"
 	TopicOpParent     TopicOpKind = "parent"
 	TopicOpMovePoints TopicOpKind = "move_points"
 	TopicOpRenamePath TopicOpKind = "rename_path"
@@ -102,6 +113,11 @@ const (
 	TopicOpRejected      TopicOpReason = "rejected" // the user rejected the same merge before (detail: the batch)
 	TopicOpStale         TopicOpReason = "stale"    // the topic changed since the fingerprint the edit was made against
 	TopicOpChanged       TopicOpReason = "changed"  // an undo found the value changed again since the batch
+
+	TopicOpNameTaken     TopicOpReason = "name_taken"      // a new group's name or slug is another topic's name, slug or alias (detail: that topic)
+	TopicOpSlugTaken     TopicOpReason = "slug_taken"      // a topic or a directory holds the new group's slug already
+	TopicOpTooManyTopics TopicOpReason = "too_many_topics" // the knowledge base holds as many topics as the pipeline opens (150)
+	TopicOpNotEmpty      TopicOpReason = "not_empty"       // an undo found a group with points, candidates or topics under it
 )
 
 // TopicOpResult is one edit's outcome: which list it came from and its place there, on which topic. An undo answers
@@ -163,9 +179,11 @@ const (
 )
 
 // TopicBatchEdit is one topic's part of a batch: the edits, and what a confirmation checks they still apply to. The
-// tree fingerprint (the topic itself, its parent and who holds it) is every edit's; the points fingerprint (its points'
-// ids, paths, kinds and texts) only an edit that moves points has. ParentCreated is when the topic Parent names was
-// made: a confirmation sets the parent only under that same topic, never one made again under its slug.
+// tree fingerprint (the topic itself, its parent and who holds it) is every edit's, but a new group's, which has none
+// (there is no topic: a confirmation checks that its slug and name are free still); the points fingerprint (its
+// points' ids, paths, kinds and texts) only an edit that moves points has. ParentCreated is when the topic Parent
+// names was made: a confirmation sets the parent only under that same topic, never one made again under its slug (it
+// is none for a group of the same batch, which a confirmation makes first).
 type TopicBatchEdit struct {
 	Topic             string    `json:"topic"`
 	TreeFingerprint   string    `json:"tree_fingerprint"`

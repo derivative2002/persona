@@ -1,7 +1,8 @@
 package knowledge
 
 // Organizing topics over RPC (docs/assistant/knowledge.md "Organizing topics"): an extension's kb.update edits one
-// topic's tree and subtopics (kbwire.TopicOrganize) against the fingerprint it read, proposes merging the topic into
+// topic's tree and subtopics (kbwire.TopicOrganize) against the fingerprint it read (or makes a new group, which has
+// none: new_group), proposes merging the topic into
 // another (merge_into, only ever a pending batch for the user), or undoes a batch of its own; the
 // user's kb.update (from the hub or an app, without an extension) answers a batch: confirm_batch, reject_batch,
 // undo_batch. The built-in pipeline calls the engine directly (kb.Engine.OrganizeTopic).
@@ -19,7 +20,7 @@ import (
 // extension's) a topic's merge_into, which is only ever proposed.
 func organizing(update assistantwire.KBUpdateParams, extension string) bool {
 	o := update.TopicOrganize
-	return o.Parent != nil || len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0 || o.Why != "" ||
+	return o.NewGroup != nil || o.Parent != nil || len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0 || o.Why != "" ||
 		o.ExpectedFingerprint != "" || o.DryRun || o.Pending || o.Batch != "" || o.ConfirmBatch != "" ||
 		o.RejectBatch != "" || o.UndoBatch != "" || extension != "" && update.MergeInto != ""
 }
@@ -38,6 +39,7 @@ func organizeIgnored(update assistantwire.KBUpdateParams, action bool) []kbwire.
 	add(update.Log != "", "log", notKept)
 	add(update.Source != "", "source", notKept)
 	add(update.Profile != nil, "profile", notKept)
+	add(update.NewGroup != nil && update.ExpectedFingerprint != "", "expected_fingerprint", "a new group has no topic to read yet, so there is no fingerprint to check")
 	add(len(update.Unlock) > 0, "unlock", "an organizing call hands nothing back; a parent this extension holds goes back only with undo_batch (lock: false adds no lock and removes none)")
 	add(update.Lock != nil && (action || update.Pending), "lock",
 		"lock applies to a parent an extension writes now: a pending batch or a merge proposal is the user's to answer, a batch action writes no parent of its own")
@@ -55,7 +57,7 @@ func topicOrganizeRPC(e *kb.Engine, update assistantwire.KBUpdateParams, extensi
 			actions++
 		}
 	}
-	edits := o.Parent != nil || len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0
+	edits := o.NewGroup != nil || o.Parent != nil || len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0
 	merge := update.MergeInto != ""
 	switch {
 	case len(kb.UpdateFields(update.Update)) > 0:
