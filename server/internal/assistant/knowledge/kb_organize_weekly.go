@@ -62,6 +62,8 @@ const (
 	organizeUltracodeMin = "2.1.284"         // the Claude Code that has ultracode (node/ultracode.go)
 	organizeWeeklyRuns   = 30                // rounds kept in the history
 	organizeWeeklyWhy    = "weekly tidy"     // the direct batch's why
+	// organizeWeeklyFirstW is the first round's pending batch's why: a batch keeps the why of the call that opened it,
+	// and a group's own reason would stand for the whole grouping.
 	organizeWeeklyFirstW = "weekly tidy: first grouping, for the user to confirm once"
 	// A started session that has not shown up by organizeWeeklyStartWait is given up; one that finished stays still
 	// for organizeWeeklySettle before it is read; one that waits for someone (a question, a permission) longer than

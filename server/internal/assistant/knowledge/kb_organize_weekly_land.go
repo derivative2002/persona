@@ -379,6 +379,11 @@ func organizeWeeklyPlan(list []organizeWeeklyEntry, run *organizeRound, grouping
 	}
 	calls = append(calls, groups...)
 	calls = append(calls, parents...)
+	for i := range calls {
+		if calls[i].Pending { // one batch for the user: it says what it is, whichever call opens it
+			calls[i].Why = organizeWeeklyFirstW
+		}
+	}
 	calls = append(calls, merges...)
 	if len(t.Reasons) == 0 {
 		t.Reasons = nil

@@ -498,7 +498,7 @@ func TestKBOrganizeWeeklyRound(t *testing.T) {
 			t.Errorf("batch %s by %s", b.ID, b.By)
 		}
 	}
-	if pending == nil || string(pending.ID) != sum.Pending || len(pending.Edits) != 4 || pending.Edits[0].NewGroup == nil {
+	if pending == nil || string(pending.ID) != sum.Pending || len(pending.Edits) != 4 || pending.Edits[0].NewGroup == nil || pending.Why != organizeWeeklyFirstW {
 		t.Fatalf("pending batch %+v", pending)
 	}
 	if merge == nil || merge.Edits[0].Topic != "compost" || merge.Edits[0].MergeInto != "beds" || !strings.Contains(merge.Why, "review: unsure") {
