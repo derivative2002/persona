@@ -520,6 +520,35 @@ func TestKBOrganizeWeeklyRound(t *testing.T) {
 	}
 }
 
+// A hub that stops in the middle of an applying slice sends no pending call twice: each one, and each call that opened a
+// batch, is stored before the next goes out.
+func TestKBOrganizeWeeklyStoresEveryPendingCall(t *testing.T) {
+	w := newWeeklyRig(t)
+	run := w.began()
+	w.running()
+	w.answer(weeklyList(run.ID, weeklyFirstEntries()...), weeklyAnswer(8))
+	w.collected()
+	w.step() // applying
+	sent := 0
+	next := w.r.organize
+	w.r.organize = func(e *kb.Engine, slug string, o kb.TopicOrganize, now time.Time) (kb.TopicOrganizeResult, error) {
+		if !o.DryRun && o.Pending {
+			var stored organizeWeekly
+			if _, err := w.f.Store().Setting(context.Background(), organizeWeeklyKey, &stored); err != nil || stored.Run == nil {
+				t.Fatalf("stored state %+v %v", stored, err)
+			}
+			if sent > 0 && (stored.Run.Pending == "" || stored.Run.Next < 2+sent) { // the two direct calls, then the pending ones sent
+				t.Errorf("pending call %d went out with the state stored at call %d, pending batch %q", sent+1, stored.Run.Next, stored.Run.Pending)
+			}
+			sent++
+		}
+		return next(e, slug, o, now)
+	}
+	if p := w.step(); p != organizeWeeklyIdle || sent != 4 {
+		t.Fatalf("phase %q, %d pending call(s)", p, sent)
+	}
+}
+
 // Every lane run is one step: the round never takes the lane for longer than a step, and a lane that starts again
 // (the hub restarted) goes on from the stored state.
 func TestKBOrganizeWeeklyGoesOnAfterARestart(t *testing.T) {

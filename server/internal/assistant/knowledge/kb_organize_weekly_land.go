@@ -151,15 +151,21 @@ func (c *Component) organizeWeeklyCollect(ctx context.Context, e *kb.Engine, r *
 	c.organizeWeeklySave(ctx, r)
 }
 
-// organizeWeeklyApply is the applying step: the plan's next calls, a slice a run; then the round is done.
+// organizeWeeklyApply is the applying step: the plan's next calls, a slice a run; then the round is done. The state is
+// stored after every pending call and every call that opened a batch, so a hub that stops mid-slice sends neither
+// again (a direct call sent again is refused as stale: it changed its own topic); the rest at the slice's end.
 func (c *Component) organizeWeeklyApply(ctx context.Context, e *kb.Engine, r *kbOrganizeRuns) {
 	run := r.weekly.Run
 	for n := 0; run.Next < len(run.Plan) && n < organizeWeeklySlice; n++ {
-		if _, stop := c.organizeWeeklySend(e, r, run, run.Plan[run.Next], false); stop {
+		call, batches := run.Plan[run.Next], run.Batch+"\x00"+run.Pending
+		if _, stop := c.organizeWeeklySend(e, r, run, call, false); stop {
 			c.organizeWeeklyEnd(ctx, r, organizeWeeklyReadOnly, "")
 			return
 		}
 		run.Next++
+		if call.Pending || run.Batch+"\x00"+run.Pending != batches {
+			c.organizeWeeklySave(ctx, r)
+		}
 	}
 	if run.Next < len(run.Plan) {
 		c.organizeWeeklySave(ctx, r)
