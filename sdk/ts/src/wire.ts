@@ -8291,6 +8291,13 @@ export interface KBDetail {
   /** A topic's knowledge points (docs/assistant/knowledge.md "Topics"). */
   points?: KBTopicPoint[];
   /**
+   * A topic's fingerprint for an organizing call's expected_fingerprint (docs/assistant/knowledge.md "Organizing
+   * topics").
+   */
+  fingerprint?: string;
+  /** The pending, applying, stale and rejected organizing batches that name a topic. */
+  organizing?: KBTopicBatch[];
+  /**
    * A person's profiles by writer ("user", "ext:<id>"), as written; summary shows them too
    * (docs/assistant/knowledge.md "Person profiles").
    */
@@ -8493,6 +8500,235 @@ export interface KBProfileCommitment {
 export interface KBIgnoredField {
   field: string;
   reason: string;
+}
+
+/**
+ * One knowledge point of a topic, as points.json names it (p12).
+ */
+export type KBTopicPointID = string & { readonly __brand: "KBTopicPointID" };
+/** A KBTopicPointID from its raw string. */
+export function kBTopicPointID(raw: string): KBTopicPointID {
+  return raw as KBTopicPointID;
+}
+
+/**
+ * A batch of organizing edits.
+ */
+export type KBTopicBatchID = string & { readonly __brand: "KBTopicBatchID" };
+/** A KBTopicBatchID from its raw string. */
+export function kBTopicBatchID(raw: string): KBTopicBatchID {
+  return raw as KBTopicBatchID;
+}
+
+/**
+ * Points moved to a subtopic: one that exists, or a new one at that path.
+ */
+export interface KBTopicMove {
+  ids: KBTopicPointID[];
+  /** The subtopic's path; empty is the topic itself. */
+  to?: string[];
+}
+
+/**
+ * A subtopic given a new name for its last level; what is under it moves along.
+ */
+export interface KBTopicRename {
+  path: string[];
+  name: string;
+}
+
+/**
+ * A subtopic folded into the level above: its points and subtopics move up one level.
+ */
+export interface KBTopicFold {
+  path: string[];
+}
+
+/**
+ * What became of one organizing edit.
+ */
+export interface KBTopicOpResult {
+  /** The topic the edit is of. */
+  topic: string;
+  op: KBTopicOpKind;
+  /** Its place in its list (0 for parent); for an undo, the call of the batch it undoes. */
+  index: number;
+  outcome: KBTopicOpOutcome;
+  reason?: KBTopicOpReason;
+  /** What the reason is about: the ids not found, who holds the parent, the batch. */
+  detail?: string;
+}
+
+/**
+ * The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back) or topic (a
+ * topic gone or made again).
+ */
+export type KBTopicOpKind = "parent" | "move_points" | "rename_path" | "fold_path" | "paths" | "topic";
+export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["parent", "move_points", "rename_path", "fold_path", "paths", "topic"];
+
+/** A KBTopicOpKind this app does not know, kept as it came. */
+export interface UnknownKBTopicOpKind {
+  unknown: string;
+}
+
+/** A raw KBTopicOpKind: one this app knows, or UnknownKBTopicOpKind with the raw value. */
+export function parseKBTopicOpKind(raw: string): KBTopicOpKind | UnknownKBTopicOpKind {
+  const known = KBTOPIC_OP_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBTopicOpKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What became of one organizing edit.
+ */
+export type KBTopicOpOutcome = "applied" | "dropped" | "pending" | "undone" | "skipped";
+export const KBTOPIC_OP_OUTCOMES: readonly KBTopicOpOutcome[] = ["applied", "dropped", "pending", "undone", "skipped"];
+
+/** A KBTopicOpOutcome this app does not know, kept as it came. */
+export interface UnknownKBTopicOpOutcome {
+  unknown: string;
+}
+
+/** A raw KBTopicOpOutcome: one this app knows, or UnknownKBTopicOpOutcome with the raw value. */
+export function parseKBTopicOpOutcome(raw: string): KBTopicOpOutcome | UnknownKBTopicOpOutcome {
+  const known = KBTOPIC_OP_OUTCOMES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBTopicOpOutcome = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Why an organizing edit was dropped or skipped.
+ */
+export type KBTopicOpReason = "point_not_found" | "path_not_found" | "bad_path" | "bad_name" | "no_change" | "parent_self" | "parent_cycle" | "parent_not_found" | "held" | "stale" | "changed";
+export const KBTOPIC_OP_REASONS: readonly KBTopicOpReason[] = ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle", "parent_not_found", "held", "stale", "changed"];
+
+/** A KBTopicOpReason this app does not know, kept as it came. */
+export interface UnknownKBTopicOpReason {
+  unknown: string;
+}
+
+/** A raw KBTopicOpReason: one this app knows, or UnknownKBTopicOpReason with the raw value. */
+export function parseKBTopicOpReason(raw: string): KBTopicOpReason | UnknownKBTopicOpReason {
+  const known = KBTOPIC_OP_REASONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBTopicOpReason = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A soft limit a topic hits after an organizing call and did not before (the prompts' own thresholds).
+ */
+export interface KBTopicHint {
+  code: KBTopicHintCode;
+  topic: string;
+  /** The subtopic, for a subtopic's hint. */
+  path?: string[];
+  count: number;
+}
+
+/**
+ * A soft limit of the organizing prompts.
+ */
+export type KBTopicHintCode = "many_points" | "many_subtopics" | "small_subtopic" | "deep_subtopic" | "many_topics" | "deep_topic";
+export const KBTOPIC_HINT_CODES: readonly KBTopicHintCode[] = ["many_points", "many_subtopics", "small_subtopic", "deep_subtopic", "many_topics", "deep_topic"];
+
+/** A KBTopicHintCode this app does not know, kept as it came. */
+export interface UnknownKBTopicHintCode {
+  unknown: string;
+}
+
+/** A raw KBTopicHintCode: one this app knows, or UnknownKBTopicHintCode with the raw value. */
+export function parseKBTopicHintCode(raw: string): KBTopicHintCode | UnknownKBTopicHintCode {
+  const known = KBTOPIC_HINT_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBTopicHintCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An organizing call's answer: every edit's outcome, the thresholds it left, its batch.
+ */
+export interface KBTopicOrganizeResult {
+  batch?: KBTopicBatchID;
+  dry_run?: boolean;
+  /**
+   * The topic changed since expected_fingerprint (for a confirmation: a topic of the batch changed, or an edit would
+   * no longer apply): nothing was done; read the topic again.
+   */
+  stale?: boolean;
+  ops: KBTopicOpResult[];
+  /** Only the ones the call added. */
+  hints?: KBTopicHint[];
+  /** The topic's after the call, for a next call without reading it again; none on a stale answer. */
+  fingerprint?: string;
+}
+
+/**
+ * One topic's part of an organizing batch.
+ */
+export interface KBTopicBatchEdit {
+  topic: string;
+  /**
+   * The topic itself, its parent and who holds it, when the edits were checked: a confirmation needs it unchanged.
+   */
+  tree_fingerprint: string;
+  /**
+   * Its points' ids, paths, kinds and texts, for edits that move points: a confirmation needs them unchanged too.
+   */
+  points_fingerprint?: string;
+  /** When the topic parent names was made: a confirmation sets the parent only under that same topic. */
+  parent_created?: string;
+  /** The parent set, empty for the top level; absent when none. */
+  parent?: string;
+  move_points?: KBTopicMove[];
+  rename_path?: KBTopicRename[];
+  fold_path?: KBTopicFold[];
+}
+
+/**
+ * A batch of organizing edits: who made it, when, why, where it stands, and the edits it holds.
+ */
+export interface KBTopicBatch {
+  id: KBTopicBatchID;
+  /** persona (the built-in pipeline), ext:<extension id>, or user. */
+  by: string;
+  at: string;
+  why?: string;
+  state: KBTopicBatchState;
+  /** When it was applied, confirmed, rejected, made stale or undone. */
+  decided?: string;
+  edits: KBTopicBatchEdit[];
+}
+
+/**
+ * Where an organizing batch stands.
+ */
+export type KBTopicBatchState = "applied" | "applying" | "pending" | "rejected" | "stale" | "undone";
+export const KBTOPIC_BATCH_STATES: readonly KBTopicBatchState[] = ["applied", "applying", "pending", "rejected", "stale", "undone"];
+
+/** A KBTopicBatchState this app does not know, kept as it came. */
+export interface UnknownKBTopicBatchState {
+  unknown: string;
+}
+
+/** A raw KBTopicBatchState: one this app knows, or UnknownKBTopicBatchState with the raw value. */
+export function parseKBTopicBatchState(raw: string): KBTopicBatchState | UnknownKBTopicBatchState {
+  const known = KBTOPIC_BATCH_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBTopicBatchState = { unknown: raw };
+  return unknown;
 }
 
 /**
