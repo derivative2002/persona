@@ -358,6 +358,7 @@ func organizingBool(raw json.RawMessage) (v *bool, sent bool, err error) {
 func (c *Component) kbOrganizingRoutes() {
 	c.route("GET /api/v1/kb/organizing/settings", c.getKBOrganizing)
 	c.route("PUT /api/v1/kb/organizing/settings", c.putKBOrganizingRoute)
+	c.kbOrganizeWeeklyRoutes() // the weekly pass's: where it stands, and a round now (kb_organize_weekly.go)
 }
 
 func (c *Component) getKBOrganizing(w http.ResponseWriter, r *http.Request) {

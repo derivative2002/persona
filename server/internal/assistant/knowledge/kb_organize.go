@@ -37,8 +37,8 @@ import (
 //
 // It runs when the switch is on (kb.organizing, kb_organizing_settings.go), the topics are on, the user's local time
 // is past organizeFrom, today was not tidied, the topics lane has no work left, the user did not change a topic in the
-// last organizeQuiet, and something is new. Turned off, it stops at once (it asks before every model call and every
-// topic) and keeps its state and its batches.
+// last organizeQuiet, no weekly round is in progress (kb_organize_weekly.go), and something is new. Turned off, it
+// stops at once (it asks before every model call and every topic) and keeps its state and its batches.
 
 const (
 	organizeDailyKey = "kb.organizing_daily"
@@ -73,7 +73,8 @@ const (
 	organizeWaitDone    = "done_today"
 	organizeWaitTopics  = "topics_lane" // the topics lane has work left
 	organizeWaitUser    = "user_editing"
-	organizeWaitModel   = "model" // no model is set up, or the connection is paused
+	organizeWaitModel   = "model"       // no model is set up, or the connection is paused
+	organizeWaitWeekly  = "weekly_pass" // a weekly round is in progress
 )
 
 // organizeDaily is kb.organizing_daily: what the tidy keeps between runs. Only the organize lane writes it.
@@ -142,6 +143,8 @@ type kbOrganizeRuns struct {
 	state *organizeDaily
 	// organize makes an organizing call; nil is the engine's own (OrganizeTopic). A test puts one in to see the calls.
 	organize func(e *kb.Engine, slug string, o kb.TopicOrganize, now time.Time) (kb.TopicOrganizeResult, error)
+	// weekly is the weekly pass's stored state, read at its first run and kept: only this lane writes it.
+	weekly *organizeWeekly
 }
 
 func (r *kbOrganizeRuns) now() time.Time {
@@ -151,15 +154,27 @@ func (r *kbOrganizeRuns) now() time.Time {
 	return time.Now()
 }
 
-// kbOrganizeLane is one run of the organize lane: the daily tidy, when it is due. It reports whether it did any work.
+// kbOrganizeLane is one run of the organize lane: a step of the weekly round in progress; else the daily tidy, when it
+// is due; else the weekly round, when it is due. It reports whether it did any work.
 func (c *Component) kbOrganizeLane(ctx context.Context, e *kb.Engine, r *kbOrganizeRuns) bool {
-	if !c.host.TopicsNow() {
-		return false
-	}
 	set := c.kbOrganizingNow()
-	if !set.Enabled {
-		return false // off: no model, no read of the topics, no write
+	if !c.host.TopicsNow() || !set.Enabled {
+		return c.organizeWeeklyStop(ctx, r) // off: no model, no read of the topics, no write; a weekly round stops
 	}
+	if busy, worked := c.organizeWeeklyStep(ctx, e, r, set); busy {
+		if _, err := c.organizeState(ctx, r); err == nil {
+			c.organizeWait(ctx, r, organizeWaitWeekly)
+		}
+		return worked
+	}
+	if c.kbOrganizeDaily(ctx, e, r, set) {
+		return true
+	}
+	return c.organizeWeeklyBegin(ctx, e, r, set)
+}
+
+// kbOrganizeDaily is the daily tidy, when it is due. It reports whether it did any work.
+func (c *Component) kbOrganizeDaily(ctx context.Context, e *kb.Engine, r *kbOrganizeRuns, set kbOrganizingDoc) bool {
 	st, err := c.organizeState(ctx, r)
 	if err != nil {
 		c.host.Logf("kb: organize: the daily state does not read, the tidy waits: %v", err)
