@@ -686,7 +686,19 @@
         "profile": {"$ref": "#/$defs/KBPersonProfile", "x-go-pointer": true, "description": "People only: this extension's own profile of the person, replacing the one it wrote before (one with no items removes it). Nobody else's profile, nor pinned or note, is touched; before.profile is the one replaced. A profile breaking a rule is invalid_params and nothing is written."},
         "communication_style": {"type": "string", "x-go-pointer": true, "description": "Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an empty string clears it."},
         "evidence": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/KBEvidence"}, "description": "Kept as the provenance of the fields this write holds."},
-        "unlock": {"type": "array", "items": {"type": "string"}, "description": "Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it."}
+        "unlock": {"type": "array", "items": {"type": "string"}, "description": "Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it."},
+        "parent": {"type": "string", "x-go-pointer": true, "description": "Topics, organizing: the slug of the topic to sit under, empty for the top level. Needs expected_fingerprint; a topic changed since is stale and nothing is written."},
+        "move_points": {"type": "array", "items": {"$ref": "#/$defs/KBTopicMove"}, "maxItems": 60, "description": "Topics, organizing: points moved to a subtopic that exists or a new one."},
+        "rename_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicRename"}, "maxItems": 60, "description": "Topics, organizing: a subtopic given a new name."},
+        "fold_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicFold"}, "maxItems": 60, "description": "Topics, organizing: a subtopic folded into the level above."},
+        "why": {"type": "string", "description": "Topics, organizing: one line on why, kept with the batch."},
+        "expected_fingerprint": {"type": "string", "description": "Topics, organizing: the topic's fingerprint as kb.get showed it; the call is refused whole (stale, with no fingerprint: read the topic again) when the topic changed since."},
+        "dry_run": {"type": "boolean", "description": "Topics, organizing: check and answer, write nothing."},
+        "pending": {"type": "boolean", "description": "Topics, organizing: check and keep the edits in a pending batch for the user to confirm; nothing is written."},
+        "batch": {"type": "string", "x-id": "KBTopicBatchID", "description": "Topics, organizing: add this call's edits to a batch of the same writer that is still open."},
+        "confirm_batch": {"type": "string", "x-id": "KBTopicBatchID", "description": "Topics: the user's yes to a pending batch; kb.update cannot confirm."},
+        "reject_batch": {"type": "string", "x-id": "KBTopicBatchID", "description": "Topics: the user's no to a pending batch; kb.update cannot reject."},
+        "undo_batch": {"type": "string", "x-id": "KBTopicBatchID", "description": "Topics: put back what a batch of this extension applied."}
       },
       "required": ["kind", "id"]
     },
@@ -695,7 +707,8 @@
       "properties": {
         "id": {"type": "string"},
         "before": {"type": "object", "additionalProperties": {}, "description": "The previous value of each field written (null when unset; summary is the old text, profile this extension's own profile before), for the extension's own undo."},
-        "ignored": {"type": "array", "items": {"$ref": "#/$defs/KBIgnoredField"}, "description": "Fields the update carried that its kind does not use (a person's summary and log, for one), and links to make that the user removed: not applied, each with why."}
+        "ignored": {"type": "array", "items": {"$ref": "#/$defs/KBIgnoredField"}, "description": "Fields the update carried that its kind does not use (a person's summary and log, for one), and links to make that the user removed: not applied, each with why."},
+        "organize": {"$ref": "#/$defs/KBTopicOrganizeResult", "x-go-pointer": true, "description": "An organizing call on a topic: every edit's outcome, the new thresholds it left, and its batch."}
       },
       "required": ["id"]
     },

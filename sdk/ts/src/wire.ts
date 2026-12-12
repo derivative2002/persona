@@ -8935,6 +8935,36 @@ export interface KBUpdateParams {
   evidence?: KBEvidence[];
   /** Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it. */
   unlock?: string[];
+  /**
+   * Topics, organizing: the slug of the topic to sit under, empty for the top level. Needs expected_fingerprint; a
+   * topic changed since is stale and nothing is written.
+   */
+  parent?: string;
+  /** Topics, organizing: points moved to a subtopic that exists or a new one. */
+  move_points?: KBTopicMove[];
+  /** Topics, organizing: a subtopic given a new name. */
+  rename_path?: KBTopicRename[];
+  /** Topics, organizing: a subtopic folded into the level above. */
+  fold_path?: KBTopicFold[];
+  /** Topics, organizing: one line on why, kept with the batch. */
+  why?: string;
+  /**
+   * Topics, organizing: the topic's fingerprint as kb.get showed it; the call is refused whole (stale, with no
+   * fingerprint: read the topic again) when the topic changed since.
+   */
+  expected_fingerprint?: string;
+  /** Topics, organizing: check and answer, write nothing. */
+  dry_run?: boolean;
+  /** Topics, organizing: check and keep the edits in a pending batch for the user to confirm; nothing is written. */
+  pending?: boolean;
+  /** Topics, organizing: add this call's edits to a batch of the same writer that is still open. */
+  batch?: KBTopicBatchID;
+  /** Topics: the user's yes to a pending batch; kb.update cannot confirm. */
+  confirm_batch?: KBTopicBatchID;
+  /** Topics: the user's no to a pending batch; kb.update cannot reject. */
+  reject_batch?: KBTopicBatchID;
+  /** Topics: put back what a batch of this extension applied. */
+  undo_batch?: KBTopicBatchID;
 }
 
 export interface KBUpdateResult {
@@ -8949,6 +8979,8 @@ export interface KBUpdateResult {
    * that the user removed: not applied, each with why.
    */
   ignored?: KBIgnoredField[];
+  /** An organizing call on a topic: every edit's outcome, the new thresholds it left, and its batch. */
+  organize?: KBTopicOrganizeResult;
 }
 
 /**
