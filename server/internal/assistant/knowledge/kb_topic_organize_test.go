@@ -255,15 +255,46 @@ func TestKBTopicOrganizeIgnoredUndoAndList(t *testing.T) {
 	}
 }
 
-// Until merges are proposed (a later change), an extension's merge_into on a topic is what it was: ignored, with why.
-func TestKBTopicMergeIntoStillIgnored(t *testing.T) {
+// An extension's merge_into on a topic is only ever proposed: a pending batch of its own, shown by kb.get on both
+// topics, never applied; it goes alone, and it needs expected_fingerprint like any organizing call.
+func TestKBTopicMergeIntoProposed(t *testing.T) {
 	s := newKBService(t, newFakeHub())
 	organizeTopic(t, s, "garden", "Garden", 0)
-	organizeTopic(t, s, "beds", "Beds", 1)
-	res, err := organizeRPC(t, s, assistantwire.MethodKBExtensionUpdate,
-		`{"extension":"curator","params":{"kind":"topics","id":"beds","merge_into":"garden"}}`)
-	if err != nil || len(res.Ignored) != 1 || res.Ignored[0].Field != "merge_into" || res.Organize != nil {
-		t.Fatalf("merge_into on a topic: %+v %v", res, err)
+	organizeTopic(t, s, "beds", "Beds", 2)
+	organizeTopic(t, s, "compost", "Compost", 1)
+	merge, err := organizeRPC(t, s, assistantwire.MethodKBExtensionUpdate,
+		`{"extension":"curator","params":{"kind":"topics","id":"compost","expected_fingerprint":"`+fingerprint(t, s, "compost")+`","merge_into":"beds","why":"one area"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := merge.Organize; len(o.Ops) != 1 || o.Ops[0].Outcome != kbwire.TopicOpProposed || o.Batch == "" {
+		t.Fatalf("a merge: %+v", o)
+	}
+	if n := len(kbEng(t, s).Store.TopicPoints("beds")); n != 2 {
+		t.Fatalf("a proposed merge changed the kept topic: %d points", n)
+	}
+	for _, slug := range []string{"compost", "beds"} {
+		out, _, err := s.Request(context.Background(), assistantwire.MethodKBGet, json.RawMessage(`{"kind":"topics","id":"`+slug+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := out.(assistantwire.KBGetResult).Detail
+		if len(d.Organizing) != 1 || d.Organizing[0].State != kbwire.TopicBatchPending || d.Organizing[0].Edits[0].MergeInto != "beds" {
+			t.Fatalf("%s's organizing: %+v", slug, d.Organizing)
+		}
+	}
+	// Without the fingerprint, or with other edits, it is refused.
+	if _, err := organizeRPC(t, s, assistantwire.MethodKBExtensionUpdate,
+		`{"extension":"curator","params":{"kind":"topics","id":"compost","merge_into":"garden"}}`); err == nil {
+		t.Error("a merge without expected_fingerprint was taken")
+	}
+	if _, err := organizeRPC(t, s, assistantwire.MethodKBExtensionUpdate,
+		`{"extension":"curator","params":{"kind":"topics","id":"compost","expected_fingerprint":"`+fingerprint(t, s, "compost")+`","merge_into":"garden","parent":"garden"}}`); err == nil {
+		t.Error("a merge with a parent edit was taken")
+	}
+	// The user rejects it through kb.update.
+	if _, err := organizeRPC(t, s, assistantwire.MethodKBUpdate, `{"kind":"topics","id":"beds","reject_batch":"`+string(merge.Organize.Batch)+`"}`); err != nil {
+		t.Fatalf("the user's rejection: %v", err)
 	}
 }
 

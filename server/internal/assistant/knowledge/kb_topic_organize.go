@@ -1,7 +1,8 @@
 package knowledge
 
 // Organizing topics over RPC (docs/assistant/knowledge.md "Organizing topics"): an extension's kb.update edits one
-// topic's tree and subtopics (kbwire.TopicOrganize) against the fingerprint it read, or undoes a batch of its own; the
+// topic's tree and subtopics (kbwire.TopicOrganize) against the fingerprint it read, proposes merging the topic into
+// another (merge_into, only ever a pending batch for the user), or undoes a batch of its own; the
 // user's kb.update (from the hub or an app, without an extension) answers a batch: confirm_batch, reject_batch,
 // undo_batch. The built-in pipeline calls the engine directly (kb.Engine.OrganizeTopic).
 
@@ -14,12 +15,13 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
-// organizing tells whether update is an organizing call: it carries one of kbwire.TopicOrganize's fields.
-func organizing(update assistantwire.KBUpdateParams) bool {
+// organizing tells whether update is an organizing call: it carries one of kbwire.TopicOrganize's fields, or (an
+// extension's) a topic's merge_into, which is only ever proposed.
+func organizing(update assistantwire.KBUpdateParams, extension string) bool {
 	o := update.TopicOrganize
 	return o.Parent != nil || len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0 || o.Why != "" ||
 		o.ExpectedFingerprint != "" || o.DryRun || o.Pending || o.Batch != "" || o.ConfirmBatch != "" ||
-		o.RejectBatch != "" || o.UndoBatch != ""
+		o.RejectBatch != "" || o.UndoBatch != "" || extension != "" && update.MergeInto != ""
 }
 
 // organizeIgnored are the fields an organizing call carries that it does not use, each with why (answered as ignored,
@@ -38,7 +40,7 @@ func organizeIgnored(update assistantwire.KBUpdateParams, action bool) []kbwire.
 	add(update.Profile != nil, "profile", notKept)
 	add(len(update.Unlock) > 0, "unlock", "an organizing call hands nothing back; a parent this extension holds goes back only with undo_batch (lock: false adds no lock and removes none)")
 	add(update.Lock != nil && (action || update.Pending), "lock",
-		"lock applies to a parent an extension writes now: a pending batch is confirmed as the user's, a batch action writes no parent of its own")
+		"lock applies to a parent an extension writes now: a pending batch or a merge proposal is the user's to answer, a batch action writes no parent of its own")
 	return out
 }
 
@@ -54,11 +56,14 @@ func topicOrganizeRPC(e *kb.Engine, update assistantwire.KBUpdateParams, extensi
 		}
 	}
 	edits := o.Parent != nil || len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0
+	merge := update.MergeInto != ""
 	switch {
 	case len(kb.UpdateFields(update.Update)) > 0:
 		return nil, kbInvalidParams(method, "organizing a topic goes in a call of its own, without the topic's fields")
-	case actions > 1 || actions == 1 && (edits || o.ExpectedFingerprint != "" || o.DryRun || o.Pending || o.Batch != ""):
+	case actions > 1 || actions == 1 && (edits || merge || o.ExpectedFingerprint != "" || o.DryRun || o.Pending || o.Batch != ""):
 		return nil, kbInvalidParams(method, "a batch action goes alone")
+	case merge && (edits || o.Pending || o.Batch != ""):
+		return nil, kbInvalidParams(method, "a merge goes alone (with expected_fingerprint, why and dry_run)")
 	case extension != "" && (o.ConfirmBatch != "" || o.RejectBatch != ""):
 		return nil, kbInvalidParams(method, "confirming or rejecting a batch is the user's")
 	case extension == "" && actions == 0:
@@ -78,6 +83,8 @@ func topicOrganizeRPC(e *kb.Engine, update assistantwire.KBUpdateParams, extensi
 		res, err = e.RejectTopicBatch(update.ID.String(), o.RejectBatch, now)
 	case o.UndoBatch != "":
 		res, err = e.UndoTopicBatch(update.ID.String(), o.UndoBatch, by, now)
+	case merge:
+		res, err = e.ProposeTopicMerge(update.ID.String(), update.MergeInto, o, by, now)
 	default:
 		res, err = e.OrganizeTopic(update.ID.String(), o, by, update.Lock == nil || *update.Lock, now)
 	}
@@ -87,5 +94,5 @@ func topicOrganizeRPC(e *kb.Engine, update assistantwire.KBUpdateParams, extensi
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	return &assistantwire.KBUpdateResult{ID: update.ID, Organize: &res, Ignored: organizeIgnored(update, actions > 0)}, nil
+	return &assistantwire.KBUpdateResult{ID: update.ID, Organize: &res, Ignored: organizeIgnored(update, actions > 0 || merge)}, nil
 }

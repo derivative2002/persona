@@ -8632,7 +8632,7 @@ export interface KBDetail {
    * topics").
    */
   fingerprint?: string;
-  /** The pending, applying, stale and rejected organizing batches that name a topic. */
+  /** The pending, applying, stale and rejected organizing batches that name a topic, merge proposals among them. */
   organizing?: KBTopicBatch[];
   /**
    * A person's profiles by writer ("user", "ext:<id>"), as written; summary shows them too
@@ -8888,7 +8888,7 @@ export interface KBTopicOpResult {
   /** The topic the edit is of. */
   topic: string;
   op: KBTopicOpKind;
-  /** Its place in its list (0 for parent); for an undo, the call of the batch it undoes. */
+  /** Its place in its list (0 for parent and merge_into); for an undo, the call of the batch it undoes. */
   index: number;
   outcome: KBTopicOpOutcome;
   reason?: KBTopicOpReason;
@@ -8900,8 +8900,8 @@ export interface KBTopicOpResult {
  * The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back) or topic (a
  * topic gone or made again).
  */
-export type KBTopicOpKind = "parent" | "move_points" | "rename_path" | "fold_path" | "paths" | "topic";
-export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["parent", "move_points", "rename_path", "fold_path", "paths", "topic"];
+export type KBTopicOpKind = "parent" | "move_points" | "rename_path" | "fold_path" | "merge_into" | "paths" | "topic";
+export const KBTOPIC_OP_KINDS: readonly KBTopicOpKind[] = ["parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"];
 
 /** A KBTopicOpKind this app does not know, kept as it came. */
 export interface UnknownKBTopicOpKind {
@@ -8921,8 +8921,8 @@ export function parseKBTopicOpKind(raw: string): KBTopicOpKind | UnknownKBTopicO
 /**
  * What became of one organizing edit.
  */
-export type KBTopicOpOutcome = "applied" | "dropped" | "pending" | "undone" | "skipped";
-export const KBTOPIC_OP_OUTCOMES: readonly KBTopicOpOutcome[] = ["applied", "dropped", "pending", "undone", "skipped"];
+export type KBTopicOpOutcome = "applied" | "dropped" | "pending" | "proposed" | "undone" | "skipped";
+export const KBTOPIC_OP_OUTCOMES: readonly KBTopicOpOutcome[] = ["applied", "dropped", "pending", "proposed", "undone", "skipped"];
 
 /** A KBTopicOpOutcome this app does not know, kept as it came. */
 export interface UnknownKBTopicOpOutcome {
@@ -8942,8 +8942,8 @@ export function parseKBTopicOpOutcome(raw: string): KBTopicOpOutcome | UnknownKB
 /**
  * Why an organizing edit was dropped or skipped.
  */
-export type KBTopicOpReason = "point_not_found" | "path_not_found" | "bad_path" | "bad_name" | "no_change" | "parent_self" | "parent_cycle" | "parent_not_found" | "held" | "stale" | "changed";
-export const KBTOPIC_OP_REASONS: readonly KBTopicOpReason[] = ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle", "parent_not_found", "held", "stale", "changed"];
+export type KBTopicOpReason = "point_not_found" | "path_not_found" | "bad_path" | "bad_name" | "no_change" | "parent_self" | "parent_cycle" | "parent_not_found" | "held" | "too_many_points" | "merge_self" | "merge_not_found" | "rejected" | "stale" | "changed";
+export const KBTOPIC_OP_REASONS: readonly KBTopicOpReason[] = ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle", "parent_not_found", "held", "too_many_points", "merge_self", "merge_not_found", "rejected", "stale", "changed"];
 
 /** A KBTopicOpReason this app does not know, kept as it came. */
 export interface UnknownKBTopicOpReason {
@@ -9030,6 +9030,8 @@ export interface KBTopicBatchEdit {
   move_points?: KBTopicMove[];
   rename_path?: KBTopicRename[];
   fold_path?: KBTopicFold[];
+  /** A whole-topic merge the user is asked about, never applied by a pass. */
+  merge_into?: string;
 }
 
 /**
@@ -9255,7 +9257,11 @@ export interface KBUpdateParams {
   /** A project's code directories, <machine>:<path>. */
   dirs?: string[];
   projects?: string[];
-  /** Refused (conflict) when the user or another extension holds anything on the project folded away; no before. */
+  /**
+   * Projects: refused (conflict) when the user or another extension holds anything on the project folded away; no
+   * before. Topics (an extension's, alone, with expected_fingerprint): only ever proposed, as a pending batch the
+   * user answers (docs/assistant/knowledge.md "Organizing topics").
+   */
   merge_into?: string;
   /**
    * People only: this extension's own profile of the person, replacing the one it wrote before (one with no items

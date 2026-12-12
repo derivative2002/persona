@@ -8346,7 +8346,7 @@ type KBDetail struct {
 	// A topic's fingerprint for an organizing call's expected_fingerprint (docs/assistant/knowledge.md "Organizing
 	// topics").
 	Fingerprint string `json:"fingerprint,omitempty"`
-	// The pending, applying, stale and rejected organizing batches that name a topic.
+	// The pending, applying, stale and rejected organizing batches that name a topic, merge proposals among them.
 	Organizing []KBTopicBatch `json:"organizing,omitempty"`
 	// A person's profiles by writer ("user", "ext:<id>"), as written; summary shows them too
 	// (docs/assistant/knowledge.md "Person profiles").
@@ -8580,7 +8580,7 @@ type KBTopicOpResult struct {
 	// The topic the edit is of.
 	Topic string        `json:"topic"`
 	Op    KBTopicOpKind `json:"op"`
-	// Its place in its list (0 for parent); for an undo, the call of the batch it undoes.
+	// Its place in its list (0 for parent and merge_into); for an undo, the call of the batch it undoes.
 	Index   int              `json:"index"`
 	Outcome KBTopicOpOutcome `json:"outcome"`
 	Reason  KBTopicOpReason  `json:"reason,omitempty"`
@@ -8598,17 +8598,18 @@ const (
 	KBTopicOpKindMovePoints KBTopicOpKind = "move_points"
 	KBTopicOpKindRenamePath KBTopicOpKind = "rename_path"
 	KBTopicOpKindFoldPath   KBTopicOpKind = "fold_path"
+	KBTopicOpKindMergeInto  KBTopicOpKind = "merge_into"
 	KBTopicOpKindPaths      KBTopicOpKind = "paths"
 	KBTopicOpKindTopic      KBTopicOpKind = "topic"
 )
 
 // KBTopicOpKinds are the values of KBTopicOpKind, in order.
-var KBTopicOpKinds = []KBTopicOpKind{KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindPaths, KBTopicOpKindTopic}
+var KBTopicOpKinds = []KBTopicOpKind{KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindMergeInto, KBTopicOpKindPaths, KBTopicOpKindTopic}
 
 // Valid reports whether v is one of KBTopicOpKinds.
 func (v KBTopicOpKind) Valid() bool {
 	switch v {
-	case KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindPaths, KBTopicOpKindTopic:
+	case KBTopicOpKindParent, KBTopicOpKindMovePoints, KBTopicOpKindRenamePath, KBTopicOpKindFoldPath, KBTopicOpKindMergeInto, KBTopicOpKindPaths, KBTopicOpKindTopic:
 		return true
 	}
 	return false
@@ -8619,20 +8620,21 @@ func (v KBTopicOpKind) Valid() bool {
 type KBTopicOpOutcome string
 
 const (
-	KBTopicOpOutcomeApplied KBTopicOpOutcome = "applied"
-	KBTopicOpOutcomeDropped KBTopicOpOutcome = "dropped"
-	KBTopicOpOutcomePending KBTopicOpOutcome = "pending"
-	KBTopicOpOutcomeUndone  KBTopicOpOutcome = "undone"
-	KBTopicOpOutcomeSkipped KBTopicOpOutcome = "skipped"
+	KBTopicOpOutcomeApplied  KBTopicOpOutcome = "applied"
+	KBTopicOpOutcomeDropped  KBTopicOpOutcome = "dropped"
+	KBTopicOpOutcomePending  KBTopicOpOutcome = "pending"
+	KBTopicOpOutcomeProposed KBTopicOpOutcome = "proposed"
+	KBTopicOpOutcomeUndone   KBTopicOpOutcome = "undone"
+	KBTopicOpOutcomeSkipped  KBTopicOpOutcome = "skipped"
 )
 
 // KBTopicOpOutcomes are the values of KBTopicOpOutcome, in order.
-var KBTopicOpOutcomes = []KBTopicOpOutcome{KBTopicOpOutcomeApplied, KBTopicOpOutcomeDropped, KBTopicOpOutcomePending, KBTopicOpOutcomeUndone, KBTopicOpOutcomeSkipped}
+var KBTopicOpOutcomes = []KBTopicOpOutcome{KBTopicOpOutcomeApplied, KBTopicOpOutcomeDropped, KBTopicOpOutcomePending, KBTopicOpOutcomeProposed, KBTopicOpOutcomeUndone, KBTopicOpOutcomeSkipped}
 
 // Valid reports whether v is one of KBTopicOpOutcomes.
 func (v KBTopicOpOutcome) Valid() bool {
 	switch v {
-	case KBTopicOpOutcomeApplied, KBTopicOpOutcomeDropped, KBTopicOpOutcomePending, KBTopicOpOutcomeUndone, KBTopicOpOutcomeSkipped:
+	case KBTopicOpOutcomeApplied, KBTopicOpOutcomeDropped, KBTopicOpOutcomePending, KBTopicOpOutcomeProposed, KBTopicOpOutcomeUndone, KBTopicOpOutcomeSkipped:
 		return true
 	}
 	return false
@@ -8652,17 +8654,21 @@ const (
 	KBTopicOpReasonParentCycle    KBTopicOpReason = "parent_cycle"
 	KBTopicOpReasonParentNotFound KBTopicOpReason = "parent_not_found"
 	KBTopicOpReasonHeld           KBTopicOpReason = "held"
+	KBTopicOpReasonTooManyPoints  KBTopicOpReason = "too_many_points"
+	KBTopicOpReasonMergeSelf      KBTopicOpReason = "merge_self"
+	KBTopicOpReasonMergeNotFound  KBTopicOpReason = "merge_not_found"
+	KBTopicOpReasonRejected       KBTopicOpReason = "rejected"
 	KBTopicOpReasonStale          KBTopicOpReason = "stale"
 	KBTopicOpReasonChanged        KBTopicOpReason = "changed"
 )
 
 // KBTopicOpReasons are the values of KBTopicOpReason, in order.
-var KBTopicOpReasons = []KBTopicOpReason{KBTopicOpReasonPointNotFound, KBTopicOpReasonPathNotFound, KBTopicOpReasonBadPath, KBTopicOpReasonBadName, KBTopicOpReasonNoChange, KBTopicOpReasonParentSelf, KBTopicOpReasonParentCycle, KBTopicOpReasonParentNotFound, KBTopicOpReasonHeld, KBTopicOpReasonStale, KBTopicOpReasonChanged}
+var KBTopicOpReasons = []KBTopicOpReason{KBTopicOpReasonPointNotFound, KBTopicOpReasonPathNotFound, KBTopicOpReasonBadPath, KBTopicOpReasonBadName, KBTopicOpReasonNoChange, KBTopicOpReasonParentSelf, KBTopicOpReasonParentCycle, KBTopicOpReasonParentNotFound, KBTopicOpReasonHeld, KBTopicOpReasonTooManyPoints, KBTopicOpReasonMergeSelf, KBTopicOpReasonMergeNotFound, KBTopicOpReasonRejected, KBTopicOpReasonStale, KBTopicOpReasonChanged}
 
 // Valid reports whether v is one of KBTopicOpReasons.
 func (v KBTopicOpReason) Valid() bool {
 	switch v {
-	case KBTopicOpReasonPointNotFound, KBTopicOpReasonPathNotFound, KBTopicOpReasonBadPath, KBTopicOpReasonBadName, KBTopicOpReasonNoChange, KBTopicOpReasonParentSelf, KBTopicOpReasonParentCycle, KBTopicOpReasonParentNotFound, KBTopicOpReasonHeld, KBTopicOpReasonStale, KBTopicOpReasonChanged:
+	case KBTopicOpReasonPointNotFound, KBTopicOpReasonPathNotFound, KBTopicOpReasonBadPath, KBTopicOpReasonBadName, KBTopicOpReasonNoChange, KBTopicOpReasonParentSelf, KBTopicOpReasonParentCycle, KBTopicOpReasonParentNotFound, KBTopicOpReasonHeld, KBTopicOpReasonTooManyPoints, KBTopicOpReasonMergeSelf, KBTopicOpReasonMergeNotFound, KBTopicOpReasonRejected, KBTopicOpReasonStale, KBTopicOpReasonChanged:
 		return true
 	}
 	return false
@@ -8730,6 +8736,8 @@ type KBTopicBatchEdit struct {
 	MovePoints []KBTopicMove   `json:"move_points,omitempty"`
 	RenamePath []KBTopicRename `json:"rename_path,omitempty"`
 	FoldPath   []KBTopicFold   `json:"fold_path,omitempty"`
+	// A whole-topic merge the user is asked about, never applied by a pass.
+	MergeInto string `json:"merge_into,omitempty"`
 }
 
 // KBTopicBatch: A batch of organizing edits: who made it, when, why, where it stands, and the edits it holds.
@@ -8923,7 +8931,9 @@ type KBUpdateParams struct {
 	// A project's code directories, <machine>:<path>.
 	Dirs     []string `json:"dirs,omitempty"`
 	Projects []string `json:"projects,omitempty"`
-	// Refused (conflict) when the user or another extension holds anything on the project folded away; no before.
+	// Projects: refused (conflict) when the user or another extension holds anything on the project folded away; no
+	// before. Topics (an extension's, alone, with expected_fingerprint): only ever proposed, as a pending batch the user
+	// answers (docs/assistant/knowledge.md "Organizing topics").
 	MergeInto string `json:"merge_into,omitempty"`
 	// People only: this extension's own profile of the person, replacing the one it wrote before (one with no items
 	// removes it). Nobody else's profile, nor pinned or note, is touched; before.profile is the one replaced. A profile

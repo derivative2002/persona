@@ -1114,6 +1114,7 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
 | `move_points` | `[{ids, to}]`: points filed under a subtopic that exists or a new one; `to: []` is the topic itself |
 | `rename_path` | `[{path, name}]`: a subtopic's last level renamed; what is under it moves along (onto a sibling's name, the two join) |
 | `fold_path` | `[{path}]`: a subtopic folded into the level above |
+| `merge_into` | A whole-topic merge, in a call of its own: only ever proposed (below) |
 
 - **Each edit is checked on its own** and a failing one is dropped with its reason, the others applied: ids the topic
   does not hold (`point_not_found`, naming them: one unknown id refuses the whole move), a path with no point at or
@@ -1128,7 +1129,7 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   (a subtopic another pass folded away, filed into again). An applied answer gives the topic's new `fingerprint` for a
   next call.
 - **`dry_run: true`** answers the same and writes nothing. Every answer (`organize`) lists each edit's `outcome`
-  (`applied`, `dropped`, `pending`) and the `hints` the call adds, never the ones already there: over 30 points
+  (`applied`, `dropped`, `pending`, `proposed`) and the `hints` the call adds, never the ones already there: over 30 points
   directly under one subtopic, over 12 subtopics or topics under one, a subtopic of fewer than 2 points in a topic of
   20 or more, deeper than 3 levels (the same soft limits the hub refuses nothing for). `evidence`, `unlock`, `log`,
   `source` and `profile` on an organizing call are answered in `ignored`, as is `lock` on a pending call or a batch
@@ -1145,8 +1146,9 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   (HTTP 409) until it is, and every other call goes on. A decided batch (applied, undone, rejected, stale) is kept 45
   days after it was decided, and past 1,000 decided ones the oldest go; pending ones stay until answered. A file that
   does not decode is kept aside as `.organize.json.broken-<time>`, logged, and organizing goes on without it: the
-  pending batches in it are no longer offered, and the user is told nothing beyond that log line. The first read
-  that meets it does this, a topic's `kb.get` included, even on a read-only knowledge base.
+  pending batches and the rejected merges in it are no longer offered or remembered, and the user is told nothing
+  beyond that log line. The first read that meets it does this, a topic's `kb.get` included, even on a read-only
+  knowledge base.
 - **Holders** follow "Who holds a field": a parent the user or another extension holds is not changed (`held`, with the
   holder); an extension's parent is its own, unless it writes it with `lock: false` while nobody holds it (as
   elsewhere, `lock: false` adds no lock and removes none, and only `undo_batch` hands back a parent the extension
@@ -1171,8 +1173,14 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
     already confirmed answers as the first time did.
 
   Rejecting keeps it, `rejected`. A pending batch whose topics have all been removed turns `stale`.
+- **Merges are only proposed**: an extension's `merge_into` on a topic (with `expected_fingerprint`, and only `why`
+  and `dry_run` besides) becomes a pending batch of its own (`proposed`, its id in the detail, flagged when either side
+  has confirmed facts or held fields or the reason doubts itself). It is refused past 300 points together
+  (`too_many_points`: set a parent instead), and when the same merge waits already or the user rejected it
+  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Applying a merge is not
+  available yet: the user can reject one or leave it. A proposal one side of which is removed turns `stale`.
 - **Reading back**: `kb.get` on a topic gives `organizing`, the pending, applying, stale and rejected batches that name
-  it, so a pass puts what waits and what the user turned down into its next prompt. `GET /api/v1/kb-organizing` lists
+  it (merge proposals into it among them), so a pass puts what waits and what the user turned down into its next prompt. `GET /api/v1/kb-organizing` lists
   every batch kept, newest first.
 
 For example, an extension moves two points of a topic `greenhouse` into a new subtopic, checked first:

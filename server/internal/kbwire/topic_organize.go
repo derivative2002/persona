@@ -66,6 +66,7 @@ const (
 	TopicOpMovePoints TopicOpKind = "move_points"
 	TopicOpRenamePath TopicOpKind = "rename_path"
 	TopicOpFoldPath   TopicOpKind = "fold_path"
+	TopicOpMergeInto  TopicOpKind = "merge_into"
 	TopicOpPaths      TopicOpKind = "paths"
 	TopicOpTopic      TopicOpKind = "topic"
 )
@@ -74,11 +75,12 @@ const (
 type TopicOpOutcome string
 
 const (
-	TopicOpApplied TopicOpOutcome = "applied" // written (on a dry run: would be)
-	TopicOpDropped TopicOpOutcome = "dropped" // refused, with a reason; nothing of it written
-	TopicOpPending TopicOpOutcome = "pending" // checked and kept in a pending batch for the user
-	TopicOpUndone  TopicOpOutcome = "undone"  // put back by an undo
-	TopicOpSkipped TopicOpOutcome = "skipped" // left by an undo: changed again since the batch, or not safe to put back
+	TopicOpApplied  TopicOpOutcome = "applied"  // written (on a dry run: would be)
+	TopicOpDropped  TopicOpOutcome = "dropped"  // refused, with a reason; nothing of it written
+	TopicOpPending  TopicOpOutcome = "pending"  // checked and kept in a pending batch for the user
+	TopicOpProposed TopicOpOutcome = "proposed" // a whole-topic merge: kept as a pending batch of its own, never applied
+	TopicOpUndone   TopicOpOutcome = "undone"   // put back by an undo
+	TopicOpSkipped  TopicOpOutcome = "skipped"  // left by an undo: changed again since the batch, or not safe to put back
 )
 
 // TopicOpReason is why an edit was dropped or skipped.
@@ -93,9 +95,13 @@ const (
 	TopicOpParentSelf    TopicOpReason = "parent_self"
 	TopicOpParentCycle   TopicOpReason = "parent_cycle"
 	TopicOpParentMissing TopicOpReason = "parent_not_found"
-	TopicOpHeld          TopicOpReason = "held"    // the user or another extension holds the field (detail: who)
-	TopicOpStale         TopicOpReason = "stale"   // the topic changed since the fingerprint the edit was made against
-	TopicOpChanged       TopicOpReason = "changed" // an undo found the value changed again since the batch
+	TopicOpHeld          TopicOpReason = "held"            // the user or another extension holds the field (detail: who)
+	TopicOpTooManyPoints TopicOpReason = "too_many_points" // a merge past a topic's 300 points: set a parent instead
+	TopicOpMergeSelf     TopicOpReason = "merge_self"
+	TopicOpMergeMissing  TopicOpReason = "merge_not_found"
+	TopicOpRejected      TopicOpReason = "rejected" // the user rejected the same merge before (detail: the batch)
+	TopicOpStale         TopicOpReason = "stale"    // the topic changed since the fingerprint the edit was made against
+	TopicOpChanged       TopicOpReason = "changed"  // an undo found the value changed again since the batch
 )
 
 // TopicOpResult is one edit's outcome: which list it came from and its place there, on which topic. An undo answers
@@ -166,6 +172,7 @@ type TopicBatchEdit struct {
 	PointsFingerprint string    `json:"points_fingerprint,omitempty"`
 	ParentCreated     time.Time `json:"parent_created,omitzero"`
 	TopicEdits
+	MergeInto string `json:"merge_into,omitempty"`
 }
 
 // TopicBatch is a batch as kb.get shows it on the topics it names: who made it, when, why, where it stands, and the

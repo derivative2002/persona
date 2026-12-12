@@ -54,7 +54,8 @@ type Detail struct {
 	// Fingerprint: a topic's points and the fields organizing reads, as one opaque string, for an organizing
 	// kb.update's expected_fingerprint (docs/assistant/knowledge.md "Organizing topics").
 	Fingerprint string `json:"fingerprint,omitempty"`
-	// Organizing: the pending, applying, stale and rejected organizing batches that name a topic.
+	// Organizing: the pending, applying, stale and rejected organizing batches (merge proposals among them) that name
+	// a topic.
 	Organizing []TopicBatch `json:"organizing,omitempty"`
 	// Profiles: a person's profiles by writer ("user", "ext:<id>"), as written (Summary shows them too); none when no
 	// one wrote one.
