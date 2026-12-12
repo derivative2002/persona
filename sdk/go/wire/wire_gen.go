@@ -8936,6 +8936,32 @@ type KBUpdateParams struct {
 	Evidence []KBEvidence `json:"evidence,omitempty"`
 	// Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it.
 	Unlock []string `json:"unlock,omitempty"`
+	// Topics, organizing: the slug of the topic to sit under, empty for the top level. Needs expected_fingerprint; a
+	// topic changed since is stale and nothing is written.
+	Parent *string `json:"parent,omitempty"`
+	// Topics, organizing: points moved to a subtopic that exists or a new one.
+	MovePoints []KBTopicMove `json:"move_points,omitempty"`
+	// Topics, organizing: a subtopic given a new name.
+	RenamePath []KBTopicRename `json:"rename_path,omitempty"`
+	// Topics, organizing: a subtopic folded into the level above.
+	FoldPath []KBTopicFold `json:"fold_path,omitempty"`
+	// Topics, organizing: one line on why, kept with the batch.
+	Why string `json:"why,omitempty"`
+	// Topics, organizing: the topic's fingerprint as kb.get showed it; the call is refused whole (stale, with no
+	// fingerprint: read the topic again) when the topic changed since.
+	ExpectedFingerprint string `json:"expected_fingerprint,omitempty"`
+	// Topics, organizing: check and answer, write nothing.
+	DryRun bool `json:"dry_run,omitempty"`
+	// Topics, organizing: check and keep the edits in a pending batch for the user to confirm; nothing is written.
+	Pending bool `json:"pending,omitempty"`
+	// Topics, organizing: add this call's edits to a batch of the same writer that is still open.
+	Batch KBTopicBatchID `json:"batch,omitempty"`
+	// Topics: the user's yes to a pending batch; kb.update cannot confirm.
+	ConfirmBatch KBTopicBatchID `json:"confirm_batch,omitempty"`
+	// Topics: the user's no to a pending batch; kb.update cannot reject.
+	RejectBatch KBTopicBatchID `json:"reject_batch,omitempty"`
+	// Topics: put back what a batch of this extension applied.
+	UndoBatch KBTopicBatchID `json:"undo_batch,omitempty"`
 }
 
 type KBUpdateResult struct {
@@ -8946,6 +8972,8 @@ type KBUpdateResult struct {
 	// Fields the update carried that its kind does not use (a person's summary and log, for one), and links to make that
 	// the user removed: not applied, each with why.
 	Ignored []KBIgnoredField `json:"ignored,omitempty"`
+	// An organizing call on a topic: every edit's outcome, the new thresholds it left, and its batch.
+	Organize *KBTopicOrganizeResult `json:"organize,omitempty"`
 }
 
 // KBRecordingID: A recording's UUID, picked by the extension so a retry lands on the same recording.
