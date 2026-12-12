@@ -4,7 +4,7 @@ package kb
 // practices, pitfalls, facts, open questions) is pulled out of the projects' timelines and the chats' summaries
 // (topic_distill.go) and filed by subject: a topic (a system, a product, an area) holds points under subtopics, at any
 // depth, merged into it by the model one edit at a time (topic_merge.go). A topic may sit under another topic, its
-// parent, which only the user sets (topic_tree.go).
+// parent (topic_tree.go); organizing passes arrange the tree and the subtopics through topic_organize.go.
 //
 // On disk, topics/<slug>/:
 //   - meta.json: the Topic (name, one line, aliases, counts, the entries its points came from, tagging);
@@ -56,7 +56,8 @@ type Topic struct {
 	// Note: one line on what the topic is (the merge writes it; a hand edit locks it).
 	Note    string   `json:"note,omitempty"`
 	Aliases []string `json:"aliases,omitempty"`
-	// Parent: the slug of the topic this one sits under ("" at the top level); only the user sets it (topic_tree.go).
+	// Parent: the slug of the topic this one sits under ("" at the top level): the user's, or an organizing pass's
+	// (topic_tree.go, topic_organize.go).
 	Parent string `json:"parent,omitempty"`
 	Points int    `json:"points"` // how many points points.json holds
 	// Projects and Chats: the entries the points came from (most points first), shown as the topic's links.
@@ -428,6 +429,11 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 		if err := s.putTopicMark(KindProject, slug, topicMark{}); err != nil {
 			return removed, err
 		}
+	}
+	// Pending organizing batches about nothing now (topic_organize_log.go). The topics are gone already: a failure here
+	// is logged and leaves the batches waiting, and the forgetting goes on.
+	if err := e.topicsRemoved(removed, now); err != nil {
+		e.logf("forgetting topics %v: their organizing batches stay as they are: %v", removed, err)
 	}
 	return removed, nil
 }
