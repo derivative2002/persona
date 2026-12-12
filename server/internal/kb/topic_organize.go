@@ -16,6 +16,9 @@ package kb
 // the pipeline writes only a free parent and holds nothing. The points belong to the curation (topics.go): nobody holds
 // a point's path, so the subtopic edits have no holder to check.
 //
+// A pass may also make a topic: a group with a name and one line and no points, for topics to sit under (new_group,
+// topic_organize_group.go), in a call of its own or in a pending batch ahead of the parent edits that name it.
+//
 // On disk: topics/.organize.json holds the batches (topic_organize_log.go). Every write is recorded there first, with
 // what an undo puts back, and only then made (applying), so a stop in between is settled the next time: the user's
 // confirmation finished, any other write put back.
@@ -160,8 +163,12 @@ type organizeCall struct {
 
 // OrganizeTopic takes one topic's organizing edits from writer (ExtensionWriter(id) or PipelineWriter; the user's
 // come through ConfirmTopicBatch). lock is kb.update's lock (unset is true). It answers with every edit's outcome; it
-// refuses the call whole, writing nothing, when o.ExpectedFingerprint is not the topic's fingerprint now (Stale).
+// refuses the call whole, writing nothing, when o.ExpectedFingerprint is not the topic's fingerprint now (Stale). A call
+// that makes the topic as a group (o.NewGroup) has no fingerprint, the topic not being there yet.
 func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock bool, now time.Time) (TopicOrganizeResult, error) {
+	if o.NewGroup != nil { // the topic does not exist yet: no fingerprint, no subtopic edits (topic_organize_group.go)
+		return e.organizeNewGroup(slug, o, writer, lock, now)
+	}
 	switch {
 	case e.Store.ReadOnly():
 		return TopicOrganizeResult{}, ErrReadOnly
@@ -237,6 +244,9 @@ func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock
 		}
 	}
 	all := s.Topics()
+	if join != nil && o.Pending { // the groups a pending batch makes are there for a parent to name
+		all = append(all, batchGroups(join, call)...)
+	}
 	parents := TopicParents(all)
 	if join != nil && o.Pending { // a pending batch's earlier parents count for its cycles
 		for _, ed := range join.Edits {
@@ -349,6 +359,9 @@ func plannedOps(slug string, ed TopicEdits) []TopicOpResult {
 		for i := range n {
 			out = append(out, TopicOpResult{Topic: slug, Op: op, Index: i})
 		}
+	}
+	if ed.NewGroup != nil {
+		add(kbwire.TopicOpNewGroup, 1)
 	}
 	add(kbwire.TopicOpMovePoints, len(ed.MovePoints))
 	add(kbwire.TopicOpRenamePath, len(ed.RenamePath))

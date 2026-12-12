@@ -436,6 +436,16 @@
       },
       "required": ["path"]
     },
+    "KBTopicGroup": {
+      "description": "A topic made to hold other topics: a name and one line, no points of its own. The call that makes it names its slug as the topic.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "description": "At most 40 characters, and no other topic's name, slug or alias."},
+        "note": {"type": "string", "description": "One line on what the group holds."}
+      },
+      "required": ["name"]
+    },
     "KBTopicOpResult": {
       "description": "What became of one organizing edit.",
       "type": "object",
@@ -443,7 +453,7 @@
       "properties": {
         "topic": {"type": "string", "description": "The topic the edit is of."},
         "op": {"$ref": "#/$defs/KBTopicOpKind"},
-        "index": {"type": "integer", "minimum": 0, "description": "Its place in its list (0 for parent and merge_into); for an undo, the call of the batch it undoes."},
+        "index": {"type": "integer", "minimum": 0, "description": "Its place in its list (0 for new_group, parent and merge_into); for an undo, the call of the batch it undoes."},
         "outcome": {"$ref": "#/$defs/KBTopicOpOutcome"},
         "reason": {"$ref": "#/$defs/KBTopicOpReason"},
         "detail": {"type": "string", "description": "What the reason is about: the ids not found, who holds the parent, the batch."}
@@ -451,9 +461,9 @@
       "required": ["topic", "op", "index", "outcome"]
     },
     "KBTopicOpKind": {
-      "description": "The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back) or topic (a topic gone or made again).",
+      "description": "The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back), new_group (a group taken away again) or topic (a topic gone or made again).",
       "type": "string",
-      "enum": ["parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"],
+      "enum": ["new_group", "parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"],
       "x-enum": "closed"
     },
     "KBTopicOpOutcome": {
@@ -466,7 +476,8 @@
       "description": "Why an organizing edit was dropped or skipped.",
       "type": "string",
       "enum": ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle",
-               "parent_not_found", "held", "too_many_points", "merge_self", "merge_not_found", "rejected", "stale", "changed"],
+               "parent_not_found", "held", "too_many_points", "merge_self", "merge_not_found", "rejected", "stale", "changed",
+               "name_taken", "slug_taken", "too_many_topics", "not_empty"],
       "x-enum": "closed"
     },
     "KBTopicHint": {
@@ -507,9 +518,10 @@
       "additionalProperties": false,
       "properties": {
         "topic": {"type": "string"},
-        "tree_fingerprint": {"type": "string", "description": "The topic itself, its parent and who holds it, when the edits were checked: a confirmation needs it unchanged."},
+        "tree_fingerprint": {"type": "string", "description": "The topic itself, its parent and who holds it, when the edits were checked: a confirmation needs it unchanged. Empty for a new group, which is no topic yet: a confirmation checks that its slug and name are free still."},
         "points_fingerprint": {"type": "string", "description": "Its points' ids, paths, kinds and texts, for edits that move points: a confirmation needs them unchanged too."},
         "parent_created": {"type": "string", "format": "date-time", "description": "When the topic parent names was made: a confirmation sets the parent only under that same topic."},
+        "new_group": {"$ref": "#/$defs/KBTopicGroup", "x-go-pointer": true, "description": "The topic is made as a group (a confirmation makes it before any parent is set); absent when not."},
         "parent": {"type": "string", "x-go-pointer": true, "description": "The parent set, empty for the top level; absent when none."},
         "move_points": {"type": "array", "items": {"$ref": "#/$defs/KBTopicMove"}},
         "rename_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicRename"}},
@@ -688,6 +700,7 @@
         "communication_style": {"type": "string", "x-go-pointer": true, "description": "Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an empty string clears it."},
         "evidence": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/KBEvidence"}, "description": "Kept as the provenance of the fields this write holds."},
         "unlock": {"type": "array", "items": {"type": "string"}, "description": "Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it."},
+        "new_group": {"$ref": "#/$defs/KBTopicGroup", "x-go-pointer": true, "description": "Topics, organizing: make the topic id (its slug, which must be free) as a group: a name and one line, no points of its own, for other topics to sit under. It takes parent, why, dry_run, pending and batch, and no expected_fingerprint (there is no topic to read yet); in a pending batch, a later call's parent may name the group."},
         "parent": {"type": "string", "x-go-pointer": true, "description": "Topics, organizing: the slug of the topic to sit under, empty for the top level. Needs expected_fingerprint; a topic changed since is stale and nothing is written."},
         "move_points": {"type": "array", "items": {"$ref": "#/$defs/KBTopicMove"}, "maxItems": 60, "description": "Topics, organizing: points moved to a subtopic that exists or a new one."},
         "rename_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicRename"}, "maxItems": 60, "description": "Topics, organizing: a subtopic given a new name."},
