@@ -59,6 +59,8 @@ type fakeHub struct {
 	daySent  func(assistantwire.KBDayParams) (assistantwire.KBDayResult, error) // DaySent; nil: no recording module
 	// sentMarks: DaySent is the root's own (rootDayHub), the day with the owner's sends marked from the store's ledger.
 	sentMarks bool
+	// topicsOn is what TopicsNow answers (the topics are off unless a test turns them on).
+	topicsOn bool
 }
 
 var _ Host = (*fakeHub)(nil)
@@ -231,7 +233,18 @@ func (f *fakeHub) setOwnerAliases(aliases ...string) {
 }
 
 func (f *fakeHub) RequestCtxLang(ctx context.Context) i18n.Lang { return f.Lang(ctx) }
-func (f *fakeHub) TopicsNow() bool                              { return false }
+func (f *fakeHub) TopicsNow() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.topicsOn
+}
+
+// setTopics turns the topics on or off, as the assistant's setting does.
+func (f *fakeHub) setTopics(on bool) {
+	f.mu.Lock()
+	f.topicsOn = on
+	f.mu.Unlock()
+}
 func (f *fakeHub) ModuleSwitch() moduleswitch.Set {
 	f.mu.Lock()
 	defer f.mu.Unlock()
