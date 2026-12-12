@@ -508,6 +508,9 @@ type Rounds struct {
 type kbScans struct {
 	last time.Time
 	more bool
+	// state is what other lanes read of it (the organize lane asks whether the topics lane has work left, kb_organize.go),
+	// so it alone is atomic: 0 no run yet, 1 the last run left no work, 2 it stopped at its cap with work left.
+	state atomic.Int32
 }
 
 // due reports whether the steps run in a round at now.
@@ -516,7 +519,13 @@ func (r *kbScans) due(now time.Time) bool {
 }
 
 // ran records a run that started at now, and whether it stopped at a cap with work left.
-func (r *kbScans) ran(now time.Time, more bool) { r.last, r.more = now, more }
+func (r *kbScans) ran(now time.Time, more bool) {
+	r.last, r.more = now, more
+	r.state.Store(map[bool]int32{false: 1, true: 2}[more])
+}
+
+// settled reports whether the lane has run, and its last run left no work: another lane may call it.
+func (r *kbScans) settled() bool { return r.state.Load() == 1 }
 
 // kbPrepare is what a round checks before it starts lanes, quickly, on the loop's goroutine: nothing when the
 // knowledge base is read-only or the user's zone cannot be read (false: the lanes wait for the next round); else the
