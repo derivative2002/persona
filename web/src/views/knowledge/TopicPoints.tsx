@@ -63,13 +63,13 @@ function Nested({ g, links, onOpen }: { g: PointGroup; links?: KBEntry[] | null;
   return (
     <div className="border-t border-line first:border-t-0" data-subtopic-depth={levels}>
       <div className={indent}>
-        <h4 className="px-4 pt-3 text-[12px] font-semibold text-ink-2">
+        <h4 className="px-4 pt-3 text-label font-semibold text-ink-2">
           {g.path[g.path.length - 1]}
           <span className="ml-1.5 font-normal text-ink-3 tabular-nums">{count(g)}</span>
         </h4>
         {deep && (
           <>
-            <p className="px-4 pt-0.5 text-[11.5px] text-ink-3">{t("knowledge-topicpoints.deep_crumb", { path: g.path.slice(0, -1).join(" › ") })}</p>
+            <p className="px-4 pt-0.5 text-submeta text-ink-3">{t("knowledge-topicpoints.deep_crumb", { path: g.path.slice(0, -1).join(" › ") })}</p>
             <p className="px-4 pt-0.5 text-label text-attention">{t("knowledge-topicpoints.deep_hint", { levels, suggested: SUGGESTED_DEPTH })}</p>
           </>
         )}
