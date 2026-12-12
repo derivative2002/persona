@@ -1048,6 +1048,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			t.Parent = parent
 			t.LockedFields = addUnique(t.LockedFields, "parent")
 			slices.Sort(t.LockedFields)
+			delete(t.Provenance, "parent") // the user takes over an organizing extension's hold (topic_organize.go)
 		}
 		tagUpdate(u, &t.Tagging)
 		protectUpdate(u, &t.Tagging, le)
