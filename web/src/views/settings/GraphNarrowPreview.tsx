@@ -11,7 +11,7 @@ const STEPS = ["graph_preview_step_1", "graph_preview_step_2", "graph_preview_st
 /** A sample node: the graph node's card surface, radius and hairline border at miniature size. */
 function Node({ text, wrap }: { text: string; wrap?: boolean }) {
   return (
-    <span className={cx("block w-[88px] shrink-0 rounded-[6px] border border-line bg-surface px-1.5 py-1 text-[10.5px] leading-tight font-medium text-ink", wrap ? "line-clamp-2 break-words" : "truncate")}>
+    <span className={cx("block w-[88px] shrink-0 rounded-chip border border-line bg-surface px-1.5 py-1 text-submeta leading-tight font-medium text-ink", wrap ? "line-clamp-2 break-words" : "truncate")}>
       {text}
     </span>
   );
