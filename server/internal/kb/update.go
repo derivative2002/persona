@@ -394,6 +394,14 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	}
 	if kind == KindTopic {
 		d.Points = e.Store.TopicPoints(id)
+		// The fingerprint is of what this answer shows, so edits made from it are checked against it (topic_organize.go).
+		var t Topic
+		if json.Unmarshal(d.Meta, &t) == nil {
+			d.Fingerprint = organizeFingerprint(&t, d.Points)
+		}
+		if b := e.TopicBatches(d.ID); len(b) > 0 {
+			d.Organizing = b
+		}
 	}
 	if kind == KindPerson {
 		if all := e.Store.profiles(SafeID(id)); len(all) > 0 {
