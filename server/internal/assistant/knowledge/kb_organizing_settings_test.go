@@ -66,7 +66,7 @@ func TestKBOrganizingSettingsRoutes(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"no switch":       `{}`,
-		"unknown field":   `{"enabled":true,"weekly":true}`,
+		"unknown field":   `{"enabled":true,"daily":true}`, // the design's first name for the switch, never a field
 		"too many topics": `{"enabled":true,"limits":{"daily_topics":61}}`,
 		"negative calls":  `{"enabled":true,"limits":{"daily_calls":-1}}`,
 		"not json":        `{"enabled":`,
@@ -102,5 +102,76 @@ func TestKBOrganizingRoutesAreRegistered(t *testing.T) {
 		if !slices.Contains(assistantwire.Routes, pattern) {
 			t.Errorf("%s is not among the relayed routes", pattern)
 		}
+	}
+}
+
+// The weekly pass's fields: a document an earlier version saved (only enabled and the daily limits) reads on as it
+// is, and its weekly pass follows the switch; weekly is true, false or null (follows), and what a PUT leaves out stays;
+// expected_weekly tells null from false; the computer, launcher and model are taken as given (the server fills in
+// none) and a model that is not one is refused; the weekly limits are filled in, and refused out of range.
+func TestKBOrganizingSettingsWeekly(t *testing.T) {
+	f := newFakeHub()
+	st := newKBStore()
+	s := kbServiceOn(t, f, st, t.TempDir(), nil)
+	st.SetRaw(OrganizingKey, []byte(`{"enabled":true,"limits":{"daily_topics":5}}`)) // as the daily change saved it
+	put := func(body string) (int, kbOrganizingDoc) {
+		r := httptest.NewRequest("PUT", "/api/v1/kb/organizing/settings", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		serveHTTP(s, w, r)
+		var d kbOrganizingDoc
+		_ = json.Unmarshal(w.Body.Bytes(), &d)
+		return w.Code, d
+	}
+	doc := s.kbOrganizingNow()
+	if !doc.Enabled || doc.Weekly != nil || !doc.weeklyOn() || doc.Machine != "" || doc.topics() != 5 {
+		t.Fatalf("an earlier document: %+v", doc)
+	}
+	if l := doc.weeklyLimits(true); l != (organizeWeeklyLimits{Topics: 20, SerialTopics: 10, Agents: 12, Ops: 200, Merges: 10, TopicBytes: 48 << 10, MainBytes: 40 << 10, Minutes: 40}) {
+		t.Fatalf("first round's limits: %+v", l)
+	}
+	if l := doc.weeklyLimits(false); l.Ops != 60 || l.TopicBytes != 9<<10 || l.MainBytes != 30<<10 {
+		t.Fatalf("a later round's limits: %+v", l)
+	}
+	code, d := put(`{"enabled":true,"weekly":false,"machine":"studio","launcher":"claude","model":"a-model"}`)
+	if code != 200 || d.Weekly == nil || *d.Weekly || d.weeklyOn() || d.Machine != "studio" || d.Launcher != "claude" || d.Model != "a-model" || d.Limits.DailyTopics != 5 || d.Limits.WeeklyOps != 60 {
+		t.Fatalf("PUT: %d %+v", code, d)
+	}
+	if code, d = put(`{"enabled":true}`); code != 200 || d.Weekly == nil || d.Machine != "studio" || d.Model != "a-model" { // not sent: as they were
+		t.Fatalf("a PUT of the switch alone: %d %+v", code, d)
+	}
+	if code, _ = put(`{"enabled":true,"weekly":true,"expected_weekly":null}`); code != 409 { // it is false, not unset
+		t.Fatalf("expected_weekly null against false: HTTP %d", code)
+	}
+	if code, d = put(`{"enabled":true,"weekly":null,"expected_weekly":false}`); code != 200 || d.Weekly != nil || !d.weeklyOn() {
+		t.Fatalf("weekly back to following the switch: %d %+v", code, d)
+	}
+	if code, _ = put(`{"enabled":true,"weekly":true,"expected_weekly":false}`); code != 409 { // unset, not false
+		t.Fatalf("expected_weekly false against unset: HTTP %d", code)
+	}
+	if code, d = put(`{"enabled":false,"expected_weekly":null}`); code != 200 || d.weeklyOn() {
+		t.Fatalf("the switch off: %d %+v", code, d)
+	}
+	if code, d = put(`{"enabled":true,"machine":"","launcher":""}`); code != 200 || d.Machine != "" || d.Launcher != "" {
+		t.Fatalf("the computer cleared: %d %+v", code, d)
+	}
+	for name, body := range map[string]string{
+		"weekly not a switch":  `{"enabled":true,"weekly":"yes"}`,
+		"a model that is none": `{"enabled":true,"model":"two words"}`,
+		"a launcher in spaces": `{"enabled":true,"launcher":" claude"}`,
+		"too many minutes":     `{"enabled":true,"limits":{"weekly_minutes":121}}`,
+		"no agents":            `{"enabled":true,"limits":{"weekly_agents":-1}}`,
+		"a computer too long":  `{"enabled":true,"machine":"` + strings.Repeat("m", organizingNameMost+1) + `"}`,
+	} {
+		if code, _ := put(body); code != 400 {
+			t.Errorf("%s: HTTP %d", name, code)
+		}
+	}
+	if code, d = put(`{"enabled":true,"limits":{"weekly_first_ops":150,"weekly_minutes":30}}`); code != 200 || d.weeklyLimits(true).Ops != 150 || d.weeklyLimits(false).Minutes != 30 {
+		t.Fatalf("weekly limits: %d %+v", code, d.Limits)
+	}
+	var stored map[string]any
+	raw, _ := st.Raw(OrganizingKey)
+	if err := json.Unmarshal(raw, &stored); err != nil || stored["weekly"] != nil || stored["machine"] != nil {
+		t.Fatalf("the stored document leaves out what is unset: %s", raw)
 	}
 }
