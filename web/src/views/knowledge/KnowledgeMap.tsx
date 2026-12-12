@@ -445,9 +445,11 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   const drag = useMemo<DragApi>(() => ({ canDrop, onDrop: drop }), [canDrop, drop]);
   const dragEnabled = view === "tree" && mode === "tree" && tree.list ? drag : undefined;
   const onMenu = view === "tree" && tree.list ? (n: MapNode, at: MenuAt) => { if (n.project) setMenu({ node: n, at }); } : undefined;
+  // The topic tree (root.tree) opens its panel as a sheet on a narrow screen too, where the side panel is not shown.
+  const topicSheet = view === "topics" && root?.tree === true;
   const choose = (n: MapNode) => {
     setSel(n.id);
-    if (view === "tree" && n.project) setSheet(true);
+    if ((view === "tree" && n.project) || (topicSheet && n.kind !== "root")) setSheet(true);
   };
   const panel = (n: MapNode) => view === "tree"
     ? n.project
@@ -514,7 +516,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
           <aside aria-label={t("knowledge-knowledgemap.details")} className="hidden w-[380px] shrink-0 overflow-y-auto border-l border-line bg-surface lg:block">
             {selected && panel(selected)}
           </aside>
-          {view === "tree" && sheet && selected?.project && (
+          {sheet && ((view === "tree" && selected?.project) || (topicSheet && selected && selected.kind !== "root")) && (
             // phone and narrow windows: the same panel as a sheet from the bottom
             <div className="fixed inset-x-0 bottom-0 z-30 max-h-[62vh] overflow-y-auto rounded-t-[16px] bg-surface shadow-overlay lg:hidden" data-tree-sheet="">
               <div className="sticky top-0 z-[1] flex justify-end bg-surface px-3 pt-2"><IconButton icon="x" label={t("knowledge-knowledgemap.close")} size={28} onClick={() => setSheet(false)} /></div>
