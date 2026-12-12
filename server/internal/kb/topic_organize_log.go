@@ -45,11 +45,13 @@ const (
 	maxPendingPerWriter = 50
 )
 
-// organizeLog is topics/.organize.json. waiting is not stored: the topics of the batches a stop left applying that
-// could not be settled this time, each with its batch (organizeLogRecovered).
+// organizeLog is topics/.organize.json. Rejected are the merges the user rejected, kept apart from the batches and
+// so not with them (topic_organize_merge.go). waiting is not stored: the topics of the batches a stop left applying
+// that could not be settled this time, each with its batch (organizeLogRecovered).
 type organizeLog struct {
-	Batches []organizeBatch `json:"batches"`
-	waiting map[string]TopicBatchID
+	Batches  []organizeBatch `json:"batches"`
+	Rejected []rejectedMerge `json:"rejected,omitempty"`
+	waiting  map[string]TopicBatchID
 }
 
 // organizeBatch is a batch as stored: what kb.get shows, who applied it (the user for a confirmed one), what an undo
@@ -403,10 +405,10 @@ func (l *organizeLog) pendingBy(writer string) int {
 	return n
 }
 
-// names: the batch has edits of topic slug. A batch action names a topic of the batch as kb.update's id, so a
-// mistyped batch id cannot reach another pass's batch unnoticed.
+// names: the batch has edits of topic slug, or proposes merging into it. A batch action names a topic of the batch as
+// kb.update's id, so a mistyped batch id cannot reach another pass's batch unnoticed.
 func (b *organizeBatch) names(slug string) bool {
-	return slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool { return ed.Topic == slug })
+	return slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool { return ed.Topic == slug || ed.MergeInto == slug })
 }
 
 // topics are the topics b has edits of.
@@ -418,9 +420,11 @@ func (b *organizeBatch) topics() []string {
 	return out
 }
 
-// orphaned: every topic b edits is in gone.
+// orphaned: every topic b edits is in gone (a merge proposal: either side).
 func (b *organizeBatch) orphaned(gone map[string]bool) bool {
-	return !slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool { return !gone[ed.Topic] })
+	return !slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool {
+		return !gone[ed.Topic] && (ed.MergeInto == "" || !gone[ed.MergeInto])
+	})
 }
 
 func newBatchID(now time.Time) TopicBatchID {

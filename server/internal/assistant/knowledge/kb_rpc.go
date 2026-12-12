@@ -478,10 +478,10 @@ func (c *Component) kbUpdateRPC(ctx context.Context, update assistantwire.KBUpda
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	if update.Kind == kb.KindTopic && organizing(update) {
+	if update.Kind == kb.KindTopic && organizing(update, extension) {
 		return topicOrganizeRPC(e, update, extension) // kb_topic_organize.go
 	}
-	if organizing(update) {
+	if organizing(update, "") {
 		return nil, kbInvalidParams(method, "parent, move_points, rename_path, fold_path and the batch fields are for topics")
 	}
 	if extension != "" {

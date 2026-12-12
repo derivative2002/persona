@@ -227,7 +227,7 @@
         "speakers": {"$ref": "#/$defs/KBDetailSpeakers", "x-go-pointer": true, "description": "A hub-transcribed meeting's speaker list and timeline (docs/assistant/meeting-minutes.md \"Speakers (#17674)\"); absent when the meeting has no speaker timeline."},
         "points": {"type": "array", "items": {"$ref": "#/$defs/KBTopicPoint"}, "description": "A topic's knowledge points (docs/assistant/knowledge.md \"Topics\")."},
         "fingerprint": {"type": "string", "description": "A topic's fingerprint for an organizing call's expected_fingerprint (docs/assistant/knowledge.md \"Organizing topics\")."},
-        "organizing": {"type": "array", "items": {"$ref": "#/$defs/KBTopicBatch"}, "description": "The pending, applying, stale and rejected organizing batches that name a topic."},
+        "organizing": {"type": "array", "items": {"$ref": "#/$defs/KBTopicBatch"}, "description": "The pending, applying, stale and rejected organizing batches that name a topic, merge proposals among them."},
         "profiles": {"type": "object", "additionalProperties": {"$ref": "#/$defs/KBProfileRecord"}, "description": "A person's profiles by writer (\"user\", \"ext:<id>\"), as written; summary shows them too (docs/assistant/knowledge.md \"Person profiles\")."},
         "paused": {"type": "string", "description": "A recording's in-flight state that nothing can settle, as KBEntry.paused: module_off when the recording module is off. Derived when read, never stored."},
         "project_mode": {"type": "string", "description": "Reference-only for a project that stores pointers. Omitted means full."},
@@ -443,7 +443,7 @@
       "properties": {
         "topic": {"type": "string", "description": "The topic the edit is of."},
         "op": {"$ref": "#/$defs/KBTopicOpKind"},
-        "index": {"type": "integer", "minimum": 0, "description": "Its place in its list (0 for parent); for an undo, the call of the batch it undoes."},
+        "index": {"type": "integer", "minimum": 0, "description": "Its place in its list (0 for parent and merge_into); for an undo, the call of the batch it undoes."},
         "outcome": {"$ref": "#/$defs/KBTopicOpOutcome"},
         "reason": {"$ref": "#/$defs/KBTopicOpReason"},
         "detail": {"type": "string", "description": "What the reason is about: the ids not found, who holds the parent, the batch."}
@@ -453,20 +453,20 @@
     "KBTopicOpKind": {
       "description": "The edit an outcome is about: its list, or in an undo's answer paths (the points a topic got back) or topic (a topic gone or made again).",
       "type": "string",
-      "enum": ["parent", "move_points", "rename_path", "fold_path", "paths", "topic"],
+      "enum": ["parent", "move_points", "rename_path", "fold_path", "merge_into", "paths", "topic"],
       "x-enum": "closed"
     },
     "KBTopicOpOutcome": {
       "description": "What became of one organizing edit.",
       "type": "string",
-      "enum": ["applied", "dropped", "pending", "undone", "skipped"],
+      "enum": ["applied", "dropped", "pending", "proposed", "undone", "skipped"],
       "x-enum": "closed"
     },
     "KBTopicOpReason": {
       "description": "Why an organizing edit was dropped or skipped.",
       "type": "string",
       "enum": ["point_not_found", "path_not_found", "bad_path", "bad_name", "no_change", "parent_self", "parent_cycle",
-               "parent_not_found", "held", "stale", "changed"],
+               "parent_not_found", "held", "too_many_points", "merge_self", "merge_not_found", "rejected", "stale", "changed"],
       "x-enum": "closed"
     },
     "KBTopicHint": {
@@ -513,7 +513,8 @@
         "parent": {"type": "string", "x-go-pointer": true, "description": "The parent set, empty for the top level; absent when none."},
         "move_points": {"type": "array", "items": {"$ref": "#/$defs/KBTopicMove"}},
         "rename_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicRename"}},
-        "fold_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicFold"}}
+        "fold_path": {"type": "array", "items": {"$ref": "#/$defs/KBTopicFold"}},
+        "merge_into": {"type": "string", "description": "A whole-topic merge the user is asked about, never applied by a pass."}
       },
       "required": ["topic", "tree_fingerprint"]
     },
@@ -682,7 +683,7 @@
         "people": {"type": "array", "items": {"type": "string"}},
         "dirs": {"type": "array", "items": {"type": "string"}, "description": "A project's code directories, <machine>:<path>."},
         "projects": {"type": "array", "items": {"type": "string"}},
-        "merge_into": {"type": "string", "description": "Refused (conflict) when the user or another extension holds anything on the project folded away; no before."},
+        "merge_into": {"type": "string", "description": "Projects: refused (conflict) when the user or another extension holds anything on the project folded away; no before. Topics (an extension's, alone, with expected_fingerprint): only ever proposed, as a pending batch the user answers (docs/assistant/knowledge.md \"Organizing topics\")."},
         "profile": {"$ref": "#/$defs/KBPersonProfile", "x-go-pointer": true, "description": "People only: this extension's own profile of the person, replacing the one it wrote before (one with no items removes it). Nobody else's profile, nor pinned or note, is touched; before.profile is the one replaced. A profile breaking a rule is invalid_params and nothing is written."},
         "communication_style": {"type": "string", "x-go-pointer": true, "description": "Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an empty string clears it."},
         "evidence": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/KBEvidence"}, "description": "Kept as the provenance of the fields this write holds."},
