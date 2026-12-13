@@ -406,7 +406,8 @@ func TestKBOrganizeWeeklyRound(t *testing.T) {
 		}
 	}
 	prompt, _ := p["prompt"].(string)
-	for _, want := range []string{run.ID, "shed、beds", organizeWeeklyList, organizeWeeklyMarker, "model: 'sonnet'", "第一轮", "最多 200 条", "最多 12 个 Agent"} {
+	for _, want := range []string{run.ID, "shed, beds", organizeWeeklyList, organizeWeeklyMarker, "model: 'sonnet'", "This is the first round",
+		"at most 200 entries", "At most 12 agents", "your summary in Simplified Chinese."} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the prompt lacks %q", want)
 		}
@@ -594,7 +595,7 @@ func TestKBOrganizeWeeklyUltracodeRefused(t *testing.T) {
 				t.Fatalf("starts: %v / %v", starts[0]["ultracode"], starts[1]["ultracode"])
 			}
 			prompt, _ := starts[1]["prompt"].(string)
-			if !strings.Contains(prompt, "没有工作流") || strings.Contains(prompt, "model: 'sonnet'") {
+			if !strings.Contains(prompt, "This session has no workflow") || strings.Contains(prompt, "model: 'sonnet'") {
 				t.Fatalf("the second start's prompt is not a serial one:\n%s", prompt)
 			}
 			if !strings.Contains(run.Serial, code) || !slices.Equal(run.Topics, []string{"shed"}) {

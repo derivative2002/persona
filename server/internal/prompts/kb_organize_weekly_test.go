@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// The weekly tidy's first message (kb_organize_weekly.go), byte for byte in the three languages the knowledge base
-// writes in ("" is Chinese): a first round with its workflow, and a later round without one. Regenerate after an
-// intended change with
+// The weekly tidy's first message (kb_organize_weekly.go), byte for byte for the three languages the lane passes ("" is
+// Chinese): a first round with its workflow, and a later round without one. It is English single-source: the language
+// changes only its language rule. Regenerate after an intended change with
 //
 //	UPDATE_GOLDEN=1 go test ./internal/prompts -run KBOrganizeWeekly
 //
@@ -52,10 +52,17 @@ func TestKBOrganizeWeeklyGoldens(t *testing.T) {
 // the script, the one reviewer with one vote on fixed material and "unsure" left to the user; without one, no workflow
 // and the first topics only. The notes are data.
 func TestKBOrganizeWeeklyKeepsItsContract(t *testing.T) {
-	for _, language := range []string{"", "English", "日本語"} {
+	for language, name := range map[string]string{"": "Simplified Chinese", "English": "English", "日本語": "日本語"} {
 		first := RenderKBOrganizeWeekly(kbOrganizeWeekly(language, true, false))
 		serial := RenderKBOrganizeWeekly(kbOrganizeWeekly(language, false, true))
 		for _, p := range []string{first, serial} {
+			rule := "in the language of the topic names around it, or in " + name + " when they mix languages; write every one line, every \"why\" and your summary in " + name + "."
+			if !strings.Contains(p, rule) {
+				t.Errorf("%q: the prompt does not say %q", language, rule)
+			}
+			if words := strings.ReplaceAll(p, language, ""); strings.ContainsFunc(words, func(r rune) bool { return r >= 0x3000 && r <= 0x9fff }) {
+				t.Errorf("%q: the prompt is not English apart from the language's name:\n%s", language, p)
+			}
 			for _, want := range []string{"catalog.json", "topics/<slug>.json", "candidates.json", "proposals.json", "ops.json",
 				`"run":"w20261213-0a1b2c"`, "`KB-ORGANIZE-OPS: <", `"op":"new_group"`, `"op":"attach"`, `"op":"move_points"`,
 				`"op":"rename_path"`, `"op":"fold_path"`, `"op":"merge"`, `"review":"same|unsure"`, `"under"`, `"why"`,

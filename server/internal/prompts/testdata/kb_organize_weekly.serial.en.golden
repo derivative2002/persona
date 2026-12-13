@@ -24,5 +24,6 @@ Limits: at most 200 entries, among them at most 10 merges; about 40 minutes, aft
 - {"op":"fold_path","topic":"<slug>","path":["<level>","<level>"],"why":"…"}
 - {"op":"merge","from":"<slug>","into":"<slug>","review":"same|unsure","why":"…"}
 Use only the slugs and point ids in the files (or a new group's slug), every id written out, never a range or a count. Entries inside a topic only for this round's topics. A level's name has at most 40 characters.
+Language: write every new name (a group's, a new or renamed subtopic's) in the language of the topic names around it, or in English when they mix languages; write every one line, every "why" and your summary in English. Existing names, slugs and point ids stay exactly as they are in the files.
 
 Then answer with a short summary. Its last line is exactly `KB-ORGANIZE-OPS: <the number of entries in ops.json>`. Persona reads the file, not your answer: it checks every entry against the knowledge base as it is then and writes only what holds. Merges are only ever proposals.
