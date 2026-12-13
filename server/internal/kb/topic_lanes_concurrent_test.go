@@ -83,11 +83,15 @@ func TestTopicsLaneAndOrganizeLaneOnOneTopic(t *testing.T) {
 			}
 		}
 	}()
+	// The user's edits are handed over between the organize lane's read and its write, on every other call: the lane
+	// asks for one on edit once it has read the topic, and writes only after edited says it is done. A hand edit changes
+	// the fingerprint, so that call must be refused as stale; the calls in between race only the distill and merge steps.
+	edit, edited := make(chan struct{}), make(chan struct{})
 	var moved int
 	wg.Add(1)
 	go func() { // the organize lane: whatever is at the root goes under Soil, with the fingerprint it read
 		defer wg.Done()
-		for {
+		for calls := 0; ; {
 			select {
 			case <-done:
 				return
@@ -107,26 +111,40 @@ func TestTopicsLaneAndOrganizeLaneOnOneTopic(t *testing.T) {
 			if len(ids) == 0 {
 				continue
 			}
+			handEdit := calls%2 == 1
+			calls++
+			if handEdit {
+				select {
+				case edit <- struct{}{}:
+					<-edited
+				case <-done:
+					return
+				}
+			}
 			res, err := e.OrganizeTopic("beds", TopicOrganize{ExpectedFingerprint: d.Fingerprint, Why: "daily tidy",
 				TopicEdits: TopicEdits{MovePoints: []TopicMove{{IDs: ids, To: []string{"Soil"}}}}}, PipelineWriter, true, time.Now().UTC())
 			report(err)
-			if err == nil && !res.Stale && len(res.Ops) == 1 && res.Ops[0].Outcome == kbwire.TopicOpApplied {
+			switch {
+			case err != nil:
+			case handEdit && !res.Stale:
+				report(fmt.Errorf("a call that read the topic before the user's edit was not refused as stale: %+v", res))
+			case !res.Stale && len(res.Ops) == 1 && res.Ops[0].Outcome == kbwire.TopicOpApplied:
 				moved += len(ids)
 			}
 		}
 	}()
 	wg.Add(1)
-	go func() { // the user changes the topic's one line
+	go func() { // the user changes the topic's one line, each time the organize lane hands over
 		defer wg.Done()
 		for i := 0; ; i++ {
 			select {
 			case <-done:
 				return
-			default:
+			case <-edit:
 			}
 			_, err := e.Apply(KindTopic, "beds", Update{Note: fmt.Sprintf("Note %d", i)})
 			report(err)
-			time.Sleep(40 * time.Millisecond) // a hand edit changes the fingerprint: the organize lane's call that read before it is stale
+			edited <- struct{}{}
 		}
 	}()
 	wg.Wait()
