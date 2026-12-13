@@ -61,6 +61,9 @@ type fakeHub struct {
 	sentMarks bool
 	// topicsOn is what TopicsNow answers (the topics are off unless a test turns them on).
 	topicsOn bool
+	// ownerLang is what OwnerLanguage answers once a test sets it (setOwnerLanguage); until then the hub's default.
+	ownerLang    i18n.Lang
+	ownerLangSet bool
 }
 
 var _ Host = (*fakeHub)(nil)
@@ -181,7 +184,22 @@ func (f *fakeHub) Connected() bool {
 func (f *fakeHub) EventPublisher() EventPublisher { return nil }
 
 func (f *fakeHub) Owner(ctx context.Context) string { return f.Hello(ctx).Owner }
-func (f *fakeHub) OwnerLanguage() i18n.Lang         { return i18n.Default }
+
+func (f *fakeHub) OwnerLanguage() i18n.Lang {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ownerLangSet {
+		return f.ownerLang
+	}
+	return i18n.Default
+}
+
+// setOwnerLanguage has OwnerLanguage answer l from now on, "" (no language) included.
+func (f *fakeHub) setOwnerLanguage(l i18n.Lang) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ownerLang, f.ownerLangSet = l, true
+}
 
 // SavedZone and SavedOwnerAliases cannot be read while the database is down (a kbStore that is), as the root reads
 // the saved settings from it.
