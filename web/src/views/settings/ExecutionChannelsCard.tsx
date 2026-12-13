@@ -606,7 +606,7 @@ export function ChannelEditor({ channel, revision, onClose, onSaved, onConflict 
             <div role="group" aria-label={t("execution.discovery_default_efforts")} className="flex flex-wrap gap-1">
               {EFFORT_LEVELS.map((e) => (
                 <button key={e} type="button" data-testid={`channel-default-effort-${e}`} aria-pressed={defaultEfforts.includes(e)} disabled={busy} onClick={() => toggleDefaultEffort(e)}
-                  className={defaultEfforts.includes(e) ? "touch-hit h-6 whitespace-nowrap rounded-chip bg-accent-tint px-2 text-[11px] font-medium text-accent" : "touch-hit h-6 whitespace-nowrap rounded-chip bg-inset px-2 text-[11px] text-ink-3 shadow-hairline hover:text-ink-2"}>
+                  className={defaultEfforts.includes(e) ? "touch-hit h-6 whitespace-nowrap rounded-chip bg-accent-tint px-2 text-label font-medium text-accent" : "touch-hit h-6 whitespace-nowrap rounded-chip bg-inset px-2 text-label text-ink-3 shadow-hairline hover:text-ink-2"}>
                   {effortLabel(e)}
                 </button>
               ))}
