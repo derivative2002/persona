@@ -67,6 +67,9 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	}
 	command := codexHookCommandLine(n.dir, n.bin)
 	install := func(home string) []string {
+		if info, err := os.Stat(home); err != nil || !info.IsDir() {
+			return nil // A remembered home may have been removed. Never recreate it to install hooks.
+		}
 		path := filepath.Join(home, "hooks.json")
 		if real, err := filepath.EvalSymlinks(path); err == nil {
 			path = real

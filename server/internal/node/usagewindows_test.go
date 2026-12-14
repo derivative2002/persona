@@ -328,6 +328,42 @@ func TestUsageSnapshotWithNothingToReadAnswersAnEmptyList(t *testing.T) {
 	}
 }
 
+const codexUsageFixtureReply = `{"rateLimits":{"planType":"plus","primary":{"usedPercent":17,"windowDurationMins":300}}}`
+
+func TestCollectCodexAppUsagePollsHomeWithAuthFile(t *testing.T) {
+	useFakeCodexUsageApp(t)
+	home := t.TempDir()
+	writeCodexUsageReply(t, home, codexUsageFixtureReply)
+
+	found := map[string]proto.UsageNodeAccount{}
+	collectCodexAppUsage(t.Context(), []string{home}, found)
+	account := found["codex:"+codexUsageKey(realPath(home))]
+	if len(found) != 1 || len(account.Windows) != 1 || account.Windows[0].UsedPercent != 17 {
+		t.Fatalf("a home with auth.json should still be polled, got %+v", found)
+	}
+}
+
+func TestCollectCodexAppUsageSkipsHomeWithoutAuthFile(t *testing.T) {
+	useFakeCodexUsageApp(t)
+	missing, invalid := t.TempDir(), t.TempDir()
+	mkdir(t, filepath.Join(invalid, "auth.json"))
+	for _, home := range []string{missing, invalid} {
+		// The reply is ready, so only the missing sign-in keeps these homes from answering.
+		writeFile(t, filepath.Join(home, "fixture-usage-result"), codexUsageFixtureReply)
+	}
+
+	found := map[string]proto.UsageNodeAccount{}
+	collectCodexAppUsage(t.Context(), []string{missing, invalid}, found)
+	for _, home := range []string{missing, invalid} {
+		if _, err := os.Stat(filepath.Join(home, "fixture-usage-launched")); !os.IsNotExist(err) {
+			t.Errorf("app-server should not start in %s without an auth file, got %v", home, err)
+		}
+	}
+	if len(found) != 0 {
+		t.Fatalf("homes without auth.json should not be polled, got %+v", found)
+	}
+}
+
 func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *testing.T) {
 	useFakeCodexUsageApp(t)
 	n, _ := testNode(t)
@@ -1167,6 +1203,7 @@ func useFakeCodexUsageApp(t *testing.T) {
 
 func writeCodexUsageReply(t *testing.T, home, result string) {
 	t.Helper()
+	writeFile(t, filepath.Join(home, "auth.json"), `{}`)
 	if err := os.WriteFile(filepath.Join(home, "fixture-usage-result"), []byte(result), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1178,6 +1215,9 @@ func TestFakeCodexUsageApp(t *testing.T) {
 		return
 	}
 	home := os.Getenv("CODEX_HOME")
+	if err := os.WriteFile(filepath.Join(home, "fixture-usage-launched"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	out := json.NewEncoder(os.Stdout)
 	var initialized bool

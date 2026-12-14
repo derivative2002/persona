@@ -2705,6 +2705,19 @@ at most once per minute per home, with the last completed rollout count, elapsed
 number of reports suppressed since the previous line. The last two fields capture the rollout lock's call site and
 elapsed hold time when contention was observed. Without an observed holder they read `holder=- held_ms=0`.
 
+## A remembered Codex home may be gone: check it before writing into it (#32066)
+
+The node's list of Codex homes only grows: discovery and the hub's copy add homes, and only the block list removes
+them (`node/codex_registry.go`). A home the user deleted stays on the list, so anything that writes into a listed home
+must first check that it is still a directory. Installing Persona's Codex hooks (`ensureCodexHooks`) ran `os.MkdirAll`
+on the parent of `hooks.json`, which quietly recreated every deleted home. The doctor check reported a deleted home as
+missing its hooks, and its hint (restart Persona) led back to that installer: once the installer was fixed, nothing
+would have cleared the warning. Skip a listed home that no longer exists, as the check already did for the default
+home, and stat it inside the bounded probe like any other home read. The doctor's repair (`fixCodexHooksInHomes`) has
+the same `os.MkdirAll` and gets the same check, though today it only receives the default home. Usage polling likewise
+starts `codex app-server` only in a home that has an `auth.json`: a home nobody signed in to has no account usage to
+report.
+
 ## A zero-token quota command that names no account must not replace a named reading
 
 `agy usage --json` (agy 1.5.22+) reads Antigravity quota without a language server or a model request, but it

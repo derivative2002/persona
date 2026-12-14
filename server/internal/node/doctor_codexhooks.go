@@ -82,18 +82,19 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 	for _, home := range homes {
 		present, hasHooks := true, false
 		issues, ok := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {
-			if localOnly {
-				if st, err := os.Stat(home); os.IsNotExist(err) || err == nil && !st.IsDir() {
-					present = false
-					return nil
-				}
+			if st, err := os.Stat(home); os.IsNotExist(err) || err == nil && !st.IsDir() {
+				present = false
+				return nil
 			}
 			return codexHooksFileIssues(home, lang, &hasHooks)
 		})
 		if !ok {
 			issues = []string{i18n.T(lang, "node-doctor.codex_hooks_missing", i18n.Args{"path": filepath.Join(home, "hooks.json")})}
 		} else if !present {
-			return c, false
+			if localOnly {
+				return c, false
+			}
+			continue // A remembered home may have been removed. Like a missing default home, it needs no hooks.
 		} else {
 			installed[home] = hasHooks
 		}
@@ -183,6 +184,9 @@ func fixCodexHooksInHomes(homes []string, dir, bin string) (bool, error) {
 	fixedAny := false
 	for _, home := range homes {
 		res, ok := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {
+			if st, err := os.Stat(home); err != nil || !st.IsDir() {
+				return nil // A remembered home may have been removed. Never recreate it to install hooks.
+			}
 			path := filepath.Join(home, "hooks.json")
 			if real, err := filepath.EvalSymlinks(path); err == nil {
 				path = real

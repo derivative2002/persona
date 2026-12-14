@@ -48,6 +48,9 @@ func collectCodexAppUsage(ctx context.Context, homes []string, found map[string]
 		if info, err := os.Stat(home); err != nil || !info.IsDir() {
 			continue // starting Codex here would create an unused home
 		}
+		if !isRegularFile(filepath.Join(home, "auth.json")) {
+			continue // an unsigned-in home cannot answer account usage
+		}
 		reads.Go(func() error {
 			readCtx, cancel := context.WithTimeout(ctx, codexUsagePollTimeout)
 			defer cancel()

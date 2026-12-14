@@ -237,6 +237,36 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	}
 }
 
+func TestEnsureCodexHooksDoesNotRecreateRemovedHome(t *testing.T) {
+	n := &Node{dir: t.TempDir(), bin: "personad"}
+	root := t.TempDir()
+	home := mkdir(t, filepath.Join(root, "home"))
+	n.ensureCodexHooks([]string{home})
+	if body, err := os.ReadFile(filepath.Join(home, "hooks.json")); err != nil || !strings.Contains(string(body), CodexHookCommand) {
+		t.Fatalf("existing home did not receive Codex hooks: %s, %v", body, err)
+	}
+	if err := os.Rename(home, filepath.Join(root, "archived")); err != nil {
+		t.Fatal(err)
+	}
+	n.ensureCodexHooks([]string{home})
+	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removed home should stay absent, got %v", err)
+	}
+}
+
+func TestEnsureCodexHooksSkipsMissingHome(t *testing.T) {
+	n := &Node{dir: t.TempDir(), bin: "personad"}
+	parent := filepath.Join(t.TempDir(), "missing")
+	existing := t.TempDir()
+	n.ensureCodexHooks([]string{filepath.Join(parent, ".codex"), existing})
+	if _, err := os.Lstat(parent); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("installing hooks should not create the missing parent, got %v", err)
+	}
+	if !isRegularFile(filepath.Join(existing, "hooks.json")) {
+		t.Error("missing home prevented installation in the next home")
+	}
+}
+
 func TestCodexHooksListRespectsCallerDeadline(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	n := remoteTestNode(t)
