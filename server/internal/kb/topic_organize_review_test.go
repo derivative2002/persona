@@ -163,6 +163,18 @@ func TestTopicOrganizeJoinRefusals(t *testing.T) {
 			t.Errorf("%s was joined", c.what)
 		}
 	}
+	// A batch the user confirmed is the user's now: the writer that proposed it adds no write of its own to it, as a
+	// topic edit or as a new group (its undo would be refused, and the user's undo would take writes they never saw).
+	if _, err := e.ConfirmTopicBatch("compost", pending.Batch, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := TopicOrganize{TopicEdits: move, Batch: pending.Batch, ExpectedFingerprint: fingerprintNow(t, e, "beds")}
+	if _, err := e.OrganizeTopic("beds", confirmed, ext, true, organizeNow); err == nil {
+		t.Error("a batch the user confirmed was joined")
+	}
+	if _, err := e.OrganizeTopic("sheds", groupCall("Sheds", "Where the tools go", "", inBatch(pending.Batch)), ext, true, organizeNow); err == nil {
+		t.Error("a batch the user confirmed was joined by a new group")
+	}
 	// A batch takes at most maxBatchEdits calls.
 	id := applied.Batch
 	for i := 1; i < maxBatchEdits; i++ {
@@ -459,5 +471,30 @@ func TestTopicOrganizeConcurrent(t *testing.T) {
 		if b.State == kbwire.TopicBatchApplying {
 			t.Fatalf("a batch left applying: %s", b.ID)
 		}
+	}
+}
+
+// The organizing log is topics/.organize.json, a file beside the topics' directories: it is no topic, so a topic
+// slugged "organize" (which SafeID would read the log's name as) is listed once, not twice.
+func TestTopicOrganizeLogIsNoTopic(t *testing.T) {
+	e := organizeFixture(t)
+	putTopic(t, e, &Topic{Slug: "organize", Name: "Organize"}, topicFile{Next: 2, Points: []TopicPoint{
+		{ID: "p1", Kind: "practice", Text: "Sort the shed every autumn"},
+	}})
+	before := len(e.Store.Topics())
+	organize(t, e, "beds", TopicOrganize{TopicEdits: TopicEdits{RenamePath: []TopicRename{
+		{Path: []string{"Watering"}, Name: "Irrigation"},
+	}}}, ExtensionWriter("curator"), true)
+	if _, err := os.Stat(e.Store.organizePath()); err != nil {
+		t.Fatalf("the call recorded no batch: %v", err)
+	}
+	seen := 0
+	for _, tp := range e.Store.Topics() {
+		if tp.Slug == "organize" {
+			seen++
+		}
+	}
+	if got := len(e.Store.Topics()); got != before || seen != 1 {
+		t.Fatalf("after an organizing call: %d topics (%d before), \"organize\" listed %d times", got, before, seen)
 	}
 }
