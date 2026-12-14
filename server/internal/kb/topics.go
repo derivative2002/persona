@@ -89,6 +89,9 @@ func (s *Store) Topic(slug string) (*Topic, bool) {
 func (s *Store) Topics() []*Topic {
 	var out []*Topic
 	for _, id := range s.IDs(KindTopic) {
+		if strings.HasPrefix(id, ".") { // the organizing log (topic_organize_log.go) is no topic; SafeID would read ".organize" as "organize"
+			continue
+		}
 		if t, ok := s.Topic(id); ok {
 			out = append(out, t)
 		}
