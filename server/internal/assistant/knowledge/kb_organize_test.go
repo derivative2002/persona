@@ -90,6 +90,7 @@ func newOrganizeRig(t *testing.T) *organizeRig {
 	g.e = kbEng(t, g.c)
 	g.e.ModelFor = func(string) kb.Model { return g.m }
 	g.now = time.Date(2026, 12, 14, 3, 30, 0, 0, g.zone)
+	g.handsOff()
 	topics := &kbScans{}
 	topics.ran(g.now, false) // the topics lane ran and has no work left
 	g.r = &kbOrganizeRuns{topics: topics, clock: func() time.Time { return g.now }}
@@ -101,6 +102,13 @@ func newOrganizeRig(t *testing.T) *organizeRig {
 	}
 	g.switchOn(true)
 	return g
+}
+
+// handsOff sets the engine's clock an hour behind the lane's: the user's edits a test makes (its topics, made by hand)
+// are then always older than organizeQuiet when the lane looks, whatever the machine's own time. On the machine's
+// clock they were stamped at the real time, and a lane clock up to ten minutes after it waited for the user.
+func (g *organizeRig) handsOff() {
+	g.e.SetClock(func() time.Time { return g.now.Add(-time.Hour) })
 }
 
 func (g *organizeRig) switchOn(on bool) {
@@ -385,7 +393,7 @@ func TestKBOrganizeWhenItRuns(t *testing.T) {
 			t.Fatalf("it worked 5 minutes after the user's edit: %d model call(s), waiting for %q", g.m.calls(), g.r.state.Wait)
 		}
 		g.now = g.now.Add(5*time.Minute + time.Second)
-		g.e.SetClock(nil)
+		g.handsOff()
 		if !g.lane() || g.m.calls() != 1 {
 			t.Fatalf("10 minutes after the edit it did not work: %d model call(s)", g.m.calls())
 		}
