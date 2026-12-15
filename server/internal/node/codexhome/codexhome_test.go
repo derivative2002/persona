@@ -3,6 +3,7 @@ package codexhome
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -44,8 +45,35 @@ func TestGone(t *testing.T) {
 	}
 }
 
+func TestInstallOnChangeReachesAHomeCreatedLater(t *testing.T) {
+	home := filepath.Join(t.TempDir(), ".codex") // the default home before Codex first runs
+	var calls [][]string
+	install := func(homes []string) {
+		calls = append(calls, homes)
+		for _, h := range homes {
+			if path, ok := HooksPath(h); ok {
+				write(t, path, "{}")
+			}
+		}
+	}
+	installed := InstallOnChange(nil, []string{home}, Gone, install) // the node starts
+	installed = InstallOnChange(installed, []string{home}, Gone, install)
+	if err := os.Mkdir(home, 0o700); err != nil { // Codex runs for the first time
+		t.Fatal(err)
+	}
+	installed = InstallOnChange(installed, []string{home}, Gone, install)
+	InstallOnChange(installed, []string{home}, Gone, install)
+	if _, err := os.Stat(filepath.Join(home, "hooks.json")); err != nil || len(calls) != 1 || len(calls[0]) != 1 {
+		t.Fatalf("hooks.json: %v; install calls %q, want one with the new home", err, calls)
+	}
+}
+
 func TestHooksPathNeverRecreatesARemovedHome(t *testing.T) {
-	root := t.TempDir()
+	// The resolved form, as HooksPath returns it: on Windows t.TempDir() can be an 8.3 short path.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	home := filepath.Join(root, "home")
 	write(t, filepath.Join(home, "config.toml"), "")
 	if path, ok := HooksPath(home); !ok || path != filepath.Join(home, "hooks.json") {
@@ -65,6 +93,13 @@ func TestHooksPathNeverRecreatesARemovedHome(t *testing.T) {
 	}
 	if _, err := os.Lstat(home); !os.IsNotExist(err) {
 		t.Fatalf("the removed home came back: %v", err)
+	}
+}
+
+func TestSystemConfigIsCodexsOwn(t *testing.T) {
+	// Codex reads %ProgramData%\OpenAI\Codex\config.toml on Windows, never the rooted Unix path.
+	if want := map[bool]string{true: "", false: "/etc/codex/config.toml"}[runtime.GOOS == "windows"]; systemConfig != want {
+		t.Fatalf("systemConfig = %q, want %q", systemConfig, want)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -641,11 +642,10 @@ func (n *Node) runCodex(ctx context.Context) {
 		}
 		cfg := n.codexInventory()
 		activeHomes := slices.DeleteFunc(slices.Clone(cfg.Homes), func(h string) bool { return n.codexDirBlocked(h) })
-		if !slices.Equal(hookHomes, activeHomes) {
-			n.ensureCodexHooks(activeHomes)
-			hookHomes = activeHomes
-		}
 		deadline := time.Now().Add(n.codexHomeListBudget())
+		// Present homes, not the list: the default home Codex creates after the node started gets hooks on the next pass.
+		gone := func(h string) bool { ok, absent := n.codexHomeStatus(h, deadline); return ok && absent }
+		hookHomes = codexhome.InstallOnChange(hookHomes, activeHomes, gone, n.ensureCodexHooks)
 		for _, home := range activeHomes {
 			n.indexCodexHome(home, deadline)
 		}

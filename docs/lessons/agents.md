@@ -2720,10 +2720,15 @@ the doctor's repair (`fixCodexHooksInHomes`), since it only did anything for a h
 check reported a deleted home as missing its hooks, and its hint (restart Persona) led back to that installer: once the
 installer was fixed, nothing would have cleared the warning. Skip a listed home that no longer exists, as the check
 already did for the default home, and stat it inside the bounded probe like any other home read. These are the answers
-`node/codexhome` gives (`Gone`, `HooksPath`), so the node root keeps no copy of them. Usage polling likewise starts
+`node/codexhome` gives (`Gone`, `HooksPath`), so the node root keeps no copy of them. Not existing yet is not the same
+as removed: the default home is on the list before Codex first runs, and the old installer's `MkdirAll` was what gave
+it hooks. So the loop compares the listed homes that exist (`codexhome.InstallOnChange`), not the list, and a home that
+appears later gets hooks on the next pass. Usage polling likewise starts
 `codex app-server` only in a home that may hold a login: an `auth.json` file, or `cli_auth_credentials_store` set to
 `keyring` or `auto`, where the login lives in the system keyring (`node/codexhome`, `MayHoldLogin`). A home nobody
-signed in to has no account usage to report.
+signed in to has no account usage to report. The machine-wide fallback is `/etc/codex/config.toml` on Unix only: on
+Windows that rooted path means `C:\etc\codex\config.toml`, which any user may create and Codex never reads (it reads
+`%ProgramData%\OpenAI\Codex\config.toml`).
 
 ## A zero-token quota command that names no account must not replace a named reading
 

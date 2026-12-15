@@ -7,18 +7,39 @@ package codexhome
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
 // systemConfig is Codex's machine-wide config.toml, read when a home's own file leaves the credential store unset.
-var systemConfig = "/etc/codex/config.toml"
+// Codex on Windows reads %ProgramData%\OpenAI\Codex\config.toml instead, so there is no fallback there: the rooted Unix
+// path would resolve to C:\etc\codex\config.toml, which Codex never reads and any user may create.
+var systemConfig = func() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	return "/etc/codex/config.toml"
+}()
 
 // Gone reports whether home no longer exists or is not a directory. A path that cannot be checked is not known to be
 // gone.
 func Gone(home string) bool {
 	st, err := os.Stat(home)
 	return os.IsNotExist(err) || err == nil && !st.IsDir()
+}
+
+// InstallOnChange calls install with the listed homes that are not gone when they differ from installed, and returns
+// them for the next pass. Comparing the present homes, not the list, means a listed home that appears later (the
+// default home before Codex first runs) is installed into on the next pass. gone answers for one home; callers on a
+// loop pass a bounded check, so an offline mount cannot hold them up.
+func InstallOnChange(installed, homes []string, gone func(string) bool, install func([]string)) []string {
+	present := slices.DeleteFunc(slices.Clone(homes), gone)
+	if !slices.Equal(installed, present) {
+		install(present)
+	}
+	return present
 }
 
 // HooksPath is the file Persona's Codex hooks go to in home: hooks.json, or the file a hooks.json symlink points to.
@@ -43,7 +64,7 @@ func MayHoldLogin(home string) bool {
 		return true
 	}
 	store := credentialsStore(filepath.Join(home, "config.toml"))
-	if store == "" {
+	if store == "" && systemConfig != "" {
 		store = credentialsStore(systemConfig)
 	}
 	return store == "keyring" || store == "auto"
