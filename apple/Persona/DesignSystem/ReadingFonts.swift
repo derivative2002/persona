@@ -33,6 +33,12 @@ nonisolated enum FontScheme: String, Sendable {
         return face.map { Font.custom($0.fontName, size: Theme.Level.body.size, relativeTo: .body) } ?? Theme.Font.serifBody
     }
 
+    static var proseName: String {
+        times?.familyName ?? UIFont.systemFont(ofSize: Theme.Level.body.size).fontDescriptor.withDesign(.serif)?.postscriptName ?? "serif"
+    }
+
+    static func proseBase(size: CGFloat) -> Font { readingFont(times, size: size) }
+
     private static let google: UIFont? = {
         if let url = Bundle.main.url(forResource: "GoogleSansCode", withExtension: "ttf") {
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
