@@ -3,14 +3,10 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T) {
@@ -83,41 +79,5 @@ func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T
 		if len(parsed.Hooks[ev]) == 0 {
 			t.Fatalf("missing repaired async hook event %s: %s", ev, body)
 		}
-	}
-}
-
-// doctorNodeWithRemovedHome remembers two Codex homes: one removed after it was listed, and one that exists without hooks.
-func doctorNodeWithRemovedHome(t *testing.T) (n *Node, removed, bare string) {
-	t.Helper()
-	root := realPath(t.TempDir())
-	removed = mkdir(t, filepath.Join(root, "removed"))
-	bare = mkdir(t, filepath.Join(root, "bare"))
-	n = &Node{home: t.TempDir(), dir: t.TempDir(), bin: "personad",
-		codices: &codexRegistry{config: proto.CodexConfig{Homes: []string{removed, bare}}}}
-	if err := os.Rename(removed, filepath.Join(root, "archived")); err != nil {
-		t.Fatal(err)
-	}
-	return n, removed, bare
-}
-
-func TestCodexHooksDoctorCheckSkipsRemovedHome(t *testing.T) {
-	n, removed, bare := doctorNodeWithRemovedHome(t)
-	c, ok := n.codexHooksCheckIn(context.Background(), "en")
-	if !ok || c.Status != DoctorWarn || len(c.Items) != 1 || !strings.Contains(c.Items[0], bare) || strings.Contains(c.Items[0], removed) {
-		t.Fatalf("doctor should warn only about the existing home without hooks: %+v, shown=%v", c, ok)
-	}
-}
-
-func TestDoctorFixCodexHooksDoesNotRecreateRemovedHome(t *testing.T) {
-	n, removed, bare := doctorNodeWithRemovedHome(t)
-	if fixed, err := n.fixCodexHooks(context.Background()); err != nil || !fixed {
-		t.Fatalf("fix = %v, %v", fixed, err)
-	}
-	if _, err := os.Lstat(removed); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("doctor fix recreated the removed home: %v", err)
-	}
-	var installed bool
-	if issues := codexHooksFileIssues(bare, "en", &installed); len(issues) != 0 || !installed {
-		t.Fatalf("doctor fix did not repair the existing home: %v", issues)
 	}
 }

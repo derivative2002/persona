@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/nwverse/persona/server/internal/node/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,11 +46,8 @@ func collectCodexAppUsage(ctx context.Context, homes []string, found map[string]
 		if ctx.Err() != nil {
 			break
 		}
-		if info, err := os.Stat(home); err != nil || !info.IsDir() {
-			continue // starting Codex here would create an unused home
-		}
-		if !isRegularFile(filepath.Join(home, "auth.json")) {
-			continue // an unsigned-in home cannot answer account usage
+		if info, err := os.Stat(home); err != nil || !info.IsDir() || !codexhome.MayHoldLogin(home) {
+			continue // starting Codex here would create an unused home, or it has no login to read account usage with
 		}
 		reads.Go(func() error {
 			readCtx, cancel := context.WithTimeout(ctx, codexUsagePollTimeout)
