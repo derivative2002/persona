@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -184,6 +185,10 @@ object PersonaTheme {
     val reduceMotion: Boolean @Composable get() = LocalReduceMotion.current
     val style: AppStyle @Composable get() = LocalAppStyle.current
     val palette: PersonaPalette @Composable get() = LocalPalette.current
+    val fontScheme: FontScheme @Composable get() = LocalFontScheme.current
+    /** Inline code on surfaces that historically used the system monospace rather than type.code. */
+    val inlineCodeFamily: FontFamily @Composable get() =
+        if (fontScheme == FontScheme.Songti) type.code.fontFamily ?: PersonaFonts.mono else FontFamily.Monospace
     val type: PersonaType @Composable get() = LocalType.current
     val shapes: PersonaShapes @Composable get() = Shapes.of(LocalAppStyle.current)
     val motion: PersonaMotion @Composable get() = Motions.of(LocalAppStyle.current)
@@ -209,7 +214,12 @@ fun PersonaTheme(
     val accent = LocalThemeAccent.current ?: AppAppearance.accent
     val palette = roleTheme?.let { ExtensionThemeColors.palette(it, style, darkTheme) }
         ?: accent?.let { ThemeColors.palette(Palettes.of(style, darkTheme), it) } ?: Palettes.of(style, darkTheme)
-    val type = Types.of(style)
+    val scheme = LocalAppStyleStore.current?.fontScheme?.collectAsState()?.value ?: LocalFontScheme.current
+    val type = if (scheme == FontScheme.Songti) {
+        val resources = LocalContext.current.resources
+        val family = remember(resources) { PersonaFonts.googleSansCodeFamily(resources) }
+        remember(style, family) { Types.of(style).withCodeFamily(family) }
+    } else Types.of(style)
     val shapes = Shapes.of(style)
     val chosenDensity = LocalDensity.current
     val readingDensity = LocalReadingDensity.current ?: chosenDensity
@@ -220,6 +230,7 @@ fun PersonaTheme(
         LocalPersonaDarkTheme provides darkTheme,
         LocalReduceMotion provides reduceMotion,
         LocalPalette provides palette,
+        LocalFontScheme provides scheme,
         LocalType provides type,
         // Glass blurs a quarter-resolution copy of what is behind it: measured on a phone, full-resolution input
         // doubled the frame time of a scrolling conversation (docs/android/android.md, interface style performance).

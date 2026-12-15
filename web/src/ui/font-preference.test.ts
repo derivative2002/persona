@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { applyFonts, cacheSharedFonts, fontSettings, setBrowserFonts, FONT_FALLBACKS, FONT_KEY, FONT_PRESETS, fontPreference, normalizeFonts, quoteFont, setFontChoice, validFontFamily } from "./font-preference";
+import { applyFonts, cacheSharedFonts, fontSettings, setBrowserFonts, FONT_FALLBACKS, FONT_KEY, FONT_PRESETS, FONT_SONGTI, fontPreference, normalizeFonts, quoteFont, setFontChoice, validFontFamily } from "./font-preference";
 
 const bootstrap = [...readFileSync("index.html", "utf8").matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((s) => s.includes('"persona.font"'))!;
 new Function(bootstrap)();
@@ -79,6 +79,26 @@ describe("browser-local font preference", () => {
     style()?.remove();
     dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
     expect(style()?.textContent).toBe(css);
+  });
+  it("targets prose, not the interface, and restores the two roles independently", () => {
+    setFontChoice("sans", { preset: "songti" });
+    const prose = style()!.textContent;
+    expect(prose).toContain(`font-family: ${FONT_SONGTI};`);
+    expect(prose).toContain('[role="button"]:not(code)');
+    expect(prose).not.toMatch(/Georgia|--font-sans:|--font-mono:/);
+    document.documentElement.style.setProperty("--font-mono", "Consolas, monospace");
+    setFontChoice("mono", { preset: "googleSansCode" });
+    const both = style()!.textContent;
+    expect(both).toContain(`--font-mono: "Google Sans Code", ${FONT_FALLBACKS.mono} !important;`);
+    expect(both).toContain("--font-inline-code: var(--font-mono)");
+    style()!.remove();
+    dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
+    expect(style()!.textContent).toBe(both);
+    setFontChoice("sans", { preset: "default" });
+    expect(style()!.textContent).not.toContain("Songti");
+    expect(style()!.textContent).toContain("Google Sans Code");
+    setFontChoice("mono", { preset: "default" });
+    expect(style()).toBeNull();
   });
   it("retains CJK and symbol fallbacks and makes no font download declaration", () => {
     setFontChoice("sans", { preset: "custom", family: "Arial" });

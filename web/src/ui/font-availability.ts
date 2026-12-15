@@ -4,7 +4,7 @@ import { fontFamily, quoteFont, type FontChoice, type FontKind } from "./font-pr
 /** A width probe compares the Latin sample against several generic stacks. A privacy setting or identical metrics can
  * make the result inconclusive. FontFaceSet.check also returns true for unknown family names, so it cannot do this. */
 export function useFontAvailability(kind: FontKind, choice: FontChoice) {
-  const family = choice.preset === "system" || choice.preset === "serif" ? null : fontFamily(kind, choice);
+  const family = choice.preset === "system" || choice.preset === "serif" || choice.preset === "songti" ? null : fontFamily(kind, choice);
   const [result, setResult] = useState<{ family: string; available: boolean }>();
   useEffect(() => {
     if (!family) return;

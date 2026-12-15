@@ -64,6 +64,8 @@
   "large": "大",
   "swatch_label": "{name}，{origin}",
   "font": "字体",
+  "font_songti": "宋体正文",
+  "font_google_sans_code": "Google Sans Code",
   "font_sans": "界面字体",
   "font_mono": "代码字体",
   "font_mono_hint": "重新打开终端后将应用此字体。",

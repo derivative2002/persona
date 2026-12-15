@@ -7047,6 +7047,13 @@ final class AppModel {
         }
     }
 
+    var fontScheme: FontScheme = .current {
+        didSet {
+            FontScheme.current = fontScheme
+            UserDefaults.standard.set(fontScheme.rawValue, forKey: FontScheme.key)
+        }
+    }
+
     /// The app's colors (Settings › Appearance › Theme Color): the style's own, the persona's, or a fixed one; rebuilds everything too.
     var themeColor: ThemeColor = ThemeColor.current {
         didSet {
@@ -7096,10 +7103,10 @@ final class AppModel {
     /// The persona on screen: the chosen one, the built-in in Demo Mode (its packages are the user's hub's).
     var persona: Persona { isDemo ? .builtin : personas.current }
 
-    /// What RootView keys the whole tree by: a new style, Theme Color or persona rebuilds it (tokens are static; a persona's
+    /// What RootView keys the whole tree by: a new style, font scheme, Theme Color or persona rebuilds it (tokens are static; a persona's
     /// palette is its own primary, and the colors under Match Avatar).
     var look: Look {
-        Look(style: style, color: themeColor, palette: persona.palette,
+        Look(style: style, color: themeColor, palette: persona.palette, fontScheme: fontScheme,
              extensionPalette: themeColor == .extensionTheme ? ExtensionThemesModel.shared.palette : nil)
     }
 
@@ -7107,6 +7114,7 @@ final class AppModel {
         var style: AppStyle
         var color: ThemeColor
         var palette: PersonaPalette?
+        var fontScheme: FontScheme = .standard
         var extensionPalette: ExtensionThemePalette? = nil
     }
 

@@ -181,19 +181,19 @@ private fun DrawChatMarkdownFallback(
 ) {
     val cards = remember(text) { PathLinks.cardFences(text) }
     if (cards.isEmpty()) {
-        ChatLinkText(text, Modifier.fillMaxWidth(), style)
+        ChatLinkText(text, Modifier.fillMaxWidth(), style, prose = true)
         return
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
         var from = 0
         for (card in cards) {
             text.substring(from, card.start).takeUnless(String::isBlank)?.let {
-                ChatLinkText(it, Modifier.fillMaxWidth(), style)
+                ChatLinkText(it, Modifier.fillMaxWidth(), style, prose = true)
             }
             key(card.start) { DrawAssistantFence(card, id, viewKeys) }
             from = card.end
         }
-        text.substring(from).takeUnless(String::isBlank)?.let { ChatLinkText(it, Modifier.fillMaxWidth(), style) }
+        text.substring(from).takeUnless(String::isBlank)?.let { ChatLinkText(it, Modifier.fillMaxWidth(), style, prose = true) }
     }
 }
 
@@ -347,7 +347,7 @@ private fun DrawFormattedChatMarkdown(
     }
     Markdown(
         state, modifier = Modifier.fillMaxWidth(), imageTransformer = rememberMathImages(color, bodyStyle, inlinePictures),
-        annotator = richInlines.annotator, extendedSpans = richInlines.extendedSpans, inlineContent = richInlines.inlineContent,
+        annotator = readingAnnotator(richInlines.annotator), extendedSpans = richInlines.extendedSpans, inlineContent = richInlines.inlineContent,
         // Text grows at its measured size; the library's default spring trails each streamed line wrap.
         animations = markdownAnimations(animateTextSize = { this }),
         // A quote is ReplyQuote's card: the library's own bar and indent are off.

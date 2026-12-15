@@ -1165,9 +1165,9 @@ enum ReplyText {
                 color = q ? .secondaryLabel : .label
                 base = base.withSize(Self.replySize(traits)) // MarkdownUI's size, not the body style's (#6552)
             }
-            body = quiet ? base.withSize(ReplyMetrics.points(ReplyMetrics.quiet, of: base.pointSize)) : base
-            code = .monospacedSystemFont(ofSize: ReplyMetrics.points(Theme.Level.code.size / Theme.Level.body.size, of: body.pointSize), weight: .regular)
-            inlineCode = .monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: body.pointSize), weight: .regular)
+            body = ReadingFonts.selectionBody(quiet ? base.withSize(ReplyMetrics.points(ReplyMetrics.quiet, of: base.pointSize)) : base)
+            code = ReadingFonts.codeFont(size: ReplyMetrics.points(Theme.Level.code.size / Theme.Level.body.size, of: body.pointSize))
+            inlineCode = ReadingFonts.codeFont(size: ReplyMetrics.points(ReplyMetrics.inlineCode, of: body.pointSize))
             quoteMarkRoom = UIFontMetrics(forTextStyle: .caption1).scaledValue(for: Theme.Space.xl, compatibleWith: traits)
             link = UIColor(Theme.accent)
             secondaryInk = UIColor(Theme.Reply.secondaryInk)

@@ -62,7 +62,7 @@ import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
 import { AgentIconPreview, ChatWidthPreview, PhoneNavPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
 import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
-import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
+import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, FONT_SONGTI, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
 import { refreshSharedFonts, saveFontChoice, useFontSync } from "../../ui/font-sync";
 
@@ -320,7 +320,10 @@ function FontRow({ kind, choice, saved, disabled, onDraft, onSave }: {
       }}>
         <option value="default">{t("ui-look.default")}</option>
         {Object.entries(FONT_PRESETS[kind]).map(([preset, name]) => <option key={preset} value={preset}>
-          {preset === "system" ? t(`ui-look.font_system_${kind}`) : preset === "serif" ? t("ui-look.font_serif") : name}
+          {preset === "system" ? t(`ui-look.font_system_${kind}`)
+            : preset === "serif" ? t("ui-look.font_serif")
+            : preset === "songti" ? t("ui-look.font_songti")
+            : preset === "googleSansCode" ? t("ui-look.font_google_sans_code") : name}
         </option>)}
         <option value="custom">{t("ui-look.font_custom")}</option>
       </select>
@@ -371,13 +374,14 @@ function FontPreview({ fonts }: { fonts: FontPreference }) {
   const baseFallback = (kind: FontKind) => document.documentElement.style.getPropertyValue(`--font-${kind}`) || FONT_FALLBACKS[kind];
   const stack = (kind: FontKind) => {
     const family = fontFamily(kind, fonts[kind]);
-    const fallback = baseFallback(kind);
+    const fallback = fonts[kind].preset === "googleSansCode" ? FONT_FALLBACKS.mono : baseFallback(kind);
     if (!family) return fallback;
     return `${fonts[kind].preset === "system" ? family : quoteFont(family)}, ${fallback}`;
   };
-  const readingOnlySerif = fonts.sans.preset === "serif";
+  const songti = fonts.sans.preset === "songti";
+  const readingOnlySerif = fonts.sans.preset === "serif" || songti;
   const uiStyle = { fontFamily: readingOnlySerif ? baseFallback("sans") : stack("sans") };
-  const readingStyle = { fontFamily: readingOnlySerif ? FONT_SERIF : stack("sans") };
+  const readingStyle = { fontFamily: songti ? FONT_SONGTI : readingOnlySerif ? FONT_SERIF : stack("sans") };
   const codeStyle = { fontFamily: stack("mono") };
   return <div className="mx-4 mb-3.5 rounded-card border border-line bg-inset/70 p-3" data-font-preview>
     <div className="flex flex-wrap items-center justify-between gap-2" style={uiStyle} data-font-preview-interface>
@@ -402,7 +406,7 @@ function FontPreview({ fonts }: { fonts: FontPreference }) {
         </span>
       </div>
       <div className="prose-j mt-1.5 space-y-1.5 text-meta leading-relaxed text-ink" style={readingStyle}>
-        <div className="font-semibold text-ink">{t("ui-look.font_preview_heading")}</div>
+        <div className="font-semibold text-ink" style={songti ? uiStyle : undefined}>{t("ui-look.font_preview_heading")}</div>
         <p className="m-0">
           {t("ui-look.font_sample")}{" "}
           <code className="rounded bg-inset px-1 py-0.5 text-label" style={codeStyle}>formatSummary()</code>

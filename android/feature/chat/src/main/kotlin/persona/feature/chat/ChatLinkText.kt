@@ -31,8 +31,14 @@ internal fun chatLinkAnnotations(text: String): AnnotatedString {
 }
 
 @Composable
-fun ChatLinkText(text: String, modifier: Modifier = Modifier, style: TextStyle = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink)) {
-    val annotated = chatLinkAnnotations(text)
+fun ChatLinkText(
+    text: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink),
+    prose: Boolean = false,
+) {
+    val links = chatLinkAnnotations(text)
+    val annotated = if (prose) readingText(links) else links
     val layout = remember { mutableStateOf<TextLayoutResult?>(null) }
     Text(annotated, modifier.chatLinkLongPress(annotated) { layout.value }, style = style, onTextLayout = { layout.value = it })
 }

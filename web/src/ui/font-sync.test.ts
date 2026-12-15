@@ -39,6 +39,21 @@ describe("web font synchronization", () => {
     expect(fontSettings().fonts.sans.preset).toBe("inter");
   });
 
+  it("syncs the new roles separately without disturbing a browser override", async () => {
+    const both = { sans: { preset: "songti" }, mono: { preset: "googleSansCode" } };
+    hub.api.mockResolvedValueOnce({ ...shared, sans: both.sans }).mockResolvedValueOnce(both);
+    expect(await saveFontChoice("sans", both.sans)).toBe(true);
+    expect(await saveFontChoice("mono", both.mono)).toBe(true);
+    expect(hub.api.mock.calls.map(([, request]) => request.json)).toEqual([{ sans: both.sans }, { mono: both.mono }]);
+    setBrowserFonts(true);
+    await saveFontChoice("mono", { preset: "system" });
+    hub.api.mockResolvedValueOnce(both);
+    await refreshSharedFonts();
+    expect(fontSettings().fonts.mono.preset).toBe("system");
+    setBrowserFonts(false);
+    expect(fontSettings().fonts).toEqual(both);
+  });
+
   it("ignores a GET begun before a save and retains the acknowledged cache after a failed save", async () => {
     let respond!: (value: typeof shared) => void;
     hub.api.mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }));

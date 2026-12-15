@@ -18,9 +18,9 @@ func init() {
 func WebFontPresets(role string) []string {
 	switch role {
 	case "sans":
-		return []string{"default", "inter", "jetbrains", "system", "serif", "georgia", "sourceHan"}
+		return []string{"default", "inter", "jetbrains", "system", "serif", "songti", "georgia", "sourceHan"}
 	case "mono":
-		return []string{"default", "jetbrains", "system", "sfMono", "fira", "cascadia", "menlo", "consolas"}
+		return []string{"default", "jetbrains", "googleSansCode", "system", "sfMono", "fira", "cascadia", "menlo", "consolas"}
 	}
 	return nil
 }

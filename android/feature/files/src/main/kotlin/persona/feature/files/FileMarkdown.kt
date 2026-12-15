@@ -71,6 +71,7 @@ internal fun FileMarkdown(
             state = state,
             colors = fileMarkdownColors(),
             typography = fileMarkdownTypography(),
+            annotator = readingAnnotator(),
             padding = markdownPadding(block = Tokens.Space.m),
             imageTransformer = images,
             components = fileMarkdownComponents(),
@@ -120,7 +121,7 @@ internal fun MarkdownText(
     val load by rememberUpdatedState(loadImage)
     val images = fileImages(base, attachments) { load(it) }
     CompositionLocalProvider(LocalUriHandler provides links) {
-        Markdown(state = state, colors = fileMarkdownColors(), typography = fileMarkdownTypography(),
+        Markdown(state = state, colors = fileMarkdownColors(), typography = fileMarkdownTypography(), annotator = readingAnnotator(),
             padding = markdownPadding(block = Tokens.Space.m), imageTransformer = images, components = fileMarkdownComponents(),
             modifier = modifier)
     }
