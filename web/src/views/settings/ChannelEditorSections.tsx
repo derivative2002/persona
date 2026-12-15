@@ -16,10 +16,10 @@ import { EFFORT_LEVELS } from "../../lib/providers";
 import { effortLabel } from "../../lib/routines";
 import { formatTokens } from "../../lib/tokens";
 import { Button, IconButton, Pill } from "../../ui/atoms";
-import { channelFieldClass } from "./ExecutionChannelsCard";
-import { Disclosure } from "./SettingsParts";
+import { Disclosure, settingsInputClass } from "./SettingsParts";
 
-const field = channelFieldClass;
+// Settings' own field look (SettingsParts.tsx), at the channel editor's height.
+const field = `${settingsInputClass} h-9 px-3`;
 const chip = (on: boolean) => on
   ? "touch-hit h-6 whitespace-nowrap rounded-chip bg-accent-tint px-2 text-label font-medium text-accent"
   : "touch-hit h-6 whitespace-nowrap rounded-chip bg-inset px-2 text-label text-ink-3 shadow-hairline hover:text-ink-2";

@@ -41,9 +41,7 @@ export function openExecutionChannel(name: string) {
 
 export const CHANNEL_PROTOCOLS = ["anthropic_messages", "openai_responses", "openai_chat", "gemini_native"] as const;
 const NAME_RE = /^[A-Za-z0-9_-]{1,40}$/;
-/** The channel editor's field look (ChannelEditorSections.tsx reads it too). */
-export const channelFieldClass = "h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
-const field = channelFieldClass;
+const field = "h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 
 const emptyChannel = (): ChannelConfig => ({ name: "", base_url: "", endpoints: [{ protocol: "anthropic_messages" }], model_policy: { mode: "passthrough" } });
 /** Protocols a direct API call of the hub's own can use. */
