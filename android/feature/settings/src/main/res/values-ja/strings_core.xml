@@ -6,8 +6,8 @@
     <string name="settings_style_glass_reduced">すべてのオーバーレイに不透明なパネルを使います。もっとも省電力で、文字もいちばん読みやすくなります。</string>
     <string name="settings_agents_layout">Agents 一覧のレイアウト</string>
     <string name="settings_font">フォント</string>
-    <string name="settings_font_songti">中国語を明朝体に</string>
-    <string name="settings_font_note">中国語の本文には明朝体、コードには Google Sans Code を使います。「デフォルト」で現在のスタイルのフォントに戻ります。</string>
+    <string name="settings_font_songti">本文をセリフ体に</string>
+    <string name="settings_font_note">本文の英字には端末のセリフ体、中国語には明朝体、コードには Google Sans Code を使います。「デフォルト」で現在のスタイルのフォントに戻ります。</string>
     <string name="settings_font_sample">中文 · Aa</string>
     <string name="settings_font_example">fn()</string>
     <string name="settings_default">デフォルト</string>

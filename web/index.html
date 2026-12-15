@@ -81,13 +81,9 @@
           ["sans", "mono"].forEach(function (kind) {
             var choice = fonts && typeof fonts === "object" && fonts[kind];
             if (!choice || typeof choice !== "object") return;
-            if (kind === "sans" && choice.preset === "serif") {
-              prose = '.prose-j { font-family: Georgia, "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Source Han Serif SC", SimSun, serif; }';
-              return;
-            }
-            if (kind === "sans" && choice.preset === "songti") {
-              prose = '.prose-j :is(p, li, td), .prose-j.whitespace-pre-wrap, [data-bubble-text], [data-segment-placeholder] { font-family: Inter, "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", SimSun, serif; }' +
-                ':is(.prose-j, [data-bubble-text]) :where(button, [role="button"]:not(code), input, select, textarea, [data-code-head]) { font-family: var(--font-sans); }';
+            if (kind === "sans" && (choice.preset === "serif" || choice.preset === "songti")) {
+              prose = '.prose-j :is(p, li, td, blockquote), .prose-j.whitespace-pre-wrap, [data-bubble-text], [data-segment-placeholder] { font-family: "Times New Roman", Times, "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", SimSun, serif; }' +
+                ':is(.prose-j, [data-bubble-text]) :where(h1, h2, h3, h4, h5, h6, th, button, [role="button"]:not(code), input, select, textarea, [data-code-head]) { font-family: var(--font-sans); }';
               return;
             }
             var family = null;

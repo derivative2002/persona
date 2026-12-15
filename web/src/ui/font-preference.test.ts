@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { applyFonts, cacheSharedFonts, fontSettings, setBrowserFonts, FONT_FALLBACKS, FONT_KEY, FONT_PRESETS, FONT_SONGTI, fontPreference, normalizeFonts, quoteFont, setFontChoice, validFontFamily } from "./font-preference";
+import { applyFonts, cacheSharedFonts, fontSettings, setBrowserFonts, FONT_FALLBACKS, FONT_KEY, FONT_PRESETS, FONT_SERIF, fontPreference, normalizeFonts, quoteFont, setFontChoice, validFontFamily } from "./font-preference";
 
 const bootstrap = [...readFileSync("index.html", "utf8").matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((s) => s.includes('"persona.font"'))!;
 new Function(bootstrap)();
@@ -80,13 +80,24 @@ describe("browser-local font preference", () => {
     dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
     expect(style()?.textContent).toBe(css);
   });
+  it.each(["serif", "songti"])("reads %s as the same reading choice before paint and at runtime", (preset) => {
+    const raw = JSON.stringify({ sans: { preset }, mono: { preset: "googleSansCode" }, browser: true });
+    localStorage.setItem(FONT_KEY, raw);
+    dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
+    const firstPaint = style()!.textContent;
+    expect(firstPaint).toContain('font-family: "Times New Roman", Times, "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", SimSun, serif;');
+    expect(fontPreference().sans.preset).toBe("serif");
+    applyFonts();
+    expect(style()!.textContent).toBe(firstPaint);
+    expect(localStorage.getItem(FONT_KEY)).toBe(raw);
+  });
   it("targets prose, not the interface, and restores the two roles independently", () => {
-    setFontChoice("sans", { preset: "songti" });
+    setFontChoice("sans", { preset: "serif" });
     const prose = style()!.textContent;
-    expect(prose).toContain(`font-family: ${FONT_SONGTI};`);
+    expect(prose).toContain(`font-family: ${FONT_SERIF};`);
     expect(prose).toContain('[role="button"]:not(code)');
     expect(prose).not.toMatch(/Georgia|--font-sans:|--font-mono:/);
-    document.documentElement.style.setProperty("--font-mono", "Consolas, monospace");
+    document.documentElement.style.setProperty("--font-mono", '"Example Mono", monospace');
     setFontChoice("mono", { preset: "googleSansCode" });
     const both = style()!.textContent;
     expect(both).toContain(`--font-mono: "Google Sans Code", ${FONT_FALLBACKS.mono} !important;`);

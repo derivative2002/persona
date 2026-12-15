@@ -37,10 +37,10 @@ fun ChatLinkText(
     style: TextStyle = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink),
     prose: Boolean = false,
 ) {
-    val links = chatLinkAnnotations(text)
-    val annotated = if (prose) readingText(links) else links
+    val annotated = chatLinkAnnotations(text)
+    val textStyle = if (prose) style.forReading(PersonaTheme.fontScheme) else style
     val layout = remember { mutableStateOf<TextLayoutResult?>(null) }
-    Text(annotated, modifier.chatLinkLongPress(annotated) { layout.value }, style = style, onTextLayout = { layout.value = it })
+    Text(annotated, modifier.chatLinkLongPress(annotated) { layout.value }, style = textStyle, onTextLayout = { layout.value = it })
 }
 
 /**

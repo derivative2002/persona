@@ -17,6 +17,21 @@ nonisolated enum FontScheme: String, Sendable {
     // Do not ask the OS to download a missing face. Some releases expose only the PostScript name.
     private static let songti = UIFont(name: "Songti SC", size: Theme.Level.body.size)
         ?? UIFont(name: "STSongti-SC-Regular", size: Theme.Level.body.size)
+    private static let times = UIFont(name: "TimesNewRomanPSMT", size: Theme.Level.body.size)
+        ?? UIFont(name: "Times New Roman", size: Theme.Level.body.size)
+
+    static var markdownFamily: FontProperties.Family {
+        if let times { return .custom(times.fontName) }
+        return .system(.serif)
+    }
+
+    // MarkdownUI has already scaled and rounded its runs. Bubbles and previews still need Dynamic Type.
+    private static func readingFont(_ face: UIFont?, size: CGFloat?) -> Font {
+        if let size {
+            return face.map { Font.custom($0.fontName, fixedSize: size) } ?? .system(size: size, design: .serif)
+        }
+        return face.map { Font.custom($0.fontName, size: Theme.Level.body.size, relativeTo: .body) } ?? Theme.Font.serifBody
+    }
 
     private static let google: UIFont? = {
         if let url = Bundle.main.url(forResource: "GoogleSansCode", withExtension: "ttf") {
@@ -42,10 +57,13 @@ nonisolated enum FontScheme: String, Sendable {
         return UIFont(descriptor: descriptor, size: size)
     }
 
-    /// The transparent selection overlay uses the original body font with the same CJK fallback.
-    static func selectionBody(_ base: UIFont) -> UIFont {
-        guard FontScheme.current == .songti, let songti else { return base }
-        let descriptor = base.fontDescriptor.addingAttributes([.cascadeList: [songti.fontDescriptor]])
+    /// The selection overlay and table measurements need the same families as the rendered words.
+    static func selectionBody(_ base: UIFont, bold: Bool = false) -> UIFont {
+        guard FontScheme.current == .songti else { return base }
+        let system = UIFont.systemFont(ofSize: base.pointSize).fontDescriptor
+        var descriptor = times?.fontDescriptor ?? system.withDesign(.serif) ?? system
+        if bold { descriptor = descriptor.withSymbolicTraits(.traitBold) ?? descriptor }
+        if let songti { descriptor = descriptor.addingAttributes([.cascadeList: [songti.fontDescriptor]]) }
         return UIFont(descriptor: descriptor, size: base.pointSize)
     }
 
@@ -77,15 +95,13 @@ nonisolated enum FontScheme: String, Sendable {
 
     private static let chinese = try! NSRegularExpression(pattern: #"[\p{Han}\x{3000}-\x{303F}\x{FF01}-\x{FF60}]+"#)
 
-    /// Apply a family only to Chinese runs. Setting the font of a whole Text also changes its English.
+    /// Use the serif body as the base, then give Han and full-width punctuation their own face.
     static func prose(_ input: AttributedString, size: CGFloat? = nil, linkColor: Color = Theme.accent,
-                      codeInk: Color? = nil) -> AttributedString {
+                      codeInk: Color? = nil, tableCell: Bool = false) -> AttributedString {
         guard FontScheme.current == .songti else { return input }
         var result = input
-        let song = songti.map { face in
-            size.map { Font.custom(face.fontName, fixedSize: $0) }
-                ?? Font.custom(face.fontName, size: Theme.Level.body.size, relativeTo: .body)
-        }
+        let latin = readingFont(times, size: size)
+        let song = readingFont(songti, size: size)
         for run in input.runs {
             let range = run.range
             let intent = run.inlinePresentationIntent
@@ -105,13 +121,22 @@ nonisolated enum FontScheme: String, Sendable {
                 result[range].inlinePresentationIntent?.remove(.code)
                 continue
             }
-            guard let song else { continue }
+            // Respect explicit document roles such as status tags and equations.
+            let original = run.swiftUI.font
+            let strong = original == Theme.Font.bodyStrong || original == Theme.Font.bodyStrong.italic()
+            let italic = original == Theme.Font.body.italic() || original == Theme.Font.bodyStrong.italic()
+            guard original == nil || original == Theme.Font.body || strong || italic else { continue }
+            func styled(_ face: Font) -> Font {
+                var font = face
+                if strong || intent?.contains(.stronglyEmphasized) == true { font = font.weight(.semibold) }
+                if italic || intent?.contains(.emphasized) == true { font = font.italic() }
+                return tableCell ? font.monospacedDigit() : font
+            }
+            result[range].font = styled(latin)
             let text = String(input[range].characters)
             let matches = chinese.matches(in: text, range: NSRange(location: 0, length: text.utf16.count))
             guard !matches.isEmpty else { continue }
-            var font = song
-            if intent?.contains(.stronglyEmphasized) == true || run.swiftUI.font == Theme.Font.bodyStrong { font = font.weight(.semibold) }
-            if intent?.contains(.emphasized) == true { font = font.italic() }
+            let font = styled(song)
             let start = NSRange(range, in: input).location
             for match in matches {
                 let offsets = NSRange(location: start + match.range.location, length: match.range.length)
@@ -121,19 +146,17 @@ nonisolated enum FontScheme: String, Sendable {
         return result
     }
 
-    // MarkdownUI accepts one family per paragraph. Reuse its block structure, but resolve mixed
-    // inline text by run. Leave images and any non-round-tripping Markdown to its own renderer.
+    // MarkdownUI can style ordinary Latin paragraphs directly. Only reparse for mixed runs
+    // or code that needs the symbol cascade. Never replace images or lossy conversions.
     private static let inline = TextMemo<AttributedString?>(limit: 256)
 
     static func paragraph(_ content: MarkdownContent) -> AttributedString? {
         guard FontScheme.current == .songti else { return nil }
         let plain = content.renderPlainText()
-        let needsSerif = songti != nil && chinese.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) != nil
-        // MarkdownUI's native label is sufficient for ordinary Latin/code. Use the explicit
-        // cascade for inline code containing symbols outside the bundled primary face.
-        guard needsSerif || !plain.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        guard !plain.utf8.allSatisfy({ $0 < 128 }) else { return nil }
         let source = content.renderMarkdown()
-        guard (needsSerif || source.contains("`")), !source.contains("![") else { return nil }
+        let hasChinese = chinese.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) != nil
+        guard !source.contains("!["), hasChinese || source.contains("`") else { return nil }
         let parsed = inline(source) { text in
             try? AttributedString(markdown: SingleTildeEscape.apply(text), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
         }
@@ -189,27 +212,42 @@ struct ReadingCodeLabel: View {
     }
 }
 
-struct ReadingParagraph: View {
-    let config: BlockConfiguration
+struct ReadingParagraph<Label: View>: View {
+    let content: MarkdownContent
+    let label: Label
     let linkColor: Color
+    let tableCell: Bool
 
-    init(config: BlockConfiguration, linkColor: Color = Theme.accent) {
-        self.config = config
+    init(config: BlockConfiguration, linkColor: Color = Theme.accent) where Label == BlockConfiguration.Label {
+        self.content = config.content
+        self.label = config.label
         self.linkColor = linkColor
+        self.tableCell = false
     }
+
+    init(cell: TableCellConfiguration) where Label == TableCellConfiguration.Label {
+        self.content = cell.content
+        self.label = cell.label
+        self.linkColor = Theme.accent
+        self.tableCell = true
+    }
+
     @Environment(\.quietReading) private var quiet
     @Environment(\.quotedReading) private var quoted
     @ScaledMetric(relativeTo: .body) private var points = Theme.Level.body.size * Theme.Font.scale
 
     var body: some View {
-        if let text = ReadingFonts.paragraph(config.content) {
-            let size = (points * (quiet ? ReplyMetrics.quiet : 1)).rounded()
-            Text(ReadingFonts.prose(text, size: size, linkColor: linkColor, codeInk: quiet || quoted ? nil : Theme.Reply.codeInk))
-                .font(Font.system(size: size, design: StyleSpec.current.fontDesign))
+        if let text = ReadingFonts.paragraph(content) {
+            let size = (points * (quiet ? ReplyMetrics.quiet : 1) * (tableCell ? ReplyMetrics.table : 1)).rounded()
+            Text(ReadingFonts.prose(text, size: size, linkColor: linkColor, codeInk: quiet || quoted ? nil : Theme.Reply.codeInk,
+                                    tableCell: tableCell))
                 .foregroundColor(quiet || quoted ? .secondary : nil)
                 .fontDesign(nil)
+        } else if FontScheme.current == .songti {
+            let family = ReadingFonts.markdownFamily
+            label.markdownTextStyle { FontFamily(family) }.fontDesign(nil)
         } else {
-            config.label
+            label
         }
     }
 }

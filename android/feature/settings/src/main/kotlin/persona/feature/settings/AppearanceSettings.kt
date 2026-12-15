@@ -22,7 +22,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.annotation.StringRes
 import androidx.compose.ui.res.stringResource
@@ -672,9 +671,8 @@ private fun FontOptions(store: AppStyleStore) {
         FontScheme.entries.indexOf(scheme), { store.setFontScheme(FontScheme.entries[it]) })
     Spacer(Modifier.height(Tokens.Space.s))
     SettingsCaption(stringResource(R.string.settings_font_note))
-    val sample = AnnotatedString(stringResource(R.string.settings_font_sample))
     Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-        Text(readingText(sample), style = type.body, color = PersonaTheme.palette.ink)
+        Text(stringResource(R.string.settings_font_sample), style = type.body.forReading(scheme), color = PersonaTheme.palette.ink)
         Text(stringResource(R.string.settings_font_example), style = type.code, color = PersonaTheme.palette.ink)
     }
 }

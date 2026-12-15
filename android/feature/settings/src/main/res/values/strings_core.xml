@@ -7,8 +7,8 @@
     <string name="settings_style_glass_reduced">All overlays use opaque panels: the most battery-friendly, with the clearest text.</string>
     <string name="settings_agents_layout">Agents list layout</string>
     <string name="settings_font">Font</string>
-    <string name="settings_font_songti">Chinese serif</string>
-    <string name="settings_font_note">Use a serif for Chinese text and Google Sans Code for code. Default restores the fonts of your interface style.</string>
+    <string name="settings_font_songti">Serif body text</string>
+    <string name="settings_font_note">Use the system serif for English and Chinese body text and Google Sans Code for code. Default restores the fonts of your interface style.</string>
     <string name="settings_font_sample">Read · Aa</string>
     <string name="settings_font_example">fn()</string>
     <string name="settings_default">Default</string>

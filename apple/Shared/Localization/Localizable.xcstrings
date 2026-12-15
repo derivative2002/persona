@@ -53934,25 +53934,25 @@
       },
       "extractionState": "manual"
     },
-    "Chinese Serif": {
+    "Serif Body Text": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chinese Serif"
+            "value": "Serif Body Text"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "中国語を明朝体に"
+            "value": "本文をセリフ体に"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "宋体正文"
+            "value": "正文衬线"
           }
         }
       }
@@ -274523,25 +274523,25 @@
         }
       }
     },
-    "Use a serif font for Chinese text and Google Sans Code for code. Default restores the fonts of your interface style.": {
+    "Use Times New Roman for English and Songti for Chinese body text, and Google Sans Code for code. Default restores the fonts of your interface style.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use a serif font for Chinese text and Google Sans Code for code. Default restores the fonts of your interface style."
+            "value": "Use Times New Roman for English and Songti for Chinese body text, and Google Sans Code for code. Default restores the fonts of your interface style."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "中国語の本文には明朝体、コードには Google Sans Code を使います。「標準」で現在のスタイルのフォントに戻ります。"
+            "value": "本文の英字には Times New Roman、中国語には宋体、コードには Google Sans Code を使います。「標準」で現在のスタイルのフォントに戻ります。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "中文正文用宋体，代码用 Google Sans Code。选「默认」可恢复当前界面样式的字体。"
+            "value": "正文中，英文用 Times New Roman，中文用宋体。代码用 Google Sans Code。选「默认」可恢复当前界面样式的字体。"
           }
         }
       }

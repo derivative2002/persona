@@ -303,8 +303,10 @@ private fun DrawFormattedChatMarkdown(
     val state = remember(node, content.source, content.links) {
         MarkdownResult.Success(node, content.source, linksLookedUp = true, referenceLinkHandler = content.links)
     }
+    val scheme = PersonaTheme.fontScheme
+    val prose = bodyStyle.forReading(scheme)
     val richInlines = rememberPreparedRichTextInlines(
-        root = node, source = content.source, bodyStyle = bodyStyle, type = type, palette = palette,
+        root = node, source = content.source, bodyStyle = prose, type = type, palette = palette,
         codeInk = codeInk, selecting = selecting, copy = copyWords,
     )
     val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
@@ -347,7 +349,7 @@ private fun DrawFormattedChatMarkdown(
     }
     Markdown(
         state, modifier = Modifier.fillMaxWidth(), imageTransformer = rememberMathImages(color, bodyStyle, inlinePictures),
-        annotator = readingAnnotator(richInlines.annotator), extendedSpans = richInlines.extendedSpans, inlineContent = richInlines.inlineContent,
+        annotator = richInlines.annotator, extendedSpans = richInlines.extendedSpans, inlineContent = richInlines.inlineContent,
         // Text grows at its measured size; the library's default spring trails each streamed line wrap.
         animations = markdownAnimations(animateTextSize = { this }),
         // A quote is ReplyQuote's card: the library's own bar and indent are off.
@@ -359,9 +361,9 @@ private fun DrawFormattedChatMarkdown(
             highlightText = palette.ink, highlightBackground = palette.marker),
         typography = markdownTypography(h1 = type.largeTitle, h2 = type.title, h3 = type.headline,
             h4 = type.bodyStrong, h5 = type.callout, h6 = type.caption,
-            text = bodyStyle, paragraph = bodyStyle, code = type.code, inlineCode = type.code,
-            quote = type.callout.copy(color = palette.ink2), ordered = bodyStyle,
-            bullet = bodyStyle, list = bodyStyle, table = bodyStyle, alertTitle = type.bodyStrong,
+            text = prose, paragraph = prose, code = type.code, inlineCode = type.code,
+            quote = type.callout.forReading(scheme).copy(color = palette.ink2), ordered = prose,
+            bullet = prose, list = prose, table = prose, alertTitle = type.bodyStrong,
             textLink = TextLinkStyles(SpanStyle(color = palette.link, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))),
         components = components,
         success = { parsed, elements, _ ->

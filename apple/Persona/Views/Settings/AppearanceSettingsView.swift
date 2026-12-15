@@ -242,7 +242,7 @@ struct StyleSettingsPage: View {
             Section {
                 Picker("Font", selection: Binding(get: { model.fontScheme }, set: { model.fontScheme = $0 })) {
                     Text("Default").tag(FontScheme.standard)
-                    Text("Chinese Serif").tag(FontScheme.songti)
+                    Text("Serif Body Text").tag(FontScheme.songti)
                 }
                 .accessibilityIdentifier("font-scheme")
                 HStack(spacing: Theme.Space.s) {
@@ -252,7 +252,7 @@ struct StyleSettingsPage: View {
                 }
                 .fontDesign(model.fontScheme == .songti ? nil : model.style.fontDesign)
             } footer: {
-                Text("Use a serif font for Chinese text and Google Sans Code for code. Default restores the fonts of your interface style.")
+                Text("Use Times New Roman for English and Songti for Chinese body text, and Google Sans Code for code. Default restores the fonts of your interface style.")
             }
             Section {
                 Group {
