@@ -85,3 +85,69 @@ func TestPinnedSharedSkillBudgetAndRoot(t *testing.T) {
 		t.Fatalf("incorrect skill report: %v", status)
 	}
 }
+
+func writePinnedSharedSkill(t *testing.T, dir, name, desc string) {
+	t.Helper()
+	path := filepath.Join(dir, name, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("---\nname: "+name+"\ndescription: >\n  "+desc+"\n---\nSKILL BODY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An extension's skill is a shared skill: a pinned summary is read from the extension skill directory when the user
+// has no skill of that name, the user's skill wins, and neither root may be left through a link.
+func TestPinnedSharedSkillExtensionSources(t *testing.T) {
+	user, plugins, other := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("PERSONA_SKILLS_DIR", user)
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", plugins)
+	writePinnedSharedSkill(t, plugins, "enkeep-memory", "Remember what the user asks to keep.")
+	writePinnedSharedSkill(t, plugins, "shared-name", "FROM EXTENSION")
+	writePinnedSharedSkill(t, user, "shared-name", "FROM USER")
+	writePinnedSharedSkill(t, plugins, "long-extension", strings.Repeat("語", 1_000))
+	writePinnedSharedSkill(t, other, "escaped", "OUTSIDE SHARED ROOT")
+	names := []string{"enkeep-memory", "shared-name", "long-extension", "missing"}
+	if os.Symlink(filepath.Join(other, "escaped"), filepath.Join(plugins, "escaped")) == nil {
+		names = append(names, "escaped")
+	}
+	section, report := PinnedSection(assistantwire.PinnedSkillSelection{Names: names, Language: "en"})
+	if report == nil || report.Bytes != len(section) || len(section) == 0 || len(section) > 8<<10 || !utf8.ValidString(section) ||
+		!strings.Contains(section, "Remember what the user asks to keep.") || !strings.Contains(section, "FROM USER") ||
+		strings.Contains(section, "FROM EXTENSION") || strings.Contains(section, "OUTSIDE SHARED ROOT") ||
+		strings.Contains(section, "SKILL BODY") {
+		t.Fatalf("extension pinned skills were not read from the shared roots:\n%s\nreport: %+v", section, report)
+	}
+	status := map[string]assistantwire.PinnedSkillStatus{}
+	for _, item := range report.Items {
+		if item.Bytes > 2<<10 {
+			t.Fatalf("%s exceeded the per-skill budget: %d", item.Name, item.Bytes)
+		}
+		status[item.Name] = item.Status
+	}
+	if report.Limit != 8<<10 || report.ItemLimit != 2<<10 ||
+		status["enkeep-memory"] != assistantwire.PinnedSkillIncluded ||
+		status["shared-name"] != assistantwire.PinnedSkillIncluded ||
+		status["long-extension"] != assistantwire.PinnedSkillTruncated ||
+		status["missing"] != assistantwire.PinnedSkillUnavailable ||
+		(status["escaped"] != "" && status["escaped"] != assistantwire.PinnedSkillUnavailable) {
+		t.Fatalf("incorrect extension skill report: %v", status)
+	}
+}
+
+// Built-in skills listed as shared skills can be pinned too and are read from the embedded skills.
+func TestPinnedSharedSkillBuiltinSources(t *testing.T) {
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	for _, tc := range []struct{ name, description string }{
+		{viewsGuideName, "Use before constructing persona-view"},
+		{officeSkillName, "Create Word"},
+	} {
+		section, report := PinnedSection(assistantwire.PinnedSkillSelection{Names: []string{tc.name}, Language: "en"})
+		if report == nil || report.Bytes != len(section) || !strings.Contains(section, tc.description) ||
+			len(report.Items) != 1 || report.Items[0].Status != assistantwire.PinnedSkillIncluded || report.Items[0].Bytes == 0 {
+			t.Fatalf("built-in %s was not read: %+v\n%s", tc.name, report, section)
+		}
+	}
+}
