@@ -2461,7 +2461,7 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()
-	h.sessions = list
+	h.sessions = slices.Clone(list)
 	h.sessionsListed = true
 	if len(h.closed) > 0 {
 		keepClosed := make(map[string]bool, len(h.closed))
@@ -2602,10 +2602,10 @@ func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
 }
 
 type agyCompanionRow struct {
-	native            bool
-	acpActive         bool
-	acpKnown          bool
-	hasPaneBackground bool
+	native         bool
+	acpActive      bool
+	acpKnown       bool
+	paneBackground []proto.BackgroundTask
 }
 
 // agyCompanionRows reports the local Antigravity companion's row provenance and activity as of its last list.
@@ -2628,10 +2628,10 @@ func (b *runtimeRegistry) agyCompanionRows() map[string]agyCompanionRow {
 				}
 				active, known := h.agyACPActive[s.SessionID]
 				rows[s.SessionID] = agyCompanionRow{
-					native:            h.agyNative[s.SessionID],
-					acpActive:         active,
-					acpKnown:          known,
-					hasPaneBackground: len(h.agyPaneBackground[s.SessionID]) > 0,
+					native:         h.agyNative[s.SessionID],
+					acpActive:      active,
+					acpKnown:       known,
+					paneBackground: h.agyPaneBackground[s.SessionID],
 				}
 			}
 		}

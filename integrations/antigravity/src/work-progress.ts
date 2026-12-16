@@ -7,7 +7,7 @@ import { explicitInput, lastRelevantStep, selectForegroundCompletion } from "./t
 interface Worker {
   proc: object | null;
   startedAt: number;
-  loadedSessions: ReadonlyMap<string, { loadedAt?: number }>;
+  loadedSessions: ReadonlyMap<string, { loadedAt?: number; inspectOnly?: boolean }>;
   isSessionLoaded(id: string): boolean;
 }
 
@@ -27,6 +27,8 @@ interface Inventory {
 interface NativeState {
   killed?: boolean;
   status?: string;
+  not_fully_idle?: boolean | number;
+  step_count?: number;
 }
 
 export const PROBE_MS = 8 * 60_000;
@@ -54,7 +56,7 @@ function workFloor(worker: Worker, id: string) {
 }
 
 export function ownedTasks(worker: Worker | undefined, id: string, tasks: Inventory) {
-  if (!worker?.proc || !worker.isSessionLoaded(id)) return [];
+  if (!worker?.proc || !worker.isSessionLoaded(id) || worker.loadedSessions.get(id)?.inspectOnly) return [];
   const floor = workFloor(worker, id);
   // An undated record can protect a loaded conversation without proving progress.
   return tasks.runningAll.filter(task => !(Date.parse(task.started_at ?? "") < floor));
@@ -160,6 +162,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
 
   // The worker can own tasks left by another turn, including one in a different loaded session.
   function protectsWorker(worker: Worker, id: string, states: ReadonlyMap<string, NativeState>, inventory: Inventory, finite: boolean) {
+    if (!worker.proc || !worker.isSessionLoaded(id) || worker.loadedSessions.get(id)?.inspectOnly) return false;
     if (ownedTasks(worker, id, inventory).some(task => !finite || task.command || task.kind === "workflow" || task.kind === "agent")) return true;
     const floor = workFloor(worker, id);
     for (const [child, at] of inventory.invokedSubagents ?? []) {
@@ -184,15 +187,22 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
   function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
     states: () => ReadonlyMap<string, NativeState>, tasks: () => Inventory): ForegroundDecision | undefined {
     const stage = phase(turn, now);
+    let cachedStates: ReadonlyMap<string, NativeState> | undefined;
+    const readStates = () => cachedStates ??= states();
     const reply = selectForegroundCompletion(turn, exported, {
       now, graceMs: timing.grace, quietMs: timing.quiet, since: workFloor(worker, id), tasks,
+      nativeIdle: stepIndex => {
+        const native = readStates().get(id);
+        return !!native && !native.killed && native.status === "CASCADE_RUN_STATUS_IDLE" &&
+          !native.not_fully_idle && Number.isInteger(native.step_count) && native.step_count! > stepIndex;
+      },
       forceAfter: stage === "expired" ? timing.epoch + turn.foregroundAt : undefined,
     });
     if (reply) return { kind: "done", reply } as const;
     if (!stage || turn.yielded) return;
     const waiting = exported.branch === turn.exportBranch && turn.wakeScan?.exportedInputs === turn.inputCount &&
       (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) || waitsForSwarm(exported.steps, turn.exportedBaseMax));
-    const background = waiting && swarmProgress(worker, id, states());
+    const background = waiting && swarmProgress(worker, id, readStates());
     if (stage === "expired") return { kind: background ? "background" : "unknown" } as const;
     turn.workProbed = true;
     const shell = shellSample(worker, id, tasks());

@@ -17,6 +17,9 @@ struct AssistantModelPanelModelTests {
         var modelLists: [String: LauncherModels] = [:]
         var modelErrors: [String: APIError] = [:]
         var catalog: ExecutionCatalog?
+        var canPin = false
+        var pinCalls: [Bool] = []
+        var pinSucceeded = true
         var canSwitch = false
         var switchState = APIClient.ConversationSwitchState(enabled: true, epoch: 8, supervisionRequired: nil)
         var switchStateHandler: (() async throws -> APIClient.ConversationSwitchState)?
@@ -72,6 +75,11 @@ struct AssistantModelPanelModelTests {
             drop: { _ in
                 recorder.dropped = true
                 return recorder.dropSucceeded
+            },
+            canPin: { _ in recorder.canPin },
+            pin: { _, pinned in
+                recorder.pinCalls.append(pinned)
+                return recorder.pinSucceeded
             },
             canSwitch: { _ in recorder.canSwitch },
             segments: { _ in
@@ -955,6 +963,94 @@ struct AssistantModelPanelModelTests {
         resumeFirst?.resume(returning: APIClient.ConversationSwitchState(enabled: true, epoch: 8, supervisionRequired: true))
         await firstLoad.value
         #expect(!panel.supervisionRequired)
+    }
+
+    @Test func pinToggleRequiresCapabilityAndCallsPinDepWithoutModelWrite() async {
+        let recorder = Recorder()
+        let panelOff = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        #expect(!panelOff.canPin)
+        #expect(await panelOff.setPinned(true) == false)
+        #expect(recorder.pinCalls.isEmpty)
+
+        recorder.canPin = true
+        let panelOn = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        #expect(panelOn.canPin)
+        #expect(await panelOn.setPinned(true) == true)
+
+        // Hiding the control while the sheet is open does not clear a pin or let a stale tap change it.
+        recorder.canPin = false
+        #expect(!panelOn.canPin)
+        #expect(await panelOn.setPinned(false) == false)
+        #expect(recorder.pinCalls == [true])
+        recorder.canPin = true
+        #expect(await panelOn.setPinned(false) == true)
+        #expect(recorder.pinCalls == [true, false])
+        #expect(recorder.kept == nil)
+        #expect(recorder.dropped == false)
+    }
+
+    @Test func missingMainLauncherCanFollowRuntimeDefaultDirectlyAndRuntimeDefaultRowStagesSwitch() async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        let runtime = Launcher(name: "runtime", model: "默认", agent: "claude", assistant: true, source: "runtime")
+        let codex = Launcher(name: "codex-gw", model: "gpt-5.5", agent: "codex", source: "persona")
+        let teamAPI = Launcher(name: "team-api", model: "claude-sonnet-4-5", agent: "claude", source: "persona")
+        recorder.launcherResponse = APIClient.LaunchersResponse(
+            launchers: [runtime, codex, teamAPI],
+            default: LauncherDefault(provider: "launcher.runtime", model: nil, effort: nil, runtime: nil),
+            unavailable: nil
+        )
+        recorder.modelLists["runtime"] = LauncherModels(agent: "claude", models: [], locked: nil, machine: nil)
+        recorder.modelLists["codex-gw"] = LauncherModels(agent: "codex", models: [], locked: nil, machine: nil)
+        recorder.modelLists["team-api"] = LauncherModels(agent: "claude", models: [], locked: nil, machine: nil)
+
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        let claudeSession = try session(launcher: "claude", agent: "claude", effort: "high")
+        await panel.load()
+
+        let effective = AssistantModelChoice.effective(session: claudeSession, response: panel.response, rule: .main)
+        #expect(effective == AssistantModelChoice.Effective(launcher: "claude", model: "opus", effort: "high", source: .own))
+        #expect(!effective.picked)
+        #expect(panel.isMissing(effective))
+        #expect(panel.reachableDefaultLauncher(session: claudeSession, effective: effective) == runtime)
+        #expect(AssistantModelChoice.showsDefaultRow(
+            runtime,
+            models: panel.models("runtime"),
+            configured: AssistantModelChoice.configuredFallback(runtime, models: panel.models("runtime"), locked: panel.list("runtime")?.locked),
+            listLoaded: panel.list("runtime") != nil,
+            selected: AssistantModelChoice.selectedModel(effective, launcher: "runtime")
+        ))
+
+        // Tapping the synthesized Default row on the runtime launcher stages an explicit connection switch.
+        let pickedDefaultRow = await panel.choose(launcher: "runtime", model: nil, session: claudeSession)
+        #expect(!pickedDefaultRow)
+        #expect(panel.switchConfirmationPresented)
+        #expect(panel.switchPick == ModelPick(launcher: "runtime", model: nil, effort: "high"))
+        #expect(panel.switchDestination == "runtime")
+        panel.cancelSwitch()
+
+        // Tapping Follow default on the missing-launcher card follows the Main Chat default even with effective.picked == false.
+        let followed = await panel.followDefault(session: claudeSession)
+        #expect(!followed)
+        #expect(panel.switchConfirmationPresented)
+        #expect(panel.switchPick == ModelPick(launcher: "runtime", model: nil, effort: "high"))
+        #expect(panel.switchDestination == "runtime")
+        #expect(await panel.confirmSwitch(session: claudeSession)?.value == .pending)
+        let req = try #require(recorder.switchRequests.last)
+        #expect(req.launcher == "runtime" && req.model == nil && req.effort == "high")
+        #expect(!recorder.dropped && recorder.kept == nil)
+
+        // When switching is unavailable on a same-engine runtime, followDefault(session:) saves the pick directly.
+        recorder.canSwitch = false
+        #expect(await panel.followDefault(session: claudeSession))
+        #expect(recorder.kept == ModelPick(launcher: "runtime", model: nil, effort: "high"))
+        #expect(!recorder.dropped)
+
+        // When the conversation already has a saved pick, followDefault(session:) still drops that pick.
+        let pickedSession = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","model":"opus","effort":"high","model_pick":{"launcher":"old-gw","model":"opus"}}"#.utf8))
+        #expect(await panel.followDefault(session: pickedSession))
+        #expect(recorder.dropped)
     }
 
     private func session(launcher: String = "claude", agent: String = "claude", effort: String = "high") throws -> Session {
