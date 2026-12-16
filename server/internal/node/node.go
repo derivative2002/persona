@@ -3911,19 +3911,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if catalog.Catalog {
 			return n.skillCatalog(ctx, catalog.skillCatalogRequest)
 		}
-		cwd := p.Cwd
-		if cwd == "" {
-			cwd = n.assistantDirOf(".persona/assistant")
-			key := assistantPrepareDir(cwd)
-			n.mu.Lock()
-			// Older callers omit cwd; keep discovery for a sole non-default assistant.
-			if _, prepared := n.assistantPrepared[key]; !prepared && len(n.assistantPrepared) == 1 {
-				for dir := range n.assistantPrepared {
-					cwd = dir
-				}
-			}
-			n.mu.Unlock()
-		}
+		cwd := n.sharedSkillsCwd(p.Cwd)
 		return map[string]any{"skills": assistantskills.List(assistantskills.UserDir(), n.skillSelection(cwd))}, nil
 	case "assistant.prepare":
 		var a struct {
@@ -4049,7 +4037,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
-		if section, _ := assistantskills.PinnedSection(a.PinnedSkills); section != "" {
+		if section, _ := assistantskills.PinnedSection(a.PinnedSkills, n.skillSelection(dir)); section != "" {
 			for _, instructions := range []*string{&a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD} {
 				if *instructions != "" {
 					*instructions += section

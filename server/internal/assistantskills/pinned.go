@@ -13,10 +13,11 @@ import (
 )
 
 // PinnedSection reads shared skill descriptions for preparation and for the redacted size report. It resolves each
-// name with the same shared sources and precedence as List and LocateSharedSkill (user, extension and built-in
-// skills), reads only SKILL.md inside those shared skill roots, and does not import the skill body's instructions or
+// name as List and LocateSharedSkill do for the directory's provisioned Selection: the same user, built-in and
+// extension skills, precedence and opt-ins (a built-in the Selection leaves out is unavailable). It reads only SKILL.md
+// inside those shared skill roots or the embedded built-ins, and does not import the skill body's instructions or
 // frontmatter permissions.
-func PinnedSection(selection assistantwire.PinnedSkillSelection) (string, *assistantwire.PinnedSkillSummaries) {
+func PinnedSection(selection assistantwire.PinnedSkillSelection, provisioned Selection) (string, *assistantwire.PinnedSkillSummaries) {
 	if len(selection.Names) == 0 {
 		return "", nil
 	}
@@ -24,7 +25,7 @@ func PinnedSection(selection assistantwire.PinnedSkillSelection) (string, *assis
 		Items: make([]assistantwire.PinnedSkillSummary, 0, len(selection.Names))}
 	var skills []prompts.AssistantPinnedSkill
 	user := UserDir()
-	shared := pinnedSharedSkills(user)
+	shared := pinnedSharedSkills(user, provisioned)
 	roots := openPinnedRoots()
 	defer roots.close()
 	overhead := len(prompts.RenderPinnedSharedSkills(selection.Language, nil))
@@ -64,11 +65,11 @@ func PinnedSection(selection assistantwire.PinnedSkillSelection) (string, *assis
 	return section, report
 }
 
-// pinnedSharedSkills maps each name once to the source sharedSkills lists first, the same single source
+// pinnedSharedSkills maps each name once to the source sharedSkills lists first for selection, the same single source
 // LocateSharedSkill selects for inspection.
-func pinnedSharedSkills(user string) map[string]Skill {
+func pinnedSharedSkills(user string, selection Selection) map[string]Skill {
 	shared := map[string]Skill{}
-	for _, skill := range sharedSkills(user, Selection{}) {
+	for _, skill := range sharedSkills(user, selection) {
 		if _, ok := shared[skill.Name]; !ok {
 			shared[skill.Name] = skill
 		}
