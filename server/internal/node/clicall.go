@@ -1246,24 +1246,6 @@ func (n *Node) signedInConnectors(cwd string) []string {
 	return n.skillSelection(cwd).Connectors
 }
 
-// sharedSkillsCwd is the assistant directory a shared-skill request names, or for an older caller that omits it, the
-// default assistant's: the sole prepared directory instead while only a non-default one has been prepared.
-func (n *Node) sharedSkillsCwd(cwd string) string {
-	if cwd != "" {
-		return cwd
-	}
-	cwd = n.assistantDirOf(".persona/assistant")
-	key := assistantPrepareDir(cwd)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, prepared := n.assistantPrepared[key]; !prepared && len(n.assistantPrepared) == 1 {
-		for dir := range n.assistantPrepared {
-			cwd = dir
-		}
-	}
-	return cwd
-}
-
 func (n *Node) skillSelection(cwd string) assistantskills.Selection {
 	key := assistantPrepareDir(cwd)
 	n.mu.Lock()

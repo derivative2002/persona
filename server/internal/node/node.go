@@ -3911,7 +3911,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if catalog.Catalog {
 			return n.skillCatalog(ctx, catalog.skillCatalogRequest)
 		}
-		cwd := n.sharedSkillsCwd(p.Cwd)
+		cwd := p.Cwd
+		if cwd == "" {
+			cwd = n.assistantDirOf(".persona/assistant")
+			key := assistantPrepareDir(cwd)
+			n.mu.Lock()
+			// Older callers omit cwd; keep discovery for a sole non-default assistant.
+			if _, prepared := n.assistantPrepared[key]; !prepared && len(n.assistantPrepared) == 1 {
+				for dir := range n.assistantPrepared {
+					cwd = dir
+				}
+			}
+			n.mu.Unlock()
+		}
 		return map[string]any{"skills": assistantskills.List(assistantskills.UserDir(), n.skillSelection(cwd))}, nil
 	case "assistant.prepare":
 		var a struct {
