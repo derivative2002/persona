@@ -104,46 +104,58 @@ func ValidatePinnedSkillSummaryItemBudget(update *int) error {
 	return nil
 }
 
-// BudgetSetting describes one adjustable budget for the settings catalog and persona_settings.
-type BudgetSetting struct {
-	key, badKey, unchangedKey, changeKey, savedKey string
-	valid                                          func(int) bool
-	value                                          func(assistantwire.ToolBudgets) int
-	field                                          func(*assistantwire.ToolBudgets) **int
+// BudgetIntNames are the adjustable budget setting names shared with the settings catalog.
+var BudgetIntNames = []string{
+	"tool_startup_budget_bytes", "tool_discovery_budget_bytes",
+	"pinned_skill_summary_bytes", "pinned_skill_summary_item_bytes",
 }
 
-func (b BudgetSetting) Key() string                           { return b.key }
-func (b BudgetSetting) Valid(n int) bool                      { return b.valid(n) }
-func (b BudgetSetting) BadKey() string                        { return b.badKey }
-func (b BudgetSetting) UnchangedKey() string                  { return b.unchangedKey }
-func (b BudgetSetting) ChangeKey() string                     { return b.changeKey }
-func (b BudgetSetting) SavedKey() string                      { return b.savedKey }
-func (b BudgetSetting) Value(s assistantwire.ToolBudgets) int { return b.value(s) }
-func (b BudgetSetting) Field(s *assistantwire.ToolBudgets) **int {
-	return b.field(s)
+// BudgetCatalogKey returns the persona_settings key for a budget name.
+func BudgetCatalogKey(name string) string { return "assistant." + name }
+
+// BudgetIntRange returns the accepted range for a budget name.
+func BudgetIntRange(name string) (int, int) {
+	switch name {
+	case "tool_startup_budget_bytes", "tool_discovery_budget_bytes":
+		return minToolBudgetBytes, maxToolBudgetBytes
+	case "pinned_skill_summary_bytes":
+		return minPinnedSkillSummaryBytes, maxPinnedSkillSummaryBytes
+	default:
+		return minPinnedSkillSummaryItemBytes, maxPinnedSkillSummaryItemBytes
+	}
 }
 
-// BudgetSettingDefs returns the adjustable budget settings in catalog order.
-func BudgetSettingDefs() []BudgetSetting {
-	return []BudgetSetting{
-		{ToolStartupBudgetBytesKey, "assistant-settings_tool.bad_tool_startup_budget_bytes", "assistant-settings_tool.unchanged_tool_startup_budget_bytes",
-			"assistant-settings_tool.change_tool_startup_budget_bytes", "assistant-settings_tool.saved_tool_startup_budget_bytes", ValidToolStartupBudgetBytes,
-			func(b assistantwire.ToolBudgets) int { return ToolStartupBudget(b.ToolStartupBudgetBytes) },
-			func(b *assistantwire.ToolBudgets) **int { return &b.ToolStartupBudgetBytes }},
-		{ToolDiscoveryBudgetBytesKey, "assistant-settings_tool.bad_tool_discovery_budget_bytes", "assistant-settings_tool.unchanged_tool_discovery_budget_bytes",
-			"assistant-settings_tool.change_tool_discovery_budget_bytes", "assistant-settings_tool.saved_tool_discovery_budget_bytes", ValidToolDiscoveryBudgetBytes,
-			func(b assistantwire.ToolBudgets) int { return ToolDiscoveryBudget(b.ToolDiscoveryBudgetBytes) },
-			func(b *assistantwire.ToolBudgets) **int { return &b.ToolDiscoveryBudgetBytes }},
-		{PinnedSkillSummaryBytesKey, "assistant-settings_tool.bad_pinned_skill_summary_bytes", "assistant-settings_tool.unchanged_pinned_skill_summary_bytes",
-			"assistant-settings_tool.change_pinned_skill_summary_bytes", "assistant-settings_tool.saved_pinned_skill_summary_bytes", ValidPinnedSkillSummaryBytes,
-			func(b assistantwire.ToolBudgets) int { return PinnedSkillSummaryBudget(b.PinnedSkillSummaryBytes) },
-			func(b *assistantwire.ToolBudgets) **int { return &b.PinnedSkillSummaryBytes }},
-		{PinnedSkillSummaryItemBytesKey, "assistant-settings_tool.bad_pinned_skill_summary_item_bytes", "assistant-settings_tool.unchanged_pinned_skill_summary_item_bytes",
-			"assistant-settings_tool.change_pinned_skill_summary_item_bytes", "assistant-settings_tool.saved_pinned_skill_summary_item_bytes", ValidPinnedSkillSummaryItemBytes,
-			func(b assistantwire.ToolBudgets) int {
-				return PinnedSkillSummaryItemBudget(b.PinnedSkillSummaryItemBytes)
-			},
-			func(b *assistantwire.ToolBudgets) **int { return &b.PinnedSkillSummaryItemBytes }},
+// BudgetIntKeys returns the bad, unchanged, change and saved i18n keys for a budget name.
+func BudgetIntKeys(name string) (bad, unchanged, change, saved string) {
+	return "assistant-settings_tool.bad_" + name, "assistant-settings_tool.unchanged_" + name,
+		"assistant-settings_tool.change_" + name, "assistant-settings_tool.saved_" + name
+}
+
+// BudgetIntValue returns the effective value of a budget name.
+func BudgetIntValue(b assistantwire.ToolBudgets, name string) int {
+	switch name {
+	case "tool_startup_budget_bytes":
+		return ToolStartupBudget(b.ToolStartupBudgetBytes)
+	case "tool_discovery_budget_bytes":
+		return ToolDiscoveryBudget(b.ToolDiscoveryBudgetBytes)
+	case "pinned_skill_summary_bytes":
+		return PinnedSkillSummaryBudget(b.PinnedSkillSummaryBytes)
+	default:
+		return PinnedSkillSummaryItemBudget(b.PinnedSkillSummaryItemBytes)
+	}
+}
+
+// BudgetIntField returns the stored field for a budget name.
+func BudgetIntField(b *assistantwire.ToolBudgets, name string) **int {
+	switch name {
+	case "tool_startup_budget_bytes":
+		return &b.ToolStartupBudgetBytes
+	case "tool_discovery_budget_bytes":
+		return &b.ToolDiscoveryBudgetBytes
+	case "pinned_skill_summary_bytes":
+		return &b.PinnedSkillSummaryBytes
+	default:
+		return &b.PinnedSkillSummaryItemBytes
 	}
 }
 
