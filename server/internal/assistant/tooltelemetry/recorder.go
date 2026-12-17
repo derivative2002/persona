@@ -40,6 +40,8 @@ type Component struct {
 	logf      func(string, ...any)
 	observer  sessionObserver
 	budget    mainBudgetCache
+	// skillBudgets returns the configured pinned skill summary total and item budgets; nil keeps the shipped defaults.
+	skillBudgets func(context.Context) (int, int)
 
 	mu      sync.Mutex
 	pending map[bucketKey]dailyRow
@@ -49,6 +51,9 @@ type Component struct {
 func New(managerID string, database func() Database, logf func(string, ...any)) *Component {
 	return &Component{managerID: cmp.Or(managerID, assistantwire.AssistantID), database: database, logf: logf, observer: newSessionObserver(time.Now())}
 }
+
+// SetSkillBudgets sets the saved pinned skill summary budgets read when a selection is built.
+func (c *Component) SetSkillBudgets(fn func(context.Context) (int, int)) { c.skillBudgets = fn }
 
 type bucketKey struct {
 	day   time.Time

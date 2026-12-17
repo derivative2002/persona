@@ -31,6 +31,9 @@ func (c *Component) PinnedSkills(ctx context.Context, space bool, language strin
 	if len(out.Names) > 0 {
 		slices.Sort(out.Names)
 		out.Language = language
+		if c.skillBudgets != nil {
+			out.LimitBytes, out.ItemLimitBytes = c.skillBudgets(ctx)
+		}
 	}
 	return out
 }

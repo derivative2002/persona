@@ -132,6 +132,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
 		in.AutoApproveReversibleSettings != nil ||
 		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil ||
+		in.ToolStartupBudgetBytes != nil || in.ToolDiscoveryBudgetBytes != nil || in.PinnedSkillSummaryBytes != nil || in.PinnedSkillSummaryItemBytes != nil ||
 		in.TodosV2 != nil || in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -339,6 +340,22 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := settings.ValidateAgentNotesDispatchBytes(in.AgentNotesDispatchBytes); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := settings.ValidateToolStartupBudgetBytes(in.ToolStartupBudgetBytes); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := settings.ValidateToolDiscoveryBudgetBytes(in.ToolDiscoveryBudgetBytes); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := settings.ValidatePinnedSkillSummaryBytes(in.PinnedSkillSummaryBytes); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := settings.ValidatePinnedSkillSummaryItemBudget(in.PinnedSkillSummaryItemBytes); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
@@ -759,6 +776,18 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		)
 		if in.AgentNotesDispatchBytes != nil {
 			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes
+		}
+		if in.ToolStartupBudgetBytes != nil {
+			v.ToolStartupBudgetBytes = in.ToolStartupBudgetBytes
+		}
+		if in.ToolDiscoveryBudgetBytes != nil {
+			v.ToolDiscoveryBudgetBytes = in.ToolDiscoveryBudgetBytes
+		}
+		if in.PinnedSkillSummaryBytes != nil {
+			v.PinnedSkillSummaryBytes = in.PinnedSkillSummaryBytes
+		}
+		if in.PinnedSkillSummaryItemBytes != nil {
+			v.PinnedSkillSummaryItemBytes = in.PinnedSkillSummaryItemBytes
 		}
 		if in.TodosV2AutoSeen != "" {
 			v.TodosV2AutoSeen = in.TodosV2AutoSeen

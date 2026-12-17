@@ -26,6 +26,17 @@ type commandGateHost struct{ s *Service }
 
 var _ commandgate.Host = commandGateHost{}
 
+// savedToolBudgets returns the saved compact-surface budgets, or nil while neither is set so an unset
+// profile sends nothing and behaves exactly as before.
+func (s *Service) savedToolBudgets(ctx context.Context) *assistantwire.SOTAToolBudgets {
+	v := s.settings(ctx)
+	startup, discovery := v.SavedToolStartupBudget(), v.SavedToolDiscoveryBudget()
+	if startup == 0 && discovery == 0 {
+		return nil
+	}
+	return &assistantwire.SOTAToolBudgets{StartupBytes: startup, DiscoveryBytes: discovery}
+}
+
 func (s *Service) sotaToolSurfaceOn(ctx context.Context) bool {
 	return s.ToolSurfaceStatus(ctx).EffectiveMode == assistantwire.ToolSurfaceCompact
 }

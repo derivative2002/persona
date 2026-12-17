@@ -297,6 +297,44 @@ func (s *Service) allOwnSettings() []ownSetting {
 			}},
 		s.offByDefaultBoolSetting(settings.AgentBackgroundSearchKey, "assistant-settings_tool.change_agent_background_search", getSet,
 			func(v *Settings) **bool { return &v.AgentBackgroundSearch }),
+		{Setting: settings.ManagerEntry(settings.ToolStartupBudgetBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).ToolStartupBudget()), nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, settings.ValidToolStartupBudgetBytes,
+					"assistant-settings_tool.bad_tool_startup_budget_bytes", s.settings(ctx).ToolStartupBudget(), true,
+					"assistant-settings_tool.unchanged_tool_startup_budget_bytes", "assistant-settings_tool.change_tool_startup_budget_bytes", false,
+					func(v *Settings) **int { return &v.ToolStartupBudgetBytes }, "assistant-settings_tool.saved_tool_startup_budget_bytes")
+			}},
+		{Setting: settings.ManagerEntry(settings.ToolDiscoveryBudgetBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).ToolDiscoveryBudget()), nil
+			},
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, settings.ValidToolDiscoveryBudgetBytes,
+					"assistant-settings_tool.bad_tool_discovery_budget_bytes", s.settings(ctx).ToolDiscoveryBudget(), true,
+					"assistant-settings_tool.unchanged_tool_discovery_budget_bytes", "assistant-settings_tool.change_tool_discovery_budget_bytes", false,
+					func(v *Settings) **int { return &v.ToolDiscoveryBudgetBytes }, "assistant-settings_tool.saved_tool_discovery_budget_bytes")
+			}},
+		{Setting: settings.ManagerEntry(settings.PinnedSkillSummaryBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).PinnedSkillSummaryBudget()), nil
+			},
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, settings.ValidPinnedSkillSummaryBytes,
+					"assistant-settings_tool.bad_pinned_skill_summary_bytes", s.settings(ctx).PinnedSkillSummaryBudget(), true,
+					"assistant-settings_tool.unchanged_pinned_skill_summary_bytes", "assistant-settings_tool.change_pinned_skill_summary_bytes", false,
+					func(v *Settings) **int { return &v.PinnedSkillSummaryBytes }, "assistant-settings_tool.saved_pinned_skill_summary_bytes")
+			}},
+		{Setting: settings.ManagerEntry(settings.PinnedSkillSummaryItemBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).PinnedSkillSummaryItemBudget()), nil
+			},
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, settings.ValidPinnedSkillSummaryItemBytes,
+					"assistant-settings_tool.bad_pinned_skill_summary_item_bytes", s.settings(ctx).PinnedSkillSummaryItemBudget(), true,
+					"assistant-settings_tool.unchanged_pinned_skill_summary_item_bytes", "assistant-settings_tool.change_pinned_skill_summary_item_bytes", false,
+					func(v *Settings) **int { return &v.PinnedSkillSummaryItemBytes }, "assistant-settings_tool.saved_pinned_skill_summary_item_bytes")
+			}},
 		s.offByDefaultBoolSetting(spacereview.SettingKey, "assistant-settings_tool.change_space_local_review", getSet,
 			func(v *Settings) **bool { return &v.SpaceLocalReview }),
 		s.promptSlimSetting(settings.PromptRuntimeSlimKey, "assistant-settings_tool.change_prompt_runtime_slim", getSet,

@@ -273,6 +273,12 @@ type Settings struct {
 	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
 	AgentBackgroundSearch   *bool `json:"agent_background_search,omitempty"`
+	// ToolStartupBudgetBytes, ToolDiscoveryBudgetBytes, PinnedSkillSummaryBytes and PinnedSkillSummaryItemBytes
+	// bound the compact Assistant tool surface and pinned skill summaries. Nil keeps today's 20000, 40000, 8 KiB and 2 KiB.
+	ToolStartupBudgetBytes      *int `json:"tool_startup_budget_bytes,omitempty"`
+	ToolDiscoveryBudgetBytes    *int `json:"tool_discovery_budget_bytes,omitempty"`
+	PinnedSkillSummaryBytes     *int `json:"pinned_skill_summary_bytes,omitempty"`
+	PinnedSkillSummaryItemBytes *int `json:"pinned_skill_summary_item_bytes,omitempty"`
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
@@ -687,7 +693,8 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
 			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
-			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
+			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).
+			WithBudgets(v.ToolStartupBudget(), v.ToolDiscoveryBudget(), v.PinnedSkillSummaryBudget(), v.PinnedSkillSummaryItemBudget())
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
@@ -1411,6 +1418,10 @@ type assistantView struct {
 	PromptRuntimeSlim             bool     `json:"prompt_runtime_slim"`
 	AgentNotesDispatch            bool     `json:"agent_notes_dispatch"`
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
+	ToolStartupBudgetBytes        int      `json:"tool_startup_budget_bytes"`
+	ToolDiscoveryBudgetBytes      int      `json:"tool_discovery_budget_bytes"`
+	PinnedSkillSummaryBytes       int      `json:"pinned_skill_summary_bytes"`
+	PinnedSkillSummaryItemBytes   int      `json:"pinned_skill_summary_item_bytes"`
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
@@ -1623,6 +1634,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
 		AgentNotesDispatch:              v.NotesEnabled(),
 		AgentNotesDispatchBytes:         v.NotesBudget(),
+		ToolStartupBudgetBytes:          v.ToolStartupBudget(),
+		ToolDiscoveryBudgetBytes:        v.ToolDiscoveryBudget(),
+		PinnedSkillSummaryBytes:         v.PinnedSkillSummaryBudget(),
+		PinnedSkillSummaryItemBytes:     v.PinnedSkillSummaryItemBudget(),
 		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),

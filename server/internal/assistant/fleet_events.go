@@ -519,6 +519,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if compact || folding && full {
 			scene = s.toolFoldingScene(listCtx, machine, listed, p.Assistant, guest, tools)
 		}
+		if compact {
+			if b := s.savedToolBudgets(ctx); b != nil {
+				out["sota_budgets"] = b
+			}
+		}
 		if compact && scene.SupportsSOTASurface() && p.WithSOTASurfaceScene {
 			s.fleet.telemetry.ApplySOTASurface(ctx, scene, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
 		} else if compact && scene == toolfold.SceneMain {

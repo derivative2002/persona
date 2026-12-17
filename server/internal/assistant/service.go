@@ -667,6 +667,10 @@ func New(o Options) *Service {
 		s.logf = func(string, ...any) {}
 	}
 	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf)
+	s.fleet.telemetry.SetSkillBudgets(func(ctx context.Context) (int, int) {
+		v := s.settings(ctx)
+		return v.SavedPinnedSkillSummaryBytes(), v.SavedPinnedSkillSummaryItemBytes()
+	})
 	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
 	s.commandGate = commandgate.New(commandGateHost{s}, s.mcpChanges.Notify)
 	s.expireSupervisionHolds(context.Background(), time.Now())
