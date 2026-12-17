@@ -43,7 +43,7 @@ func TestSOTABudgetConfiguredLimits(t *testing.T) {
 	for _, name := range SOTACore() {
 		candidates = append(candidates, NewSOTACandidate(name, 500, "", false))
 	}
-	plan := SelectSurfaceLimits(SceneMain, candidates, 26_000, meta, nil, SOTALimits{StartupBytes: 4_000, DiscoveryBytes: 60_000})
+	plan := SelectSurfaceLimits(SceneMain, candidates, 26_000, meta, nil, 4_000, 60_000)
 	if plan.BudgetBytes() != 4_000 {
 		t.Fatalf("select with configured startup = %d, want 4000", plan.BudgetBytes())
 	}

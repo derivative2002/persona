@@ -79,11 +79,10 @@ func (c Catalog) projectSOTASurface(scene toolfold.Scene, p pins, declared func(
 			sizes[tool.Name], definitions[tool.Name] = weighted(tool), tool
 		}
 	}
-	limits := toolfold.SOTALimits{StartupBytes: c.startupBudget}
-	state := toolfold.SelectSurfaceLimits(scene, requested, client.BudgetBytes, metaBytes, nil, limits)
+	state := toolfold.SelectSurfaceLimits(scene, requested, client.BudgetBytes, metaBytes, nil, c.startupBudget, 0)
 	defaultState := state
 	if len(p) > 0 {
-		defaultState = toolfold.SelectSurfaceLimits(scene, defaults, client.BudgetBytes, metaBytes, nil, limits)
+		defaultState = toolfold.SelectSurfaceLimits(scene, defaults, client.BudgetBytes, metaBytes, nil, c.startupBudget, 0)
 	}
 	budget := assistantwire.CapabilityBudgetProjection{Source: source, Unit: assistantwire.CapabilityWeightedBytes}
 	if source == assistantwire.CapabilityBudgetSession {

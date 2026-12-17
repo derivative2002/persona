@@ -23,8 +23,8 @@ func TestSOTAConnectionConfiguredBudgets(t *testing.T) {
 	// Saved startup budget caps the startup declaration; the manager's limits ride on the snapshot.
 	state.initializeBudget("claude-code", 0)
 	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 12_000})
-	if l := state.limits(); l.StartupBytes != 12_000 || l.DiscoveryBytes != 0 {
-		t.Fatalf("limits = %+v", l)
+	if startup, discovery := state.limits(); startup != 12_000 || discovery != 0 {
+		t.Fatalf("limits = %d, %d", startup, discovery)
 	}
 	if b := state.clientBudget(); b.BudgetBytes != 40_000 {
 		t.Fatalf("saved startup must not change the client discovery default: %+v", b)
@@ -45,8 +45,8 @@ func TestSOTAConnectionConfiguredBudgets(t *testing.T) {
 	// Clearing the saved budgets restores today's behavior.
 	state.setBudgets(nil)
 	state.initializeBudget("claude-code", 0)
-	if b := state.clientBudget(); b.BudgetBytes != 40_000 || state.limits() != (toolfold.SOTALimits{}) {
-		t.Fatalf("cleared budgets: %+v %+v", b, state.limits())
+	if startup, discovery := state.limits(); state.clientBudget().BudgetBytes != 40_000 || startup != 0 || discovery != 0 {
+		t.Fatalf("cleared budgets: %+v %d %d", state.clientBudget(), startup, discovery)
 	}
 }
 

@@ -84,13 +84,6 @@ func (p *SOTAPlan) addEager(c SOTACandidate, reason string) {
 	p.reasons[c.name] = reason
 }
 
-// SOTALimits are the configured byte budgets for the compact Assistant surface. A zero field keeps the
-// shipped default: MainSOTABudget for startup, and the client declaration as before for discovery.
-type SOTALimits struct {
-	StartupBytes   int
-	DiscoveryBytes int
-}
-
 // SOTADiscoveryBudget returns the full cap used for explicit discovery. A positive configured discovery
 // budget caps a client declaration (or supplies the budget when the client declares none); zero keeps the
 // declared budget, and MainSOTABudget when the client declares none.
@@ -118,14 +111,15 @@ func SelectMainSurface(candidates []SOTACandidate, clientBytes, metaBytes int, p
 
 // SelectSurface owns startup and expansion admission for one Assistant scene with the shipped budgets.
 func SelectSurface(scene Scene, candidates []SOTACandidate, clientBytes, metaBytes int, promotion []string) SOTAPlan {
-	return SelectSurfaceLimits(scene, candidates, clientBytes, metaBytes, promotion, SOTALimits{})
+	return SelectSurfaceLimits(scene, candidates, clientBytes, metaBytes, promotion, 0, 0)
 }
 
-// SelectSurfaceLimits owns startup and expansion admission for one Assistant scene. Required entries take
-// precedence over pins, then replaceable defaults use the remaining startup
-// space. Discovery retains accepted required entries and pins and can displace
-// the remaining startup defaults. No selection exceeds the negotiated budget.
-func SelectSurfaceLimits(scene Scene, candidates []SOTACandidate, clientBytes, metaBytes int, promotion []string, limits SOTALimits) SOTAPlan {
+// SelectSurfaceLimits owns startup and expansion admission for one Assistant scene. startupBytes and
+// discoveryBytes are the configured byte budgets; zero keeps the shipped default (MainSOTABudget for
+// startup, the client declaration for discovery). Required entries take precedence over pins, then
+// replaceable defaults use the remaining startup space. Discovery retains accepted required entries and
+// pins and can displace the remaining startup defaults. No selection exceeds the negotiated budget.
+func SelectSurfaceLimits(scene Scene, candidates []SOTACandidate, clientBytes, metaBytes int, promotion []string, startupBytes, discoveryBytes int) SOTAPlan {
 	surface, ok := sotaSurfaces[scene]
 	if !ok {
 		return SOTAPlan{}
@@ -143,7 +137,7 @@ func SelectSurfaceLimits(scene Scene, candidates []SOTACandidate, clientBytes, m
 	}
 	slices.Sort(pinned)
 	metaBytes = max(0, metaBytes)
-	startup := newSOTAPlan(SOTABudget(clientBytes, limits.StartupBytes), metaBytes, byName, surface.required)
+	startup := newSOTAPlan(SOTABudget(clientBytes, startupBytes), metaBytes, byName, surface.required)
 	for _, name := range surface.required {
 		startup.addEager(byName[name], SOTAReasonRequired)
 	}
@@ -161,7 +155,7 @@ func SelectSurfaceLimits(scene Scene, candidates []SOTACandidate, clientBytes, m
 	if len(promotion) == 0 || !startup.meta {
 		return startup
 	}
-	return surface.expand(startup, byName, pinned, SOTADiscoveryBudget(clientBytes, limits.DiscoveryBytes), metaBytes, promotion)
+	return surface.expand(startup, byName, pinned, SOTADiscoveryBudget(clientBytes, discoveryBytes), metaBytes, promotion)
 }
 
 func (surface sotaSurface) expand(startup SOTAPlan, candidates map[string]SOTACandidate, pinned []string, capacity, metaBytes int, promotion []string) SOTAPlan {

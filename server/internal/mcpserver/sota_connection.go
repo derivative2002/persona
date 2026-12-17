@@ -76,15 +76,15 @@ func (s *sotaConnection) publishBudget(client assistantwire.CapabilityBudgetClie
 	s.client.Store(&assistantwire.SOTAClientBudget{Client: client, BudgetBytes: toolfold.SOTADiscoveryBudget(budget)})
 }
 
-// limits are the configured budgets for startup and discovery; zero fields keep the shipped defaults.
-func (s *sotaConnection) limits() toolfold.SOTALimits {
+// limits are the configured budgets for startup and discovery; zero keeps the shipped defaults.
+func (s *sotaConnection) limits() (int, int) {
 	if s == nil {
-		return toolfold.SOTALimits{}
+		return 0, 0
 	}
 	if b := s.budgets.Load(); b != nil {
-		return toolfold.SOTALimits{StartupBytes: b.StartupBytes, DiscoveryBytes: b.DiscoveryBytes}
+		return b.StartupBytes, b.DiscoveryBytes
 	}
-	return toolfold.SOTALimits{}
+	return 0, 0
 }
 
 func (s *sotaConnection) clientBudget() *assistantwire.SOTAClientBudget {
@@ -170,7 +170,8 @@ func (s *sotaConnection) accept(generation uint64, next toolSnapshot) (toolSnaps
 	s.base = next
 	s.visible = next
 	if len(promotion) > 0 {
-		s.visible = next.withPromotion(s.budget(), promotion, s.limits())
+		startup, discovery := s.limits()
+		s.visible = next.withPromotion(s.budget(), promotion, startup, discovery)
 	}
 	return s.visible, nil
 }
@@ -190,7 +191,8 @@ func (s *sotaConnection) finishPromotion(p sotaPromotion, send func(any) bool) b
 		send(p.render(nil))
 		return false
 	}
-	next := s.base.withPromotion(s.budget(), p.requested, s.limits())
+	startup, discovery := s.limits()
+	next := s.base.withPromotion(s.budget(), p.requested, startup, discovery)
 	if !send(p.render(next.Promoted)) || slices.Equal(s.visible.Promoted, next.Promoted) {
 		return false
 	}

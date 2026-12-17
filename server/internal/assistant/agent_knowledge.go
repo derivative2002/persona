@@ -19,52 +19,6 @@ func (v Settings) NotesBudget() int {
 	return settings.AgentNotesDispatchBudget(v.AgentNotesDispatchBytes)
 }
 
-// ToolStartupBudget, ToolDiscoveryBudget, PinnedSkillSummaryBudget and PinnedSkillSummaryItemBudget are the
-// effective budgets: the saved value when valid, otherwise the shipped default (settings/budget.go).
-func (v Settings) ToolStartupBudget() int {
-	return settings.ToolStartupBudget(v.ToolStartupBudgetBytes)
-}
-func (v Settings) ToolDiscoveryBudget() int {
-	return settings.ToolDiscoveryBudget(v.ToolDiscoveryBudgetBytes)
-}
-func (v Settings) PinnedSkillSummaryBudget() int {
-	return settings.PinnedSkillSummaryBudget(v.PinnedSkillSummaryBytes)
-}
-func (v Settings) PinnedSkillSummaryItemBudget() int {
-	return settings.PinnedSkillSummaryItemBudget(v.PinnedSkillSummaryItemBytes)
-}
-
-// SavedToolStartupBudget, SavedToolDiscoveryBudget, SavedPinnedSkillSummaryBytes and
-// SavedPinnedSkillSummaryItemBytes are the saved values, or 0 while unset, so a caller that receives 0 keeps
-// the shipped default behavior exactly.
-func (v Settings) SavedToolStartupBudget() int {
-	if v.ToolStartupBudgetBytes != nil && settings.ValidToolStartupBudgetBytes(*v.ToolStartupBudgetBytes) {
-		return *v.ToolStartupBudgetBytes
-	}
-	return 0
-}
-
-func (v Settings) SavedToolDiscoveryBudget() int {
-	if v.ToolDiscoveryBudgetBytes != nil && settings.ValidToolDiscoveryBudgetBytes(*v.ToolDiscoveryBudgetBytes) {
-		return *v.ToolDiscoveryBudgetBytes
-	}
-	return 0
-}
-
-func (v Settings) SavedPinnedSkillSummaryBytes() int {
-	if v.PinnedSkillSummaryBytes != nil && settings.ValidPinnedSkillSummaryBytes(*v.PinnedSkillSummaryBytes) {
-		return *v.PinnedSkillSummaryBytes
-	}
-	return 0
-}
-
-func (v Settings) SavedPinnedSkillSummaryItemBytes() int {
-	if v.PinnedSkillSummaryItemBytes != nil && settings.ValidPinnedSkillSummaryItemBytes(*v.PinnedSkillSummaryItemBytes) {
-		return *v.PinnedSkillSummaryItemBytes
-	}
-	return 0
-}
-
 func isPrivateKnowledgeTool(name string) bool {
 	return knowledge.IsFolderTool(name) || slices.Contains(agentKnowledgeToolNames, name)
 }
