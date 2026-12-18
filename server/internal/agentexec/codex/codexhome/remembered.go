@@ -1,8 +1,7 @@
-// Package codexhome answers what the node may do with a Codex home it remembers. The node's list of homes only
-// grows, so a listed home can be gone, and a home nobody signed in to has no account usage to read (#32066).
-//
-//persona:layer library
 package codexhome
+
+// The node's list of Codex homes only grows, so a listed home can be gone, and a home nobody signed in to has no
+// account usage to read (#32066). These answers are what the node may do with a home it remembers.
 
 import (
 	"os"
