@@ -265,6 +265,7 @@ struct ChatView: View {
     @State private var readinessRoute: ReadinessRoute?
     /// A Persona conversation's own model picker, shared by its composer (Main chat) and model-route remedy (#10365).
     @State private var showAssistantModel = false
+    @State private var exhaustedAccount: AgyAccountChoice?
     @State private var assistantPanel: AssistantModelPanelModel?
     /// The image viewer, shown by the page rather than the row it was opened from (`viewImages`).
     @State private var viewingImages: ImageViewing?
@@ -900,9 +901,10 @@ struct ChatView: View {
         .sheet(isPresented: $showAssistantModel, onDismiss: {
             assistantPanel?.cancelSwitch()
             assistantPanel = nil
+            exhaustedAccount = nil
         }) {
             if let assistantPanel, assistantPanel.key == key {
-                AssistantModelSheet(session: model.session(key), panel: assistantPanel)
+                AssistantModelSheet(session: model.session(key), panel: assistantPanel, exhaustedAccount: exhaustedAccount)
             }
         }
         #if os(iOS)
@@ -3981,7 +3983,13 @@ struct ChatView: View {
     }
 
     /// The assistant's pager holds the conversation's own cards (#12831): the stack under the entries is only an Agent's.
-    private var cardsDocked: Bool { style == .assistant && viewing == nil }
+    private var cardsDocked: Bool {
+        ConversationEssentialControls.decisionHost(
+            hasPendingDecisions: true,
+            viewingHistory: viewing != nil,
+            isAssistant: style == .assistant
+        ) == .assistant
+    }
 
     /// The agent's pending cards, and in DEBUG the sample ones the screenshot switches add (`-showSampleQuestion YES`…).
     private var pendingCards: [PendingCards.Card] {
@@ -4243,7 +4251,10 @@ struct ChatView: View {
         AnyView(Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
                  covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
                  onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
-                 openAssistantModel: openAssistantModel)
+                 openAssistantModel: openAssistantModel, pickAgyAccount: { account in
+                     exhaustedAccount = account
+                     showAssistantModel = true
+                 })
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI)
@@ -5732,7 +5743,10 @@ struct ChatView: View {
     }
 
     #if os(iOS)
-    private var conversationPlacements: UIPlacementProjection? { model.link(key.group)?.uiPlacementProjection }
+    private var headerShellPlacements: AppleShellPlacements {
+        model.link(key.group)?.headerShellPlacements ?? AppleShellPlacements(scope: HubLink.placementScope)
+    }
+    private var conversationPlacements: UIPlacementProjection? { headerShellPlacements.header }
     private var workspaceLayout: SecondaryLayout<FileWorkspacePlacement> { SecondaryLayout(model.link(key.group)) }
 
     @ViewBuilder private func workspaceShortcuts() -> some View {
@@ -5760,7 +5774,7 @@ struct ChatView: View {
     }
 
     private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
-        conversationPlacements?.visibility(of: action.id)
+        headerShellPlacements.headerVisibility(action)
     }
 
     /// The title keeps its native position and Share lives in the More menu. One additional pin fits beside them.
@@ -7044,7 +7058,7 @@ struct ChatView: View {
             guard let menu else { return }
             var draft = Self.forwardDraft(bar, key: key, model: model, menu: menu)
             draft.selects = true
-            let placement = model.link(key.group)?.uiPlacementProjection(in: MessageFooterPlacement.region.id)
+            let placement = model.link(key.group)?.messageShellPlacements.messages
             if placement?.deviceVisibility(of: MessageFooterPlacement.shareImage.id) != nil { draft.share = nil }
             menu.forwarding = draft
         }
@@ -7728,7 +7742,7 @@ struct Composer: View, Equatable {
     /// the list does, never while typing.
     #if os(iOS)
     private var composerPlacement: UIPlacementProjection? {
-        model.link(key.group)?.uiPlacementProjection(in: ComposerActionPlacement.region.id)
+        model.link(key.group)?.composerShellPlacements.composer
     }
     #endif
     private var savedPrompts: SavedPromptStore { .shared }
@@ -7756,6 +7770,7 @@ struct Composer: View, Equatable {
     var pickMode: ((String) -> Void)? = nil
     /// The page owns the conversation model sheet so both this row and a model-route card open the same picker.
     var openAssistantModel: (() -> Void)? = nil
+    var pickAgyAccount: ((AgyAccountChoice) -> Void)? = nil
     private var text: String {
         get { model.drafts[key] ?? "" }
         nonmutating set { model.drafts[key] = newValue }
@@ -8455,7 +8470,8 @@ struct Composer: View, Equatable {
             }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
             if showsAgyQuota, let s = session {
-                AgyQuotaNotice(key: key, session: s, pickAccount: s.canSend ? openAssistantModel : nil)
+                AgyQuotaNotice(key: key, session: s,
+                               pickAccount: s.canSend && assistantModelPickAvailable ? pickAgyAccount : nil)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
                 ModelFallbackCard(key: key, session: s, working: status.isActive)
@@ -9202,7 +9218,7 @@ struct LoopDraftNote: View {
     }
 }
 
-/// A row of the list typing "/" opens over the composer, as the web's (`AGENT_COMMANDS` in web/src/views/chat/Composer.tsx):
+/// A row of the list typing "/" opens over the composer, as the web's (`AGENT_COMMANDS` in web/src/views/shell/chat/Composer.tsx):
 /// the word, what it does and, for a quick message, the words it puts in the box. The BeautifulUI prompt bar has its own.
 struct SlashMenuRow: Identifiable, Equatable {
     var word: String

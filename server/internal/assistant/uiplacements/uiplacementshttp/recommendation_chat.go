@@ -47,12 +47,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/conversation.knowledge", more, "web", "android", "ios"),
 				hostedPlacement("core/conversation.ask-on-side", more, "web", "harmony"),
 				hostedPlacement("core/conversation.rename", more, "web", "android", "ios"),
+				web("core/conversation.auto-rename", hidden),
 				hostedPlacement("core/conversation.export", more, "web", "harmony"),
 				web("core/conversation.archive", more),
 				hostedPlacement(conversationTopics, more, "android", "harmony"),
 				// Web places this menu entry alongside its independent terminal switch.
 				hostedPlacement(conversationTerminal, more, "web", "android", "ios", "macos"),
 				web("core/conversation.compact", more),
+				web("core/conversation.new-segment", more),
 				web("core/conversation.clear", more),
 				web("core/conversation.new-main", more),
 				web("core/conversation.pin", more),
@@ -127,6 +129,27 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
+				web("core/conversation.leader-timeline", hidden),
+			},
+		},
+		{
+			// The checkpoint-fork candidate bar is itself gated by the beta
+			// workspace_checkpoint_rewind capability. Its adopt/discard decisions are
+			// new optional entries, so they default hidden and stay reachable on feeds
+			// that predate the region (the Web projection preserves that exposure).
+			Scope: "global", RegionID: "core/conversation.checkpoint-fork",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.checkpoint-fork-adopt", hidden),
+				web("core/conversation.checkpoint-fork-discard", hidden),
+			},
+		},
+		{
+			// AGY multi-account picker: selecting an account is the essential model
+			// path, while the shortcut to the machine account-management destination
+			// is an optional entry that defaults hidden on Web and iOS.
+			Scope: "global", RegionID: "core/model.agy-accounts",
+			Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/model.agy-manage-accounts", hidden, "web", "ios"),
 			},
 		},
 		{
