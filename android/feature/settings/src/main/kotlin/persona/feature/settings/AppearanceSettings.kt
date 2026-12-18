@@ -72,8 +72,10 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
         ThemeColorOptions(store)
         ExtensionThemeOptions()
         SchemeOptions(store)
+        ToneOptions(store)
         FontOptions(store)
         DensityOptions(store)
+        TextSizeOptions(store)
         if (current == AppStyle.Glass) {
             JSectionHeader(stringResource(R.string.settings_style_transparency))
             JSegmented(GlassPreference.entries.map { JSegment(it.label) }, GlassPreference.entries.indexOf(glass), { store.setGlass(GlassPreference.entries[it]) })
@@ -87,6 +89,7 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
             )
         }
         AgentIconOptions(store)
+        TurnLoadingOptions(store)
         // Every style supports all four Agents list layouts (#4338 A9).
         if (agentsDisplay != null) AgentsListLayout(agentsDisplay)
         JSectionHeader(stringResource(R.string.settings_icons_and_navigation))
@@ -613,7 +616,7 @@ internal fun PersonaOption(
 
 /**
  * "Theme color": "Match style" (the default), "Match avatar" (only while the chosen package brings colors, or while it is chosen), then
- * the five fixed accents, each with its swatch in this appearance. Choosing one drops an extension's role theme, which
+ * the eight fixed accents, each with its swatch in this appearance. Choosing one drops an extension's role theme, which
  * would otherwise go over it.
  */
 @Composable
@@ -682,7 +685,8 @@ private fun FontOptions(store: AppStyleStore) {
 private fun DensityOptions(store: AppStyleStore) {
     val density by store.density.collectAsState()
     JSectionHeader(stringResource(R.string.settings_density))
-    JSegmented(LayoutDensity.entries.map { JSegment(it.label) }, LayoutDensity.entries.indexOf(density), { store.setDensity(LayoutDensity.entries[it]) })
+    JSegmented(LayoutDensity.entries.map { JSegment(it.label) }, LayoutDensity.entries.indexOf(density), { store.setDensity(LayoutDensity.entries[it]) },
+        Modifier.testTag("settings-layout-density"))
     Spacer(Modifier.height(Tokens.Space.s))
     SettingsCaption(stringResource(R.string.settings_density_note))
 }

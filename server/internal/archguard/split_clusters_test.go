@@ -27,6 +27,205 @@ var movedClusters = []struct {
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
 	{"node", "host", nil, []string{"InertEscape", "DefaultSubmitGap", "ShellProgram", "StripSpinner",
 		"IsClaudeCmd", "AgentOfCmd", "FillSpaceDirectories", "PasteGap", "ProgName"}},
+	// Wave 4-7 node decomposition under tracking issue #33387 / Plan X+ (docs/architecture/control-plane-evolution.md).
+	// These clusters were pulled out of the large flat node root while the root keeps the *Node-coupled wiring: the
+	// RuntimeHost fields, the keep/shim shells and the composition calls. The moves were symbol extractions (the root
+	// files below stayed as adapters), so broad file prefixes would match the retained shells; each row therefore locks
+	// the exported names that left, not the shared stems. The package-count ratchet
+	// TestNodeFlatMicroPackagesOnlyShrink caps the total number of children so no further flat micro-package grows.
+	// The AdapterKey-indexed driver bridge registry (W5-7, #34702): the per-driver bridge fields RuntimeHost used to
+	// carry converged into bridgehub.Registry, Entry and the Key/StateAs helpers. runtimehost.go stays as the root side
+	// (the RuntimeHost struct, the bridges field, registerBridges and the typed paseo/orca/cindy/t3code/agy accessors)
+	// and runtimehost_hubwait.go keeps the hub-wait wiring; neither declares a bridgehub export again.
+	{"node", "node/bridgehub", nil, nil},
+	// The secure per-plugin runtime relay socket, short-lived tickets and namespace/pool (W7-2b #34718, review fixes
+	// #34738), with the flat remote-driver wire in agentexec/remotedriver. The root keeps the wiring: plugins.go holds
+	// the runtimeRelay field, plugins_run.go leases and starts a plugin relay, and runtimehost.go resolves the hello.
+	// The auto export check covers the whole API; Relay is in autoScanNameSkip because node root still declares the
+	// unrelated byte-pipe helper func Relay in attach.go (the subpackage Relay type is reached by selector).
+	{"node", "node/runtimerelay", nil, nil},
+	// The resident kernel seam and its injectable handles (W6-1 #34717) and the session authority/owner routing
+	// (#34753): Resident, Router, Table, Sessions, Owner, RecordStore/Handle and the private record writer. The root
+	// keeps the transitional B-class shim and wiring, which match no prefix and declare none of these exports:
+	// node.go holds the Resident field, assistant_keep.go is the live-assistant keep shell (its NewRouter/Router/Sessions
+	// are selector calls into this package), attach.go calls resident.New, runner_handover.go builds the Handle and
+	// RecordStore, assistant.go uses Owner, and resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
+	{"node", "node/resident", nil, nil},
+	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
+	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
+	// UsageReader, HookInstaller, Checkpointer, Restorer, …). node root consumes them through eleven files (modelrun.go
+	// wires the registry) and keeps the *Node-coupled dispatch; the contract names must not be re-declared in the root.
+	// The adapter families live below this package (agentexec/codex, agentexec/claude, agentexec/agy, …) and are locked
+	// by their own rows where the root no longer declares their exports.
+	{"node", "agentexec", nil, nil},
+	// The flat remote-driver bridge over the runtime relay (W7-2b #34718/#34738): Conn, Driver, Cap* capability
+	// descriptors and the wire/error types. runtimehost.go is the root caller; the package's New collides with the node
+	// constructor and is the exempt component name, so the automatic export check covers the rest.
+	{"node", "agentexec/remotedriver", nil, nil},
+	// The terminal detector SPI and the built-in Claude/Codex/AGY family claimers plus the arbitrator (W7-1g #34705).
+	// The root declares none of the detector exports; registration is composed in nodecmd/node.go
+	// (RegisterBuiltinTerminalDetectors), and node root reaches the arbitrator through agentexec, so no detector name
+	// flows back into the node package.
+	{"node", "agentexec/terminaldetectors", nil, nil},
+	// The pure assistant-recovery strategy, next-model selection, fallback-hold/window timing and usage repair (W5-2
+	// #34554). The root keeps the node shell files that adapt the strategy to *Node: assistant_recovery.go,
+	// assistant_model_recovery.go, assistant_fallback_hold.go, assistant_fallback_window.go and assistant_usage.go (the
+	// last carries the "keeps the node shell" note), with assistant_keep.go, attach.go, node.go and launcherenv.go as
+	// callers. Those five file names are the old stems and stay, so only the 82 moved exports are locked.
+	{"node", "node/assistantrecovery", nil, nil},
+	// The Codex queue extraction (#32591): the queue cache/edit/send-now and native queue rules. The root keeps the
+	// same-stem adapters codex_queue_cache.go, codex_queue_edit.go, codex_queue_sendnow.go, codex_native_queue.go and
+	// codex_desktop_native_queue.go (plus codex_registry.go and codex_remote.go as callers); the package's exports are
+	// the moved cluster and are absent from the root.
+	{"node", "node/codexqueue", nil, nil},
+	// The stateless Claude/Codex/AGY ModelInvoker adapters and registry assembly (#34538) pulled off the model.run
+	// dispatch. modelrun.go is the sole root wiring and keeps the *Node model-run entry; the invoker/registry names
+	// live in modelrunreg and must not be redeclared in the root.
+	{"node", "node/modelrunreg", nil, nil},
+	// The MCP catalog cache refresh (#31022): CacheKey/Query/Snapshots and the prepare/evict/clear path moved out
+	// of the root MCP tool-change and visibility files. mcp_tools_changes.go, local_routes.go and tool_visibility.go
+	// stay as root wiring. Probe is in autoScanNameSkip because the root still declares its own launcher Probe type in
+	// launcherprobe.go (an unrelated family probe).
+	{"node", "node/mcpcatalog", nil, nil},
+
+	// --- Agent execution families extracted from the node root in Waves 4-7 (#33387) ---
+	// The codex adapter family (Wave 4 #34516, #34245): the whole codexask/catalog/discovery/hierarchy/hooks/history/
+	// live-tools/models/projects/question/remote-asks/terminal-modes/waiting/approval and global-hooks/traex files moved
+	// into agentexec/codex (with deeper codex/* cores). Every moved basename survives in root only as a *_shim.go
+	// delegation shell, so the prefixes use the exact moved ".go" names: the dot breaks HasPrefix against the "_shim.go"
+	// files, while a returned codexask.go would still match. codex_backoff/capability/effort/request_ids/speed stay.
+	{"node", "agentexec/codex", []string{"codex_apphistory.go", "codex_approval_screen.go", "codexask.go",
+		"codex_catalog.go", "codex_discovery.go", "codex_hierarchy.go", "codex_history_lineage.go",
+		"codex_instance_claims.go", "codex_question_delivery.go", "codex_question_facts.go", "codex_remote_asks.go",
+		"codex_terminal_modes.go", "codex_waiting.go", "codexhook_runner.go", "codexhook_runner_windows.go",
+		"codexhooks.go", "codexhooks_trust.go", "codex_projectsdb.go", "codex_live_tools.go",
+		"codex_models_cache.go", "globalhooks.go", "traex.go"}, nil},
+	// The Cursor ACP bridge/history/interactions/lock/permissions/protocol/route and cursor ask/hooks/pane cluster
+	// (#34345) moved whole into agentexec/cursor. The root keeps the *_wire.go and *_aliases_gen.go wiring shells
+	// (cursoracp_bridge_wire.go, cursoracp_route_wire.go, cursorask_wire.go, cursor_history_wire.go,
+	// cursorhooks_wire.go, cursor_pane_wire.go, cursor_probe_wire.go, cursor_state_wire.go, cursor_aliases_gen.go),
+	// so only the exact moved basenames are prefixes.
+	{"node", "agentexec/cursor", []string{"cursoracp_bridge.go", "cursoracp_history.go",
+		"cursoracp_interactions.go", "cursoracp_lock_unix.go", "cursoracp_lock_windows.go",
+		"cursoracp_permissions.go", "cursoracp_protocol.go", "cursoracp_route.go", "cursor_history.go",
+		"cursorask.go", "cursorhooks.go", "cursor_pane.go"}, nil},
+	// The Cindy bridge call/discovery/prompts/session files moved into agentexec/cindy (#34345). The root keeps
+	// cindybridge.go (the sole importer) and the bridge registry wiring; the underscore family prefix matches only the
+	// moved cindybridge_*.go names and not the retained cindybridge.go.
+	{"node", "agentexec/cindy", []string{"cindybridge_"}, nil},
+	// The t3code bridge call/mcp/models/modes/pictures/questions/queue/titles/transcripts/waiting files moved into
+	// agentexec/t3code (#34345). The root keeps t3codebridge.go; "t3codebridge_" selects the moved family only.
+	{"node", "agentexec/t3code", []string{"t3codebridge_"}, nil},
+	// The Claude desktop-envs file moved to agentexec/claude/desktop and the claude peer dial files to claude/peer
+	// (#34322, #34247). The root keeps the same-stem slash/prune/turnask shims (ccplugin_slash.go,
+	// claude_overflow_prune.go, claude_refusal_prune.go, claudedesktop_turnask.go) which import the package, so those
+	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
+	{"node", "agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
+		"claudepeer_windows.go", "claudepeer_"}, nil},
+	// The AGY transcript file and the model-run account-stat platform files moved into agentexec/agy (#34235, #34336).
+	// The root keeps modelrun_agy_account.go (the importer), modelrun_agy_pool.go and agyaliases.go; the exact moved
+	// basenames are the prefixes.
+	{"node", "agentexec/agy", []string{"agytranscript.go", "modelrun_agy_stat_unix.go",
+		"modelrun_agy_stat_other.go"}, nil},
+	// The Hermdr/ORCA terminal host stream/launch/layout/sessions/watch and the orca close platform files moved into
+	// agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, orca_close_shim*.go,
+	// herdrinstall.go, hostorca_procs.go and orca_terminal_close.go as wiring, so the hostherdr/orca_close stems are
+	// unsafe; only the exact moved basenames are prefixes.
+	{"node", "agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
+		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
+		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// The lightweight provider/companion/discovery/disk/family/history/pane/resume/transcript cores (#34242) were
+	// extracted as symbols into agentexec/light; no root file left wholesale. The root keeps the bridge/wiring files
+	// pi.go, pi_providers.go, pifamily.go, kirobridge.go, opencode.go, opencodebridge.go, paseobridge.go, ompdisk.go,
+	// omp_history.go, ompresume.go and omp_transcript.go, so no broad family prefix is used; the export check locks the
+	// moved names without touching those retained bridges.
+	{"node", "agentexec/light", nil, nil},
+	// The built-in terminal detector/descriptor helpers (#34575) and the agentutil primitives (#34235) are new
+	// agentexec cores consumed by the root wiring close_occupant.go, modes.go and start_agent.go; the root declares none
+	// of their exports, so the automatic check locks them.
+	{"node", "agentexec/builtin", nil, nil},
+	{"node", "agentexec/agentutil", nil, nil},
+	// The session-execution / runner-handover split (#33560): routes, queues, deliveries, receipt and stream types and
+	// the runner constructors moved to the sibling internal/sessionexec. Eighteen node-root files import it
+	// (assistant_runner.go, runner_handover.go, node.go, node_methods.go, gateproxy.go and the route_* files). The root
+	// keeps its own Admission request descriptor in node_methods.go:28, a separate root-side admission type, so
+	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
+	{"node", "sessionexec", nil, nil},
+	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
+	// internal/larkgate. The root keeps the larkgate.go entry plus the shim/seam/edit/env/host-method/message-preview/
+	// refresh/usage files and larkcli_runtime.go, so the broad larkgate_ stem is unsafe; each exact moved basename is a
+	// prefix and the 375 exported names are additionally auto-checked.
+	{"node", "larkgate", []string{"larkcli_flags_generated.go", "larkcligate.go", "lark_family.go",
+		"larkgate_card_context.go", "larkgate_inline.go", "larkgate_loops.go", "larkgate_normalize.go",
+		"larkgate_parse.go", "larkgate_readonly.go", "larkgate_rules.go", "larkgate_summary.go",
+		"larkgate_text.go", "larkgate_wrappers.go"}, nil},
+
+	// --- Other recent whole-file node-root moves (safe exact / family prefixes) ---
+	// Session search prefilter and snippet rendering moved whole (#31825); sessions_search.go,
+	// sessions_search_codexapp.go and sessions_search_scan.go stay as the root scan wiring.
+	{"node", "node/sessionsearch", []string{"sessions_search_prefilter.go", "sessions_search_snippet.go"}, nil},
+	// The tailcat reader moved whole as tailcat.go into tailcatnode (#32156); no root tailcat*.go remains and node.go
+	// is the caller.
+	{"node", "node/tailcatnode", []string{"tailcat"}, nil},
+	// The display inventory moved whole as displays.go into displays (#32156); browser.go, computer.go and
+	// lcu_status.go stay as root callers.
+	{"node", "node/displays", []string{"displays"}, nil},
+	// The background match helper moved whole from bgmatch.go (#32970); bgscan.go stays as the root scanner caller.
+	{"node", "node/bgmatch", []string{"bgmatch"}, nil},
+	// The "answer again" turn restart moved whole from assistant_answer_again.go (#29817); assistant.go,
+	// assistant_start.go, hooks.go and node.go keep the turn wiring.
+	{"node", "node/turnresume", []string{"assistant_answer_again"}, nil},
+	// The Lark permission-tier gateway and its pass/readonly/redact parts were retired from the root and re-homed in
+	// larkgateport (#16558, retirement #33414); larkgate.go, hooks.go, larkcli_runtime.go and the larkgate_host_methods/
+	// usage files stay root. The permission_tier_gateway family must not reappear.
+	{"node", "node/larkgateport", []string{"permission_tier_gateway"}, nil},
+
+	// --- Other recent symbol extractions from surviving node-root files (names-only locks) ---
+	// Pre-input compaction gate (#33311) extracted from assistant_compact.go / assistant_idle_compact.go, which stay;
+	// node.go is the wiring.
+	{"node", "node/compactbeforeinput", nil, nil},
+	// Compaction liveness (#33733) extracted from the retained compact_before_send.go.
+	{"node", "node/compactliveness", nil, nil},
+	// Goal-pause coordination (#33849/#33940) extracted from the retained codex_goal_sync.go.
+	{"node", "node/goalpause", nil, nil},
+	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
+	{"node", "node/hubwatch", nil, nil},
+	// Checkpoint rewind (#32176) extracted from the retained checkpoint.go and its platform process files.
+	{"node", "node/checkpointrewind", nil, nil},
+	// Steering/queue relay behind the owner turn (#33624); steer.go and the assistant turn/segment/TUI files stay root.
+	{"node", "node/steerrest", nil, nil},
+	// Subagent lifecycle (#32111) extracted from the retained subagents.go and assistant_*.go shell.
+	{"node", "node/subagentlife", nil, nil},
+	// Read-only capability ceiling (#26817) extracted while the five retained readonly_*.go start/report/socket/tool
+	// files stay root; the names lock the moved ceiling without touching those shells.
+	{"node", "node/readonlyguard", nil, nil},
+	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
+	// deliberately not used.
+	{"node", "node/toolpath", nil, nil},
+	// Transcript index store (#33309) and tail reader (#8026) extracted while the root transcript files remain callers.
+	{"node", "node/transcriptindex", nil, nil},
+	{"node", "node/transcripttail", nil, nil},
+	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family.
+	{"node", "node/tuisubmit", nil, nil},
+	// Visualization guard (#33227) and scoped memory selection (#29628) extracted from transcript/memory callers.
+	{"node", "node/vizguard", nil, nil},
+	{"node", "node/memoryselect", nil, nil},
+	// Terminal /model pick (#34244) and Claude session discovery (#32762) extracted from the retained claude root files.
+	{"node", "node/claudemodelpick", nil, nil},
+	{"node", "node/claudediscovery", nil, nil},
+	// Codex Desktop queue/Windows pipe (#32992), in-place rewrite (#32987) and recycled spare (#32756) extracted while the
+	// many retained codex_desktop*.go / codex root files and assistant.go stay as wiring.
+	{"node", "node/codexdesktop", nil, nil},
+	{"node", "node/codexrewrite", nil, nil},
+	{"node", "node/codexspare", nil, nil},
+	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
+	// (#31362) and permission-mode runtime extras (#30756) each extracted from retained send/scan, git-tool, lark
+	// message, launch and runtimehost/runtimes root files.
+	{"node", "node/echomatch", nil, nil},
+	{"node", "node/githunk", nil, nil},
+	{"node", "node/actionbatchgate", nil, nil},
+	{"node", "node/launchhook", nil, nil},
+	{"node", "node/runtimeextras", nil, nil},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
@@ -419,12 +618,26 @@ var movedClusters = []struct {
 	// the rest were Service methods, which the check does not read, or names the root keeps as forwarders.
 	{"assistant", "assistant/sharedresources", nil, []string{"resourceDB", "resourceParams"}},
 	// The BotMux Owner Union ID (#7891): its read and save, the hand-over to the nodes and the suggestions' route, a
-	// component on platform.Base whose accessor and Host adapter are in agents_display.go, beside the display settings
-	// the id is kept with. The row lists the set's own top-level names, which the package keeps unexported (the
-	// refusal is its ErrUnionID); the rest were Service methods, which the check does not read.
+	// component on platform.Base whose accessor and Host adapter are in agents_display.go, beside those of the display
+	// settings the id is kept with (assistant/agentprefs, the next row). The row lists the set's own top-level names,
+	// which the package keeps unexported (the refusal is its ErrUnionID); the rest were Service methods, which the check
+	// does not read.
 	{"assistant", "assistant/botmuxowner", []string{"agents_botmux_owner"}, []string{"agentsBotmuxOwnerKey",
 		"errBotmuxOwnerUnionID", "botmuxOwnerPush", "botmuxOwnerCandidate", "botmuxOwnerCandidates",
 		"botmuxOwnerCandidatesWait", "botmuxOwnerCandidatesMax"}},
+	// The Agents display settings (#7891): GET and PUT /api/v1/agents/display-settings, the herdr tab name choice and
+	// the cached quiet mode for Agent-introduced Unread, with the fleet book's sub-book of the hub's pins and
+	// deleted-session notes, a component on platform.Base that the fleet book holds in one field. The root keeps
+	// agents_display.go for its side (the accessor, the Host adapter, the forwarders under the old names and the BotMux
+	// Owner Union ID's wire), so the row lists the moved files by their whole names: agents_display_settings.go is the
+	// settings' part of agents_display.go under the component's name for it. It lists the set's own top-level names
+	// that left, which the package keeps unexported (the answer's record is assistantwire.AgentsDisplay); the rest
+	// were Service methods, which the check does not read.
+	{"assistant", "assistant/agentprefs", []string{"agents_display_settings.go", "fleet_deleted.go", "fleet_pins.go"},
+		[]string{"agentsShowBotmuxKey", "agentsUseHerdrTabNameKey", "agentsSortByActivityKey", "agentsShowFilterKey",
+			"agentsKeepSeenUnreadKey", "agentsGroupingKey", "agentsSortKey", "agentsRowStyleKey",
+			"agentsHideAgentIntroducedUnreadKey", "agentsDisplay", "readAgentsListView", "hideAgentIntroSharedTTL",
+			"hubDeletedEqual"}},
 	// The question rail's read marks (#7891, #13021): GET and POST /api/v1/sessions/{mid}/{sid}/question-reads, a
 	// component on platform.Base. The root keeps the file's name, question_reads.go, for its side (the question cancel's
 	// error, the accessor, the Host adapter and the routes' forwarder), so the row has no prefix. It lists the set's own
@@ -686,14 +899,169 @@ var movedClusters = []struct {
 	// which the package keeps unexported; the rest were Service methods, which the check does not read.
 	{"assistant", "assistant/task/supervisionpolicy", nil, []string{"runtimeSessionSupportsSupervisionPolicy",
 		"putDirectLeader"}},
+	// The memory ledger's API (#7891): the owner's and an extension's list of the ledger's entries, the wrong mark,
+	// the RPC answers, the hub's live read grant and the same-machine proof, a component on the Service's entriesDial
+	// field whose Host names what it uses. The root keeps the file's name, entries.go, for its side (entriesRef, the
+	// field's type; the accessor; the Host adapter; and BusHub's two ledger calls with their interfaces), so the row
+	// has no prefix: the root's entries tests are other things. It lists the set's own
+	// top-level names that left (entriesStore is the package's Ledger, entriesQuery stays unexported); the rest were
+	// Service methods, which the check does not read.
+	{"assistant", "assistant/entries", nil, []string{"entriesStore", "entriesQuery"}},
+	// The kb tools (#7891): kb_search, kb_list, kb_get and kb_update, a component that holds no state. tools_apps.go
+	// stays, with the interaction and inbox tools and the root's side of the kb tools (toolKB, the Host adapter and
+	// kbListRank, whose Chinese label the i18n baseline counts there); the kb part left it through kbtools.go, which
+	// the move's preparation split off, so that name, by its full name, is the row's prefix. It lists the set's own
+	// top-level names that left, prefix and outward_reader.go's profileSkip; the rest were Service methods, which the
+	// check does not read.
+	{"assistant", "assistant/kbtools", []string{"kbtools.go"}, []string{"prefix", "profileSkip"}},
+	// The memory ledger's sources (#7891): the owner's answers to question cards written into the ledger as decisions,
+	// with the card's to-do, project, direction and expiry and the answer's behavior event, and the entries tool
+	// (decisions_query, decision_record), a component without state whose Host names what it uses.
+	// entries_sources.go moved whole and the root's side is in entries.go, so the row lists the moved file by its
+	// full name: entries.go and the root's entries tests stay. It lists the set's own top-level names that left
+	// (the tag prefixes are the package's TodoTagPrefix and DirectionTagPrefix, which the root's entryTagTodoPrefix
+	// and entryTagDirectionPrefix name); the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/entrysources", []string{"entries_sources.go"}, []string{"interactionTodoID",
+		"entrySourceID", "cardDecisionDefaultTTL"}},
+	// The automatic compaction's run (#7891, #14686): the notes of input and turn ends, the session lists, the
+	// schedule, the compaction before a relay, the attempt and the idle check of the main conversation and the
+	// direction leads, a component over the Service's maincompact book. The run left main_auto_compact.go for
+	// autocompact.go in the move's preparation commit and moved whole, so the row's prefix is that file by its full
+	// name. The root keeps main_auto_compact.go for its side, so the row lists the one top-level name of the set that
+	// left, maincompact's Host adapter; the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/autocompact", []string{"autocompact.go"}, []string{"mainAutoCompactHost"}},
+	// The extension trust's routes (#7891, #13246): the extensions' trust and category grants, the owners the profile
+	// carries, kept between writes, the forget of a removed extension's trust and a conversation's category routes, a
+	// component on the Service's extOwners cache whose Host names what it uses. They left extension_trust.go through
+	// extension_trust_routes.go, which the move's preparation split off, so that name, by its full name, is the row's
+	// prefix: the root keeps extension_trust.go for the read gate and its side of the move (extensionTrustStore and
+	// extensionOwnerCache under their old names, aliases of the component's Store and OwnerCache; the accessor; the
+	// forwarders; the Host adapter). It lists the set's own top-level name that left, extensionTrustView; the rest were
+	// Service methods, which the check does not read.
+	{"assistant", "assistant/infoaccess", []string{"extension_trust_routes.go"}, []string{"extensionTrustView"}},
+	// The information-use rules (#7891, docs/assistant/health.md "Using information by scene"): the scenes, the
+	// rules, what the rules know of a piece of information and the assistant's own rule for each scene, with a
+	// track's rules on top, a library with no Host. usage.go moved whole and the root keeps no file of that name (its
+	// side is sceneuse_wire.go), so the prefix is the file's full name; the root's usage_test.go keeps its name (the
+	// check does not read tests). The row lists the root's top-level name that left, tightened: the root keeps the
+	// others under their names, as aliases (scene, usageRule, infoUse, the scenes and the rules), the list scenes and
+	// the forwarders usage and baseUsage, and extensionGrant and policyOf stay.
+	{"assistant", "assistant/sceneuse", []string{"usage.go"}, []string{"tightened"}},
+	// The approval terminal wording and restart-invalidation rules (#34788, Lane A): the result/question/continuation
+	// sentence builders, the recovered terminal-status mapping, the restart-notification predicate, the secret-safe
+	// interaction summary, clarification question validation and the drafted-age notice moved to cardpolicy's
+	// approval_result.go. The root keeps one-line forwarders under the old names (approvalResultText,
+	// safeInteractionSummary, validateClarifyQuestion and the rest) so journal/resolve/detached call sites and the
+	// root white-box tests stay untouched; the root files themselves stay, so there is no file prefix. The row lists
+	// the names the rules export in cardpolicy: the root must not redeclare those exact rule names.
+	{"assistant", "assistant/cardpolicy", nil, []string{
+		"InvalidationsSummaryRunes", "InvalidationsLabelRunes", "ClarifyQuestionRunes", "DraftAgeAfter",
+		"ApprovalResultText", "ApprovalResultTextWithSummary", "QuestionInvalidationText", "ConsumedContinuationText",
+		"RecoveredTerminalStatus", "RestartInvalidationNotified", "SafeInteractionSummary",
+		"ValidateClarifyQuestion", "DraftAgeNotice", "ApplyStalenessNotice",
+		"WaitingResolution", "DetachedContinuationText",
+	}},
+	// The uploaded-look package projection (#34788, Lane H1): the pure image/metadata projection that turns validated
+	// upload frames into the persona package file set (avatar PNGs, .edit APNG masters, per-state dot frames and the
+	// persona.json manifest) moved to hub/lookupload, a library with no Host. look_uploads.go stays in the root for the
+	// routes, request validation, refusals and filesystem orchestration, and calls the package through its exported
+	// BuildFiles/Render* /MarshalManifest entry points. The row has no file prefix because that file remains; it lists
+	// the top-level names that left under their old names.
+	{"hub", "hub/lookupload", nil, []string{
+		"lookUploadKind", "lookUploadDotSide", "lookUploadSuper", "lookUploadEditDir",
+		"lookUploadSizes", "lookUploadAccent", "lookUploadNeedsYou", "lookUploadDim", "lookUploadZ", "lookUploadWhite",
+		"lookUploadSourceColor", "lookUploadSourceState", "lookUploadSource", "lookDotStateManifest",
+		"uploadedLookManifest", "ownStateInput", "canvas",
+		"buildUploadedLookFiles", "addAvatarFiles", "encodeEditFrames", "renderAutoDotState", "renderOwnDotState",
+		"renderDotFrames", "marshalUploadedLookManifest", "scaled", "encodePNG", "lookUploadDot", "withAlpha",
+		"grayOut", "inRoundRect", "segmentDist",
+	}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
+
+// nodeChildPackageCeiling is the W8-0 measured number of direct child production packages under
+// internal/node (the same admission scan TestInternalPackagesAdmission uses: 53 today). Wave 4-7 scattered the node
+// root's execution domains into these fifty-odd one-off flat children, many under 300 lines; Plan X+ (docs/architecture/
+// control-plane-evolution.md, section 3, "Domain-convergence guardrails") forbids growing that scatter further.
+//
+// The number is a ceiling, not a target: the count may only fall. Wave 8's coarse domain convergence (the planned
+// workspace / localext / runtime / host domains) is allowed only when a new coarse domain package is landed together
+// with the merge or replacement of the flat children it absorbs, so the net direct-child count does not rise above
+// this baseline. In short: the net increase must not exceed the current baseline; adding a coarse domain package must
+// simultaneously merge/replace fragmented subpackages. Adding a brand-new flat micro-package for one helper or one
+// route is refused; converge it into an existing bounded context or land the coarse domain with the old children
+// folded in. When a convergence change actually lowers the count, lower this ceiling in the same coordinated change;
+// never raise it on its own.
+const nodeChildPackageCeiling = 53
+
+// nodeChildPackages returns the scanned admission packages that are direct children of internal/node. The root
+// package internal/node itself is not counted: only the flat children the micro-package ratchet guards.
+func nodeChildPackages(packages []string) []string {
+	var out []string
+	for _, p := range packages {
+		if strings.HasPrefix(p, "internal/node/") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// TestNodeFlatMicroPackagesOnlyShrink keeps the node subtree from accumulating more flat micro-packages (Plan X+
+// section 3, tracking issue #33387 W8-0). It holds the current direct-child count to the W8-0 ceiling and, when a
+// merge base is known, to the count at that base, so a change cannot add a package relative to main even if it also
+// edits the ceiling. The admission inventory in testdata/internal_packages.txt already forbids unregistered
+// children; this test additionally caps the total so registration alone cannot keep the scatter growing.
+func TestNodeFlatMicroPackagesOnlyShrink(t *testing.T) {
+	got := nodeChildPackages(scanInternalPackages(t, os.DirFS(serverDir)))
+	if len(got) == 0 {
+		t.Fatal("no direct child production packages found under internal/node")
+	}
+	t.Logf("internal/node has %d direct child production packages (W8-0 ceiling %d)", len(got), nodeChildPackageCeiling)
+	if len(got) > nodeChildPackageCeiling {
+		t.Errorf("RULE node-child-packages internal/node has %d direct child packages, above the W8-0 ceiling %d: stop adding "+
+			"flat micro-packages; converge into a bounded context or land a coarse domain (workspace/localext/runtime/host) "+
+			"together with the merge of the flat children it replaces (docs/architecture/control-plane-evolution.md section 3, "+
+			"tracking issue #33387 W8-0)", len(got), nodeChildPackageCeiling)
+	}
+	if mergeBase := domainMergeBase(t); mergeBase != "" {
+		baseText, ok := testdataAtBase(t, mergeBase, internalPackagesBaseline)
+		if !ok {
+			return // the base predates the inventory; the ceiling above is the guard
+		}
+		baseRows, problems := parseInternalPackages(baseText)
+		if len(problems) > 0 {
+			t.Fatalf("testdata/%s at the merge base does not read: %s", internalPackagesBaseline, strings.Join(problems, "; "))
+		}
+		basePaths := make([]string, 0, len(baseRows))
+		for _, row := range baseRows {
+			basePaths = append(basePaths, row.pkg)
+		}
+		baseCount := len(nodeChildPackages(basePaths))
+		if len(got) > baseCount {
+			t.Errorf("RULE node-child-packages internal/node has %d direct child packages, more than the %d at the merge base: "+
+				"a coarse domain may be added only with the merge/replacement of at least as many flat children, so the net count "+
+				"does not grow (Plan X+ section 3, #33387 W8-0)", len(got), baseCount)
+		}
+	}
+}
 
 // componentNames are what every component of the assistant (#22547) exports under the same names as the old package's
 // own Service: its constructor and what it is built with. The old package declaring them is not the cluster coming
 // back.
 var componentNames = []string{"New", "Options"}
+
+// autoScanNameSkip lists identifiers that the moved subpackage exports and the node root also declares, but as an
+// unrelated symbol that legitimately stays in the root wiring (a same-named constructor alias, pipe helper or
+// request descriptor). The automatic export cross-check must not mistake these pre-existing coexistences for reflow.
+// Every entry is keyed by the row's subpackage and names the exact root declaration it coexists with; new entries
+// need a comment on the row explaining why the root symbol stays.
+var autoScanNameSkip = map[string]map[string]bool{
+	"agentexec/cursor":  {"Launch": true},    // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
+	"node/runtimerelay": {"Relay": true},     // subpkg Relay is the relay connection type; root attach.go Relay is the byte-copy pipe helper
+	"node/mcpcatalog":   {"Probe": true},     // subpkg Probe is the catalog probe func; root launcherprobe.go Probe is the launcher probe struct
+	"sessionexec":       {"Admission": true}, // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
+}
 
 func TestMovedClustersStayOut(t *testing.T) {
 	// Many clusters came from the same large package. Parse its sources once per run.
@@ -746,7 +1114,7 @@ func TestMovedClustersStayOut(t *testing.T) {
 				continue
 			}
 			for _, n := range topLevelNames(t, f, true) {
-				if where, ok := old.declared[n]; ok && !slices.Contains(componentNames, n) {
+				if where, ok := old.declared[n]; ok && !slices.Contains(componentNames, n) && !autoScanNameSkip[c.subPkg][n] {
 					t.Errorf("internal/%s/%s declares %s again, which internal/%s exports; %s", c.oldPkg, where, n, c.subPkg, clusterHint)
 				}
 			}

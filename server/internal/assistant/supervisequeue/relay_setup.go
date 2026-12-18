@@ -34,11 +34,17 @@ func retryableStartup(code string) bool {
 	return code == assistantwire.CodeCodexWriterBusy || code == assistantwire.CodeAssistantStartFailed
 }
 
+// CodeSteerTimeout is the node refusal raised when an interrupt was issued but its settlement was not observed within
+// the wait; the message was never written (refusal carries delivered:"none").
+const CodeSteerTimeout = "steer_timeout"
+
 // RelayBusyCodes are refusals from a conversation that cannot take a message now and will later.
 var RelayBusyCodes = []string{
 	assistantwire.CodeConversationBusy, "adapter_busy", assistantwire.CodeConversationCompacting,
 	"runtime_away", "assistant_control_failed", "adapter_timeout", "adapter_unavailable",
 	"adapter_revision_mismatch", "handover", "node_restarting", devicewire.CodeDeadline,
+	// It must retry at the turn boundary, not be dropped for good.
+	CodeSteerTimeout,
 }
 
 // RelayAdapterSetupCodes are external launcher adapter refusals resolved by fixing the connection setup.
@@ -82,7 +88,8 @@ func SetupNoticeDue(code string, fails int) bool {
 }
 
 // PermanentRPCError reports whether err is a permanent downstream RPC failure (archived thread, missing rollout,
-// or JSON-RPC -32600 Invalid Request) that should back off exponentially and stop after the retry cap.
+// JSON-RPC -32600 Invalid Request, or the node's code-less invalid-session answer) that should back off
+// exponentially and stop after the retry cap.
 func PermanentRPCError(err error) (code string, permanent bool) {
 	if err == nil {
 		return "", false
@@ -90,6 +97,14 @@ func PermanentRPCError(err error) (code string, permanent bool) {
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == assistantwire.CodeCodexWriterBusy {
 		return "", false // A legacy writer conflict also carries the generic -32600 code.
+	}
+	if re != nil && re.Code == "" && strings.HasPrefix(re.Message, `invalid session id "`) {
+		// The node's assistant.send refuses an id it cannot route (neither a Claude session, nor a runtime assistant
+		// session it knows, nor a strict runtime session) with this plain text and no code, current and older nodes
+		// alike (#33164). Without a code the class is "not now", which retried every relayRetryGap forever. It is not
+		// proof on the first answer that the conversation is gone (an Antigravity companion id can be missing from the
+		// node's rows for a while, stopErrSaysSessionGone), so it takes the capped backoff rather than FailureGone.
+		return "session_invalid", true
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
@@ -208,13 +223,18 @@ func (t *SetupTracker) Conversations() []string {
 }
 
 // ClearMatching removes tracked setup-failure entries for which match(conv, machine) is true and returns
-// the sorted conversation IDs cleared along with their recorded machine IDs (parallel slice).
-func (t *SetupTracker) ClearMatching(match func(conv, machine string) bool) (convs, machines []string) {
+// the sorted conversation IDs cleared along with their recorded machine IDs (parallel slice). named is the one
+// conversation a change was about, or "" for a broad change (a profile, the machines or a machine's launchers read
+// again). A broad change leaves tool-setup entries (RelayToolSetupCodes) alone: it says nothing about whether the
+// runtime can load its tools now, and clearing restarts their backoff at its first step and retries at once, so
+// changes that keep coming (every 30 s, or every second or two under load) kept a refusing conversation from ever
+// backing off (#34104). Their own backoff, capped at ToolSetupBackoffMax, retries them.
+func (t *SetupTracker) ClearMatching(named string, match func(conv, machine string) bool) (convs, machines []string) {
 	if len(t.entries) == 0 {
 		return nil, nil
 	}
-	for conv := range t.entries {
-		if match(conv, t.entries[conv].machine) {
+	for conv, e := range t.entries {
+		if (conv == named || !ToolSetupCode(e.code)) && match(conv, e.machine) {
 			convs = append(convs, conv)
 		}
 	}

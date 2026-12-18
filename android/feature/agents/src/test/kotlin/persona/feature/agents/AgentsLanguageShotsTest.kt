@@ -55,7 +55,7 @@ class AgentsLanguageShotsTest {
     private fun out(): File = File(System.getProperty("persona.shots") ?: "build/i18n-shots").also { it.mkdirs() }
 
     @Config(sdk = [35], qualifiers = "zh-w400dp-h2400dp-xhdpi")
-    @Test fun simplifiedChinese() = shots("zh", listOf("等你定", "全部机器"), listOf("其他未完成", "正在做的 Agent", "开始对话"))
+    @Test fun simplifiedChinese() = shots("zh", listOf("等你定", "全部机器"), listOf("其余未完成", "正在做的 Agent", "开始对话"))
 
     @Config(sdk = [35], qualifiers = "en-w400dp-h2400dp-xhdpi")
     @Test fun english() = shots("en", listOf("Needs you", "All machines"), listOf("Other open", "Agents on it", "Start chat"))
@@ -171,7 +171,7 @@ class AgentsLanguageShotsTest {
         return AgentsPreferences(store, hub)
     }
 
-    private enum class Page { List, Requests, NewSession, Todos, Todo }
+    private enum class Page { List, Requests, NewSession, Todos }
 
     private fun shots(language: String, listTexts: List<String>, otherTexts: List<String>) {
         var style by mutableStateOf(AppStyle.Glass)
@@ -194,7 +194,6 @@ class AgentsLanguageShotsTest {
                         }
                         Page.NewSession -> NewAgentPage(creation, machines, online = true, onBack = {})
                         Page.Todos -> TodosScreen(todos, sessions, null, onBack = {}, onOpenTodo = {}, now = now)
-                        Page.Todo -> TodoDetailScreen("t1", todos, machines, sessions, null, onBack = {}, onOpenSession = {}, onHandOff = {})
                     }
                 }
             }
@@ -207,7 +206,6 @@ class AgentsLanguageShotsTest {
             val expected = when (p) {
                 Page.List -> listTexts
                 Page.Todos -> listOf(otherTexts[0])
-                Page.Todo -> listOf(otherTexts[1])
                 Page.NewSession -> listOf(otherTexts[2])
                 Page.Requests -> emptyList()
             }
