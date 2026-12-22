@@ -2,7 +2,6 @@ package kb
 
 import (
 	"os"
-	"strings"
 	"time"
 )
 
@@ -12,8 +11,10 @@ type PointYearChange struct {
 	Source                      int
 }
 
-// RepairPointYears checks archive filenames only. A point confirmed again on another
-// day is not backdated to match an older source. Preview never writes a journal.
+// RepairPointYears corrects points whose year was written early: a point whose confirmation date and chat source date
+// agree, whose day has no chat archive file while the same calendar day one or two years later does (not after
+// today), and whose chat was created after the claimed day with no imported history. A point confirmed again on
+// another day is not backdated to match an older source. Preview never writes a journal.
 func (e *Engine) RepairPointYears(now time.Time, preview bool) ([]PointYearChange, error) {
 	s := e.Store
 	if !preview && s.ReadOnly() {
@@ -82,7 +83,7 @@ func (s *Store) correctedPointDay(src TopicSource, today string) string {
 		}
 		info, err := os.Stat(file(d))
 		if err == nil && info.Mode().IsRegular() {
-			if !s.chatArchivePrecedes(src.ID, d) {
+			if !s.chatKnownAfter(src.ID, src.Day) {
 				return ""
 			}
 			return d
@@ -94,23 +95,15 @@ func (s *Store) correctedPointDay(src TopicSource, today string) string {
 	return ""
 }
 
-// chatArchivePrecedes reports positive evidence that the chat has no archive from before the corrected day's year:
-// any day file dated in an earlier year means the chat was already archived then, so the claimed older date may be a
-// genuine old point whose own day file was pruned past the text retention. Without such a trace the missing day is
-// taken as the year having been written early.
-func (s *Store) chatArchivePrecedes(id, day string) bool {
-	entries, err := os.ReadDir(s.path(KindChat, id, "messages"))
-	if err != nil {
+// chatKnownAfter reports positive evidence that the chat cannot have been written on day: the chat record exists,
+// was created after that day, and has no imported history (history_mode empty). A chat imported from older history,
+// or existing before the day, may hold a genuine old point whose own day file was removed by text retention, so it is
+// left alone.
+func (s *Store) chatKnownAfter(id, day string) bool {
+	c, ok := s.Chat(id)
+	if !ok || c == nil || c.Created.IsZero() || c.HistoryMode != "" {
 		return false
 	}
-	for _, e := range entries {
-		name := e.Name()
-		if !e.Type().IsRegular() || !strings.HasSuffix(name, ".md") {
-			continue
-		}
-		if d, ok := strings.CutSuffix(name, ".md"); ok && len(d) == len(time.DateOnly) && d[:4] < day[:4] {
-			return false
-		}
-	}
-	return true
+	created := c.Created.UTC().Format(time.DateOnly)
+	return created > day
 }
