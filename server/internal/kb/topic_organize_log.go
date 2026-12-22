@@ -58,8 +58,8 @@ type organizeLog struct {
 // puts back, and while it is being written, how to put the write back.
 type organizeBatch struct {
 	Transfer *topicTransfer `json:"transfer,omitempty"`
-	SourceFP string         `json:"source_fp,omitempty"`
-	TargetFP string         `json:"target_fp,omitempty"`
+	SourceTree string `json:"source_tree,omitempty"`
+	TargetTree string `json:"target_tree,omitempty"`
 	TopicBatch
 	Applier  string            `json:"applier,omitempty"`
 	Undo     []topicUndo       `json:"undo,omitempty"`
@@ -154,7 +154,7 @@ func (e *Engine) organizeLogRecovered(now time.Time) (organizeLog, bool, error) 
 		var err error
 		switch {
 		case b.Transfer != nil:
-			err = e.finishTransfer(b)
+			err = e.finishTransfer(b, now)
 		case !b.Inflight.fits(b):
 			// Not what this code writes (a hand edit, another version's): what the write reached is not known, so
 			// nothing is put back or finished, and the batch can no longer be confirmed or undone.
@@ -213,10 +213,10 @@ func (l *organizeLog) hold(b *organizeBatch) {
 		l.waiting = map[string]TopicBatchID{}
 	}
 	if b.Transfer != nil {
-		for _, side := range [][]topicImage{b.Transfer.Before, b.Transfer.After} {
-			for _, img := range side {
-				l.waiting[img.Meta.Slug] = b.ID
-			}
+		l.waiting[b.Transfer.Source] = b.ID
+		l.waiting[b.Transfer.Target] = b.ID
+		for _, c := range b.Transfer.Children {
+			l.waiting[c.Slug] = b.ID
 		}
 		return
 	}

@@ -1369,10 +1369,13 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   and `dry_run` besides) becomes a pending batch of its own (`proposed`, its id in the detail, flagged when either side
   has confirmed facts or held fields or the reason doubts itself). It is refused past 300 points together
   (`too_many_points`: set a parent instead), and when the same merge waits already or the user rejected it
-  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Only the user can confirm. Both topic fingerprints must still match; older proposals without
-  both checks turn stale. Points, candidates, child topics, aliases, links and confirmed facts move together.
-  Colliding point ids are remapped in the private batch journal. Undo from the destination within the usual
-  retention window; changed imports stay there and are reported. A proposal one side of which is removed turns `stale`.
+  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Only the user can confirm. Confirming checks that both are still the same topics with the same parent and holder and
+  that together they stay within 300 points; points, candidates or links arriving while it waited move along (older
+  proposals without both checks turn stale). Points, candidates, child topics, aliases, links and confirmed facts
+  move together. Colliding point ids are remapped. The private batch journal keeps only what moved, and forgetting a
+  chat or a project scrubs its words from it. Undo from the destination within the usual retention window puts back
+  the unchanged moved items and reports those changed or added since; a merge that can restore nothing stays
+  applied. A proposal one side of which is removed turns `stale`.
 - **Reading back**: `kb.get` on a topic gives `organizing`, the pending, applying, stale and rejected batches that name
   it (merge proposals into it among them), so a pass puts what waits and what the user turned down into its next prompt. `GET /api/v1/kb-organizing` lists
   every batch kept, newest first.

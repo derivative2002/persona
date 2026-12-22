@@ -488,6 +488,9 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 	}
 	// Pending organizing batches about nothing now (topic_organize_log.go). The topics are gone already: a failure here
 	// is logged and leaves the batches waiting, and the forgetting goes on.
+	if err := e.scrubLogTransfers(chats, projects); err != nil {
+		e.logf("forgetting topics %v: their organizing journal keeps their words: %v", removed, err)
+	}
 	if err := e.topicsRemoved(removed, now); err != nil {
 		e.logf("forgetting topics %v: their organizing batches stay as they are: %v", removed, err)
 	}

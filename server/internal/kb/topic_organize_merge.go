@@ -124,7 +124,7 @@ func (e *Engine) ProposeTopicMerge(slug, into string, o TopicOrganize, writer st
 		return done(res, err)
 	}
 	id := newBatchID(now)
-	l.Batches = append(l.Batches, organizeBatch{SourceFP: fp, TargetFP: dst.fingerprint(), TopicBatch: TopicBatch{ID: id, By: writer, At: now, Why: oneLine(o.Why),
+	l.Batches = append(l.Batches, organizeBatch{SourceTree: treeFingerprint(t), TargetTree: treeFingerprint(&dst.Meta), TopicBatch: TopicBatch{ID: id, By: writer, At: now, Why: oneLine(o.Why),
 		State: kbwire.TopicBatchPending, Edits: []TopicBatchEdit{{Topic: t.Slug, TreeFingerprint: treeFingerprint(t), MergeInto: target}}}})
 	if flags := res.Ops[0].Detail; flags != "" {
 		res.Ops[0].Detail = string(id) + " (" + flags + ")"

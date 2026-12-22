@@ -271,3 +271,171 @@ func TestMergeReplayAndSelectiveUndo(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+// A candidate or point arriving at the destination after a merge does not stop its undo: unchanged moved items go
+// back to the recreated source, the new ones stay at the destination and are named.
+func TestMergeUndoAfterNewItems(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := e.Store.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	f.Pending = append(f.Pending, TopicPoint{Text: "new candidate"})
+	f.Points = append(f.Points, TopicPoint{ID: "p77", Kind: "fact", Text: "new point"})
+	d.Points = len(f.Points)
+	putTopic(t, e, d, f)
+	r, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow)
+	if err != nil || r.Ops[len(r.Ops)-1].Outcome != TopicOpUndone {
+		t.Fatal(r, err)
+	}
+	_, back := e.Store.Topic("beds")
+	if !back || len(e.Store.TopicPoints("beds")) != 6 {
+		t.Fatal("source not restored", back)
+	}
+	dst := topicFileOf(t, e, "compost")
+	if len(dst.Points) != 1 || dst.Points[0].ID != "p77" || len(dst.Pending) != 1 || dst.Pending[0].Text != "new candidate" {
+		t.Fatal(dst)
+	}
+}
+
+// A merge proposal waits while points arrive on either side: confirming moves the new points along. A changed parent
+// or holder on either side, or a total past 300 points, turns it stale.
+func TestConfirmMergeAfterNewPoints(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	for _, tc := range []struct{ slug, id string }{{"compost", "p90"}, {"beds", "p91"}} {
+		tp, _ := e.Store.Topic(tc.slug)
+		f := topicFileOf(t, e, tc.slug)
+		f.Points = append(f.Points, TopicPoint{ID: tc.id, Kind: "fact", Text: "arrived while waiting"})
+		tp.Points = len(f.Points)
+		putTopic(t, e, tp, f)
+	}
+	r, err := e.ConfirmTopicBatch("beds", id, organizeNow)
+	if err != nil || r.Stale {
+		t.Fatal(r, err)
+	}
+	got := e.Store.TopicPoints("compost")
+	if len(got) != 8 || e.Store.topicExists("beds") {
+		t.Fatal(len(got), e.Store.topicExists("beds"))
+	}
+	// A parent change while waiting turns a proposal stale.
+	id = propose(t, e, "garden", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, err := e.ApplyUser(KindTopic, "garden", UserUpdate{Parent: strPtr("compost")}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := e.ConfirmTopicBatch("garden", id, organizeNow); err != nil || !r.Stale {
+		t.Fatal(r, err)
+	}
+}
+
+// Forgetting a chat or a project takes its words out of the merge journal too, and an undo afterwards does not bring
+// them back.
+func TestMergeJournalScrubbedOnForget(t *testing.T) {
+	for _, kind := range []string{KindChat, KindProject} {
+		e := organizeFixture(t)
+		b, _ := e.Store.Topic("beds")
+		f := topicFileOf(t, e, "beds")
+		f.Points[0].Text = "SECRET-WORDS"
+		f.Points[0].Sources = []TopicSource{{Kind: kind, ID: "source-x", Day: "2026-01-02"}}
+		f.Pending = []TopicPoint{{Text: "SECRET-CANDIDATE", Sources: []TopicSource{{Kind: kind, ID: "source-x"}}}}
+		putTopic(t, e, b, f)
+		id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+		if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+			t.Fatal(err)
+		}
+		chats, projects := []string{"source-x"}, []string(nil)
+		if kind == KindProject {
+			chats, projects = nil, []string{"source-x"}
+		}
+		if _, err := e.forgetTopicSources(chats, projects, func(string, []string) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(e.Store.path(KindTopic, ".organize.json"))
+		if strings.Contains(string(raw), "SECRET-") {
+			t.Fatalf("%s: forgotten words left in journal", kind)
+		}
+		if _, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range e.Store.TopicPoints("beds") {
+			if strings.Contains(p.Text, "SECRET-") {
+				t.Fatal("undo brought forgotten words back")
+			}
+		}
+	}
+}
+
+// A stopped merge whose destination was changed by the pipeline while it waited finishes without blocking either
+// topic: what is missing is written, and the new content stays.
+func TestMergeApplyingSurvivesTargetEdit(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	src, err := e.Store.transferImage("beds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a stop: back to applying with the source still present and a new point added to the destination.
+	l, err := e.readOrganizeLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := l.find(id)
+	b.State, b.Inflight = kbwire.TopicBatchApplying, &organizeInflight{Resume: kbwire.TopicBatchPending}
+	if err := e.Store.writeOrganize(l, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(e.Store.entityPath(KindTopic, "beds"), src.Meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(e.Store.path(KindTopic, "beds", topicPointsFile), src.File); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := e.Store.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	f.Points = append(f.Points, TopicPoint{ID: "p88", Kind: "fact", Text: "pipeline point"})
+	d.Points = len(f.Points)
+	putTopic(t, e, d, f)
+	if _, err := e.ConfirmTopicBatch("compost", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.Store.TopicPoints("compost")) != 7 || e.Store.topicExists("beds") {
+		t.Fatal(len(e.Store.TopicPoints("compost")), e.Store.topicExists("beds"))
+	}
+	// Neither topic waits any more: organizing works on both.
+	if _, err := e.OrganizeTopic("compost", TopicOrganize{TopicEdits: TopicEdits{FoldPath: []TopicFold{{Path: []string{"Old"}}}},
+		ExpectedFingerprint: fingerprintNow(t, e, "compost")}, PipelineWriter, false, organizeNow); err != nil && errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+}
+
+// When every moved point was changed since, an undo puts nothing back and leaves the batch applied so the user can
+// try again later.
+func TestMergeUndoNothingRestorableStaysApplied(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := e.Store.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	for i := range f.Points {
+		f.Points[i].Text = "changed"
+	}
+	putTopic(t, e, d, f)
+	r, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, _ := e.readOrganizeLog()
+	if l.find(id).State != kbwire.TopicBatchApplied {
+		t.Fatalf("undo with nothing restorable changed state: %+v", r.Ops)
+	}
+	if _, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+}
