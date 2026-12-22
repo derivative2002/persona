@@ -1283,6 +1283,7 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
 | `new_group` | `{name, note}`: the topic `id`, which is not there yet, made as a group: a topic with a name and one line and no points of its own, for other topics to sit under (below) |
 | `parent` | The topic to sit under, by slug (or name); `""` is the top level |
 | `move_points` | `[{ids, to}]`: points filed under a subtopic that exists or a new one; `to: []` is the topic itself |
+| `move_across` | `{target, expected_target_fingerprint, ids, to}`: selected points moved to another topic, under `to` there (empty is the target itself); a call of its own |
 | `rename_path` | `[{path, name}]`: a subtopic's last level renamed; what is under it moves along (onto a sibling's name, the two join) |
 | `fold_path` | `[{path}]`: a subtopic folded into the level above |
 | `merge_into` | A whole-topic merge, in a call of its own: proposed for user confirmation (below) |

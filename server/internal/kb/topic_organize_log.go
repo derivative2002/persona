@@ -57,10 +57,12 @@ type organizeLog struct {
 // organizeBatch is a batch as stored: what kb.get shows, who applied it (the user for a confirmed one), what an undo
 // puts back, and while it is being written, how to put the write back.
 type organizeBatch struct {
-	Transfer   *topicTransfer `json:"transfer,omitempty"`
-	UndoPlan   *topicUndoPlan `json:"undo_plan,omitempty"`
-	SourceTree string         `json:"source_tree,omitempty"`
-	TargetTree string         `json:"target_tree,omitempty"`
+	Transfer     *topicTransfer `json:"transfer,omitempty"`
+	UndoPlan     *topicUndoPlan `json:"undo_plan,omitempty"`
+	SourceTree   string         `json:"source_tree,omitempty"`
+	TargetTree   string         `json:"target_tree,omitempty"`
+	Target       string         `json:"target,omitempty"`
+	MovePointsFP string         `json:"move_points_fp,omitempty"`
 	TopicBatch
 	Applier  string            `json:"applier,omitempty"`
 	Undo     []topicUndo       `json:"undo,omitempty"`
@@ -235,6 +237,9 @@ func (l *organizeLog) hold(b *organizeBatch) {
 			l.waiting[c.Slug] = b.ID
 		}
 		return
+	}
+	if b.Target != "" {
+		l.waiting[b.Target] = b.ID
 	}
 	for _, u := range b.inflightPlan() {
 		l.waiting[u.Topic] = b.ID
@@ -452,7 +457,19 @@ func (l *organizeLog) pendingBy(writer string) int {
 // names: the batch has edits of topic slug, or proposes merging into it. A batch action names a topic of the batch as
 // kb.update's id, so a mistyped batch id cannot reach another pass's batch unnoticed.
 func (b *organizeBatch) names(slug string) bool {
-	return slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool { return ed.Topic == slug || ed.MergeInto == slug })
+	return b.Target == slug || slices.ContainsFunc(b.Edits, func(ed TopicBatchEdit) bool {
+		return ed.Topic == slug || ed.MergeInto == slug || ed.MoveAcross != nil && ed.MoveAcross.Target == slug
+	})
+}
+
+// moveAcrossEdit is b's cross-topic move edit, nil when b is not one.
+func (b *organizeBatch) moveAcrossEdit() *TopicBatchEdit {
+	for i := range b.Edits {
+		if b.Edits[i].MoveAcross != nil {
+			return &b.Edits[i]
+		}
+	}
+	return nil
 }
 
 // topics are the topics b has edits of.

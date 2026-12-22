@@ -921,7 +921,15 @@ func (u *topicUndoPlan) opKind() TopicOpKind { return opKindOf(u.Kind) }
 
 func opKindOf(kind string) TopicOpKind {
 	if kind == transferMove {
-		return kbwire.TopicOpMovePoints
+		return kbwire.TopicOpMoveAcross
+	}
+	return kbwire.TopicOpMergeInto
+}
+
+// transferOpKind names a batch's transfer edit: move_across for a cross-topic move, merge_into for a merge.
+func (b *organizeBatch) transferOpKind() TopicOpKind {
+	if b.moveAcrossEdit() != nil {
+		return kbwire.TopicOpMoveAcross
 	}
 	return kbwire.TopicOpMergeInto
 }
@@ -1254,4 +1262,167 @@ func (e *Engine) confirmMerge(l *organizeLog, b *organizeBatch, now time.Time) (
 	p := buildMergePlan(src, dst, all)
 	b.Applier = UserWriter
 	return r, e.commitTransfer(l, b, p, now)
+}
+
+// selectedPointsFP fingerprints the named points as they are in points, and says whether all are there.
+func selectedPointsFP(points []TopicPoint, ids []TopicPointID) (string, bool) {
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[string(id)] = true
+	}
+	var got []TopicPoint
+	for _, pt := range points {
+		if want[pt.ID] {
+			got = append(got, pt)
+			delete(want, pt.ID)
+		}
+	}
+	if len(want) > 0 || len(got) == 0 {
+		return "", false
+	}
+	return fingerprintOf(got), true
+}
+
+// sourceFingerprint is the source topic's fingerprint now, or "" when it is gone.
+func (e *Engine) sourceFingerprint(slug string) string {
+	if t, ok := e.Store.Topic(slug); ok {
+		if f, err := e.Store.topicFile(slug); err == nil {
+			return organizeFingerprint(t, f.Points)
+		}
+	}
+	return ""
+}
+
+// moveAcross plans moving selected points of src to the topic m.Target names, under To. A direct write checks both
+// fingerprints; a pending one records the selected points' content and both topics' tree fingerprints, so a new point
+// or candidate in either topic while it waits does not stop the user's confirmation. A dry run answers without
+// writing anything, pending or not.
+func (e *Engine) moveAcross(l *organizeLog, src topicImage, o TopicOrganize, call organizeCall) (TopicOrganizeResult, error) {
+	m := o.MoveAcross
+	if m == nil || m.Target == "" || m.ExpectedTargetFingerprint == "" || len(m.IDs) == 0 {
+		return TopicOrganizeResult{}, fmt.Errorf("%w: move_across needs target, expected_target_fingerprint and ids", ErrInvalidOrganize)
+	}
+	if len(o.MovePoints)+len(o.RenamePath)+len(o.FoldPath) > 0 || o.Parent != nil || o.Batch != "" {
+		return TopicOrganizeResult{}, fmt.Errorf("%w: a cross-topic move goes alone", ErrInvalidOrganize)
+	}
+	s := e.Store
+	res := TopicOrganizeResult{DryRun: o.DryRun, Ops: []TopicOpResult{{Topic: src.Meta.Slug, Op: kbwire.TopicOpMoveAcross, Outcome: TopicOpApplied}}}
+	drop := func(reason TopicOpReason, stale bool) (TopicOrganizeResult, error) {
+		res.Ops[0].Outcome, res.Ops[0].Reason = kbwire.TopicOpDropped, reason
+		res.Stale = stale
+		return res, nil
+	}
+	if m.Target == src.Meta.Slug {
+		return drop(TopicOpMergeSelf, false)
+	}
+	if err := l.waits(m.Target); err != nil {
+		return res, err
+	}
+	dst, err := s.transferImage(m.Target)
+	if errors.Is(err, ErrNotFound) {
+		return drop(TopicOpMergeMissing, false)
+	}
+	if err != nil {
+		return res, err
+	}
+	if dst.fingerprint() != m.ExpectedTargetFingerprint {
+		return drop(kbwire.TopicOpStale, true)
+	}
+	path, bad := checkTopicPath(m.To)
+	if bad != "" {
+		return drop(kbwire.TopicOpBadPath, false)
+	}
+	fp, ok := selectedPointsFP(src.File.Points, m.IDs)
+	if !ok {
+		return drop(kbwire.TopicOpPointNotFound, false)
+	}
+	if len(dst.File.Points)+len(m.IDs) > maxTopicPoints {
+		return drop(TopicOpTooManyPoints, false)
+	}
+	if o.DryRun {
+		return res, nil
+	}
+	edit := TopicBatchEdit{Topic: src.Meta.Slug, TreeFingerprint: treeFingerprint(&src.Meta),
+		MoveAcross: &kbwire.TopicBatchMoveAcross{Target: dst.Meta.Slug, IDs: m.IDs, To: path}}
+	if o.Pending {
+		if l.pendingBy(call.writer) >= maxPendingPerWriter {
+			return res, fmt.Errorf("%w: %d batches of this writer wait for the user already (at most %d)", ErrInvalidOrganize, l.pendingBy(call.writer), maxPendingPerWriter)
+		}
+		b := organizeBatch{SourceTree: treeFingerprint(&src.Meta), TargetTree: treeFingerprint(&dst.Meta), Target: dst.Meta.Slug, MovePointsFP: fp,
+			TopicBatch: TopicBatch{ID: newBatchID(call.now), By: call.writer, At: call.now, Why: oneLine(o.Why), State: kbwire.TopicBatchPending,
+				Edits: []TopicBatchEdit{edit}}}
+		l.Batches = append(l.Batches, b)
+		res.Ops[0].Outcome = TopicOpPending
+		res.Batch = b.ID
+		res.Fingerprint = src.fingerprint()
+		return res, e.Store.writeOrganize(*l, call.now)
+	}
+	p, moved, ok := buildMovePlan(src, dst, m.IDs, path)
+	if !ok || len(moved) == 0 {
+		return drop(kbwire.TopicOpPointNotFound, false)
+	}
+	b := organizeBatch{SourceTree: treeFingerprint(&src.Meta), TargetTree: treeFingerprint(&dst.Meta), Target: dst.Meta.Slug, MovePointsFP: fp,
+		TopicBatch: TopicBatch{ID: newBatchID(call.now), By: call.writer, At: call.now, Why: oneLine(o.Why), State: kbwire.TopicBatchApplied,
+			Edits: []TopicBatchEdit{edit}}, Applier: call.writer}
+	l.Batches = append(l.Batches, b)
+	live := l.find(b.ID)
+	if err := e.commitTransfer(l, live, p, call.now); err != nil {
+		return res, err
+	}
+	res.Batch = b.ID
+	res.Fingerprint = e.sourceFingerprint(src.Meta.Slug)
+	return res, nil
+}
+
+// confirmMove applies a pending cross-topic move as the user confirmed it: the selected points must still be in the
+// source unchanged, the destination the same topic, and its room enough. New points or candidates elsewhere do not
+// matter.
+func (e *Engine) confirmMove(l *organizeLog, b *organizeBatch, now time.Time) (TopicOrganizeResult, error) {
+	s := e.Store
+	r := TopicOrganizeResult{Batch: b.ID, Ops: []TopicOpResult{}}
+	ed := b.moveAcrossEdit()
+	if len(b.Edits) != 1 || ed == nil || b.Target == "" {
+		return r, ErrInvalidOrganize
+	}
+	mv := ed.MoveAcross
+	stale := func() (TopicOrganizeResult, error) {
+		b.State, b.Decided = kbwire.TopicBatchStale, now
+		r.Stale = true
+		r.Ops = append(r.Ops, TopicOpResult{Topic: ed.Topic, Op: kbwire.TopicOpMoveAcross, Outcome: kbwire.TopicOpDropped, Reason: kbwire.TopicOpStale})
+		return r, s.writeOrganize(*l, now)
+	}
+	if err := l.waits(ed.Topic, b.Target); err != nil {
+		return r, err
+	}
+	src, err := s.transferImage(ed.Topic)
+	if errors.Is(err, ErrNotFound) {
+		return stale()
+	}
+	if err != nil {
+		return r, err
+	}
+	dst, err := s.transferImage(b.Target)
+	if errors.Is(err, ErrNotFound) {
+		return stale()
+	}
+	if err != nil {
+		return r, err
+	}
+	fp, ok := selectedPointsFP(src.File.Points, mv.IDs)
+	path, bad := checkTopicPath(mv.To)
+	if !ok || bad != "" || mv.Target != b.Target || treeFingerprint(&src.Meta) != b.SourceTree || treeFingerprint(&dst.Meta) != b.TargetTree ||
+		fp != b.MovePointsFP || len(dst.File.Points)+len(mv.IDs) > maxTopicPoints {
+		return stale()
+	}
+	p, moved, ok := buildMovePlan(src, dst, mv.IDs, path)
+	if !ok || len(moved) == 0 {
+		return stale()
+	}
+	b.Applier = UserWriter
+	if err := e.commitTransfer(l, b, p, now); err != nil {
+		return r, err
+	}
+	r.Ops = append(r.Ops, TopicOpResult{Topic: ed.Topic, Op: kbwire.TopicOpMoveAcross, Outcome: TopicOpApplied})
+	r.Fingerprint = e.sourceFingerprint(ed.Topic)
+	return r, nil
 }
