@@ -59,23 +59,22 @@ type transferChild struct {
 // topicTransfer is what a batch moved. Everything kept here is what moved; the topics' unrelated content is never
 // copied into the log.
 type topicTransfer struct {
-	Kind          string    `json:"kind"`
-	Source        string    `json:"source"`
-	Target        string    `json:"target"`
-	SourceCreated time.Time `json:"source_created,omitzero"`
-	TargetCreated time.Time `json:"target_created,omitzero"`
+	Kind          string            `json:"kind"`
+	Source        string            `json:"source"`
+	Target        string            `json:"target"`
+	SourceCreated time.Time         `json:"source_created,omitzero"`
+	TargetCreated time.Time         `json:"target_created,omitzero"`
 	Points        []transferPoint   `json:"points,omitempty"`
 	Pending       []transferPending `json:"pending,omitempty"`
 	// Merge only: the source's metadata, to recreate it on undo.
 	SourceMeta *Topic `json:"source_meta,omitempty"`
 	// Merge only: what the merge added to the destination's metadata, so an undo takes back only that.
-	AddedAliases    []string   `json:"added_aliases,omitempty"`
-	AddedPinned     string     `json:"added_pinned,omitempty"`
-	AddedCategories []string   `json:"added_categories,omitempty"`
-	ParentBefore    string     `json:"parent_before,omitempty"`
-	ParentAfter     string     `json:"parent_after,omitempty"`
+	AddedAliases    []string        `json:"added_aliases,omitempty"`
+	AddedPinned     string          `json:"added_pinned,omitempty"`
+	AddedCategories []string        `json:"added_categories,omitempty"`
+	ParentBefore    string          `json:"parent_before,omitempty"`
+	ParentAfter     string          `json:"parent_after,omitempty"`
 	Children        []transferChild `json:"children,omitempty"`
-	Reversing       bool       `json:"-"`
 }
 
 func (s *Store) transferImage(slug string) (topicImage, error) {
@@ -129,6 +128,23 @@ func freshPointID(next *int, used map[string]bool) string {
 			return id
 		}
 	}
+}
+
+// transferIDBase is where ids fresh from a transfer start: past a wide gap above every id the destination's file
+// holds or will next hand out. Another writer allocating in order from the file's Next cannot reach that range before
+// the transfer writes, so a point found later at a transferred id is the transferred point (written, maybe edited
+// since), never a different point that took the id.
+const transferIDGap = 1000000
+
+func transferIDBase(f topicFile) int {
+	next := max(f.Next, 1)
+	for _, pt := range f.Points {
+		var n int
+		if _, err := fmt.Sscanf(pt.ID, "p%d", &n); err == nil {
+			next = max(next, n+1)
+		}
+	}
+	return next + transferIDGap
 }
 
 // writeImage writes a topic image straight: its points file, its summary and its metadata. Callers hold topicMu.
@@ -226,8 +242,8 @@ func (e *Engine) scrubLogTransfers(chats, projects []string) error {
 	return writeJSON(e.Store.organizePath(), l)
 }
 
-// pointFingerprint is a point's content as a moved item is checked against: its kind and text (an id remap or a
-// subtopic path does not make it another point).
+// pointContentFingerprint is a point's content as a moved candidate is checked against: its kind and text (candidates
+// have no id, and a path does not make one another candidate).
 func pointContentFingerprint(p TopicPoint) string {
 	return fingerprintOf(struct {
 		Kind string `json:"k"`
@@ -258,17 +274,13 @@ func insertAt(points []TopicPoint, p TopicPoint, idx int) []TopicPoint {
 // buildMergePlan plans merging src into dst: every point and candidate of the source moves, the source's name and
 // aliases join the destination's aliases, its links and confirmed facts are added, its subtopics move under the
 // destination, and the source is removed.
-func buildMergePlan(src, dst topicImage, all []*Topic, now time.Time) *topicTransfer {
+func buildMergePlan(src, dst topicImage, all []*Topic) *topicTransfer {
 	p := &topicTransfer{Kind: transferMerge, Source: src.Meta.Slug, Target: dst.Meta.Slug,
 		SourceCreated: src.Meta.Created.UTC(), TargetCreated: dst.Meta.Created.UTC()}
 	used := map[string]bool{}
-	next := max(dst.File.Next, 1)
+	next := transferIDBase(dst.File)
 	for _, pt := range dst.File.Points {
 		used[pt.ID] = true
-		var n int
-		if _, err := fmt.Sscanf(pt.ID, "p%d", &n); err == nil {
-			next = max(next, n+1)
-		}
 	}
 	for i, pt := range src.File.Points {
 		back := pt
@@ -321,7 +333,6 @@ func buildMergePlan(src, dst topicImage, all []*Topic, now time.Time) *topicTran
 			p.Children = append(p.Children, transferChild{Slug: child.Slug, Created: child.Created.UTC(), Before: src.Meta.Slug, After: dst.Meta.Slug})
 		}
 	}
-	_ = now
 	return p
 }
 
@@ -334,7 +345,7 @@ func buildMovePlan(src, dst topicImage, ids []TopicPointID, path []string) (*top
 	p := &topicTransfer{Kind: transferMove, Source: src.Meta.Slug, Target: dst.Meta.Slug,
 		SourceCreated: src.Meta.Created.UTC(), TargetCreated: dst.Meta.Created.UTC()}
 	used := map[string]bool{}
-	next := max(dst.File.Next, 1)
+	next := transferIDBase(dst.File)
 	for _, pt := range dst.File.Points {
 		used[pt.ID] = true
 	}
@@ -383,20 +394,24 @@ func (e *Engine) writeTargetAdds(p *topicTransfer, now time.Time) (bool, error) 
 			next = max(next, n+1)
 		}
 	}
+	next = max(next, transferIDBase(df))
 	for i := range p.Points {
 		it := &p.Points[i]
 		if j := slices.IndexFunc(df.Points, func(v TopicPoint) bool { return v.ID == it.ID }); j >= 0 {
-			if fingerprintOf(df.Points[j]) == fingerprintOf(it.Point) {
-				continue // written already
-			}
-			// Another point took the id in between: give the moved point a new one.
-			it.ID = freshPointID(&next, used)
-			it.Point.ID = it.ID
-		} else {
-			used[it.ID] = true
+			// The id is in the destination's reserved range or an id that was free before: a point here is the moved
+			// point written already, and a different text means it was edited since. Leave it as it is.
+			continue
 		}
+		used[it.ID] = true
 		df.Points = append(df.Points, it.Point)
+		var n int
+		if _, err := fmt.Sscanf(it.ID, "p%d", &n); err == nil {
+			next = max(next, n+1)
+		}
 		changed = true
+	}
+	if changed {
+		df.Next = max(df.Next, next)
 	}
 	// Candidates have no id: match by content, counting copies.
 	counts := func(list []TopicPoint) map[string]int {
@@ -474,11 +489,7 @@ func (e *Engine) writeTargetAdds(p *topicTransfer, now time.Time) (bool, error) 
 	return changed, nil
 }
 
-func sortedPending(items []transferPending) []transferPending {
-	return sortedIndexed(items, func(v transferPending) int { return v.Index })
-}
-
-// moveChildren sets each recorded subtopic's parent to the destination when it still has the recorded parent and is
+// syncChildren sets each recorded subtopic's parent to the destination when it still has the recorded parent and is
 // the same topic (when the transfer left it there).
 func (e *Engine) syncChildren(p *topicTransfer) (bool, error) {
 	s := e.Store
@@ -638,9 +649,6 @@ func (e *Engine) finishTransfer(b *organizeBatch, now time.Time) error {
 		}
 	}
 	b.State, b.Inflight = kbwire.TopicBatchApplied, nil
-	if p.Reversing {
-		b.State, b.Transfer = kbwire.TopicBatchUndone, nil
-	}
 	return nil
 }
 
@@ -680,8 +688,6 @@ func (e *Engine) extendMergePlan(p *topicTransfer) error {
 			}
 		}
 		if len(extra) > 0 {
-			p.Points = append(p.Points, transferPoint{})
-			p.Points = p.Points[:len(p.Points)-1]
 			// The destination's ids make place for them when written (writeTargetAdds).
 			for i, pt := range sf.Points {
 				c := color(pt)
@@ -746,214 +752,347 @@ func (e *Engine) commitTransfer(l *organizeLog, b *organizeBatch, p *topicTransf
 	return e.Store.writeOrganize(*l, now)
 }
 
-// undoMergeMeta takes back the merge's metadata additions and moved subtopics from the destination - only the values
-// the merge added and only when they are still there (or the field is untouched); later edits stay. Callers hold topicMu.
-func (e *Engine) undoMergeMeta(p *topicTransfer, dst *Topic, df *topicFile, now time.Time, ops *[]TopicOpResult) (bool, error) {
-	s := e.Store
-	changed := false
-	for _, a := range p.AddedAliases {
-		if j := slices.Index(dst.Aliases, a); j >= 0 {
-			dst.Aliases = slices.Delete(dst.Aliases, j, j+1)
-			changed = true
-		}
-	}
-	if p.AddedPinned != "" && strings.HasSuffix(dst.Pinned, p.AddedPinned) {
-		if p.AddedPinned[0] == '\n' {
-			dst.Pinned = dst.Pinned[:len(dst.Pinned)-len(p.AddedPinned)]
-		} else if dst.Pinned == p.AddedPinned {
-			dst.Pinned = ""
-		}
-		changed = true
-	}
-	if len(p.AddedCategories) > 0 {
-		kept := slices.DeleteFunc(slices.Clone(dst.SensitiveCategories), func(c string) bool { return slices.Contains(p.AddedCategories, c) })
-		if len(kept) != len(dst.SensitiveCategories) {
-			dst.SensitiveCategories = kept
-			changed = true
-		}
-	}
-	if p.ParentAfter != p.ParentBefore && dst.Parent == p.ParentAfter {
-		dst.Parent = p.ParentBefore
-		changed = true
-	}
-	for i := len(p.Children) - 1; i >= 0; i-- {
-		c := p.Children[i]
-		t, ok := s.Topic(c.Slug)
-		if !ok || !c.Created.IsZero() && !t.Created.UTC().Equal(c.Created) {
-			*ops = append(*ops, transferSkipped(c.Slug, "child gone or made again"))
-			continue
-		}
-		if t.Parent != c.After {
-			*ops = append(*ops, transferSkipped(c.Slug, "child changed"))
-			continue
-		}
-		if c.Before != "" && (c.Before == t.Slug || closesCycle(t.Slug, c.Before, TopicParents(s.Topics()))) {
-			*ops = append(*ops, transferSkipped(c.Slug, "child parent would close a cycle"))
-			continue
-		}
-		if err := s.editTopicParent(c.Slug, func(parent *string, tg *Tagging) { *parent = c.Before }); err != nil {
-			return changed, err
-		}
-		changed = true
-	}
-	return changed, nil
+// undoPoint is one moved point an undo puts back: what the destination holds now (ID, Point) and what goes back to
+// the source (Back, at Index).
+type undoPoint struct {
+	ID    string     `json:"id"`
+	Point TopicPoint `json:"point"`
+	Back  TopicPoint `json:"back"`
+	Index int        `json:"index,omitempty"`
 }
 
-// undoParts undoes a transfer against the topics as they are now: unchanged moved items go back to the source, while
-// items changed since, or new items, stay at the destination and are named. It reports how many moved items went back
-// (plus one when a merged source topic was recreated). Callers hold applyMu and topicMu.
-func (e *Engine) undoParts(p *topicTransfer, now time.Time) (restored int, ops []TopicOpResult, err error) {
+// undoPending is one moved candidate an undo puts back.
+type undoPending struct {
+	Point TopicPoint `json:"point"`
+	Index int        `json:"index,omitempty"`
+}
+
+// topicUndoPlan is recorded before an undo writes any topic: the same order as the transfer, source first, then the
+// destination, so a stop in between is finished by the next call. Everything in it was checked by content when the
+// undo was planned; later edits are skipped when it runs.
+type topicUndoPlan struct {
+	Kind            string          `json:"kind"`
+	Source          string          `json:"source"`
+	Target          string          `json:"target"`
+	SourceCreated   time.Time       `json:"source_created,omitzero"`
+	TargetCreated   time.Time       `json:"target_created,omitzero"`
+	Recreate        bool            `json:"recreate,omitempty"`
+	SourceMeta      *Topic          `json:"source_meta,omitempty"`
+	Points          []undoPoint     `json:"points,omitempty"`
+	Pending         []undoPending   `json:"pending,omitempty"`
+	AddedAliases    []string        `json:"added_aliases,omitempty"`
+	AddedPinned     string          `json:"added_pinned,omitempty"`
+	AddedCategories []string        `json:"added_categories,omitempty"`
+	ParentBefore    string          `json:"parent_before,omitempty"`
+	ParentAfter     string          `json:"parent_after,omitempty"`
+	Children        []transferChild `json:"children,omitempty"`
+}
+
+func (u *topicUndoPlan) opKind() TopicOpKind { return opKindOf(u.Kind) }
+
+func opKindOf(kind string) TopicOpKind {
+	if kind == transferMove {
+		return kbwire.TopicOpMovePoints
+	}
+	return kbwire.TopicOpMergeInto
+}
+
+// planUndo reads both topics and works out what an undo puts back, without writing anything: the moved items still
+// as the transfer wrote them, the merge's metadata additions still present and its subtopics for which it is still
+// the one that moved them. Items changed since, or gone, are named in ops. nil plan: nothing can be put back.
+// Callers hold applyMu and topicMu.
+func (e *Engine) planUndo(p *topicTransfer, now time.Time) (*topicUndoPlan, []TopicOpResult, error) {
 	s := e.Store
-	src, srcOk := s.Topic(p.Source)
-	srcPresent := srcOk && src.Created.UTC().Equal(p.SourceCreated)
-	switch {
-	case p.Kind == transferMerge:
+	kind := opKindOf(p.Kind)
+	var ops []TopicOpResult
+	recreate := p.Kind == transferMerge
+	if recreate {
 		if pathExists(s.path(KindTopic, p.Source)) {
-			ops = append(ops, transferSkipped(p.Source, "topic exists again; source cannot be restored"))
-			for _, it := range p.Points {
-				ops = append(ops, transferSkipped(p.Target, "point stays: source cannot be restored: "+it.ID))
-			}
-			return 0, ops, nil
+			ops = append(ops, transferSkipped(kind, p.Source, "topic exists again; source cannot be restored"))
+			return nil, ops, nil
 		}
-	case srcPresent:
-	default:
-		ops = append(ops, transferSkipped(p.Source, "topic gone or made again"))
-		for _, it := range p.Points {
-			ops = append(ops, transferSkipped(p.Target, "point stays: source cannot be restored: "+it.ID))
+	} else {
+		src, ok := s.Topic(p.Source)
+		if !ok || !src.Created.UTC().Equal(p.SourceCreated) {
+			ops = append(ops, transferSkipped(kind, p.Source, "topic gone or made again"))
+			return nil, ops, nil
 		}
-		return 0, ops, nil
+		if _, err := s.topicFile(p.Source); err != nil { // read now: a broken source stops the undo before any write
+			return nil, nil, err
+		}
 	}
 	dst, ok := s.Topic(p.Target)
 	if !ok || !dst.Created.UTC().Equal(p.TargetCreated) {
-		ops = append(ops, transferSkipped(p.Target, "topic gone or made again"))
-		return 0, ops, nil
+		ops = append(ops, transferSkipped(kind, p.Target, "topic gone or made again"))
+		return nil, ops, nil
 	}
 	df, err := s.topicFile(p.Target)
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
-	var back []transferPoint
-	var backPending []transferPending
+	u := &topicUndoPlan{Kind: p.Kind, Source: p.Source, Target: p.Target,
+		SourceCreated: p.SourceCreated, TargetCreated: p.TargetCreated, Recreate: recreate,
+		SourceMeta: p.SourceMeta, AddedAliases: p.AddedAliases, AddedPinned: p.AddedPinned,
+		AddedCategories: p.AddedCategories, ParentBefore: p.ParentBefore, ParentAfter: p.ParentAfter,
+		Children: p.Children}
 	for _, it := range p.Points {
 		j := slices.IndexFunc(df.Points, func(v TopicPoint) bool { return v.ID == it.ID })
 		switch {
 		case j < 0:
-			ops = append(ops, transferSkipped(p.Target, "point changed or gone: "+it.ID))
+			ops = append(ops, transferSkipped(kind, p.Target, "point changed or gone: "+it.ID))
 		case fingerprintOf(df.Points[j]) != fingerprintOf(it.Point):
-			ops = append(ops, transferSkipped(p.Target, "point changed: "+it.ID))
+			ops = append(ops, transferSkipped(kind, p.Target, "point changed: "+it.ID))
 		default:
-			df.Points = slices.Delete(df.Points, j, j+1)
-			back = append(back, it)
+			u.Points = append(u.Points, undoPoint{ID: it.ID, Point: it.Point, Back: it.Back, Index: it.Index})
 		}
 	}
 	for _, it := range p.Pending {
 		fp := pointContentFingerprint(it.Point)
 		j := slices.IndexFunc(df.Pending, func(v TopicPoint) bool { return pointContentFingerprint(v) == fp })
 		if j < 0 {
-			ops = append(ops, transferSkipped(p.Target, "candidate changed or gone"))
+			ops = append(ops, transferSkipped(kind, p.Target, "candidate changed or gone"))
 			continue
 		}
-		df.Pending = slices.Delete(df.Pending, j, j+1)
-		backPending = append(backPending, it)
+		u.Pending = append(u.Pending, undoPending{Point: it.Point, Index: it.Index})
 	}
-	if len(back)+len(backPending) == 0 && (p.Kind != transferMerge || len(p.Points)+len(p.Pending) > 0) {
-		// Nothing can go back: leave both topics as they are and keep the batch applied, to try again later.
-		ops = append(ops, transferSkipped(p.Target, "nothing could be put back"))
+	if len(u.Points)+len(u.Pending) == 0 {
+		ops = append(ops, transferSkipped(kind, p.Target, "nothing could be put back"))
+		return nil, ops, nil
+	}
+	return u, ops, nil
+}
+
+// runUndoPlan runs a recorded undo plan: it reads both sides first, then writes the source, reverts subtopics, and
+// only then takes the items out of the destination. It is idempotent: what an earlier try wrote already is skipped.
+// Callers hold applyMu and topicMu.
+func (e *Engine) runUndoPlan(u *topicUndoPlan, now time.Time) (restored int, ops []TopicOpResult, err error) {
+	s := e.Store
+	kind := u.opKind()
+	// Read both sides before writing either.
+	var srcMeta *Topic
+	var srcFile topicFile
+	srcExists := false
+	if t, ok := s.Topic(u.Source); ok && t.Created.UTC().Equal(u.SourceCreated) {
+		srcExists = true
+		f, err := s.topicFile(u.Source)
+		if err != nil {
+			return 0, nil, err
+		}
+		srcMeta, srcFile = t, f
+	} else if !(u.Recreate && !pathExists(s.path(KindTopic, u.Source))) {
+		ops = append(ops, transferSkipped(kind, u.Source, "topic gone or made again"))
+		for _, it := range u.Points {
+			ops = append(ops, transferSkipped(kind, u.Target, "point stays: source cannot be restored: "+it.ID))
+		}
 		return 0, ops, nil
 	}
-	// The destination loses what goes back, and a merge loses its metadata additions and subtopics.
-	metaChanged := false
-	if p.Kind == transferMerge {
-		metaChanged, err = e.undoMergeMeta(p, dst, &df, now, &ops)
-		if err != nil {
-			return 0, ops, err
-		}
+	dst, ok := s.Topic(u.Target)
+	if !ok || !dst.Created.UTC().Equal(u.TargetCreated) {
+		ops = append(ops, transferSkipped(kind, u.Target, "topic gone or made again"))
+		return 0, ops, nil
 	}
-	if len(back)+len(backPending) > 0 || metaChanged {
-		img := topicImage{*dst, df}
-		img.recount(now)
-		if err := s.writeImage(p.Target, &img.Meta, img.File, now); err != nil {
-			return 0, ops, err
-		}
-		e.index(KindTopic, dst.Slug, dst.Name, dst.Tagging, dst.Note, dst.Updated)
-		s.notify(KindTopic, dst.Slug, "metadata")
+	df, err := s.topicFile(u.Target)
+	if err != nil {
+		return 0, nil, err
 	}
-	srcFile := topicFile{Next: 1}
-	if srcPresent {
-		srcFile, err = s.topicFile(p.Source)
-		if err != nil {
-			return 0, ops, err
+	// The source first.
+	srcChanged := false
+	if !srcExists {
+		meta := Topic{}
+		if u.SourceMeta != nil {
+			meta = *u.SourceMeta
 		}
+		meta.Slug = u.Source
+		meta.Created = u.SourceCreated
+		if meta.Created.IsZero() {
+			meta.Created = now
+		}
+		srcMeta = &meta
+		srcFile = topicFile{Next: 1}
+		srcChanged = true
 	}
-	for _, it := range sortedIndexed(back, func(v transferPoint) int { return v.Index }) {
+	for _, it := range sortedIndexed(u.Points, func(v undoPoint) int { return v.Index }) {
+		if j := slices.IndexFunc(srcFile.Points, func(v TopicPoint) bool { return v.ID == it.Back.ID }); j >= 0 &&
+			fingerprintOf(srcFile.Points[j]) == fingerprintOf(it.Back) {
+			continue // already back (an earlier attempt wrote it)
+		}
 		srcFile.Points = insertAt(srcFile.Points, it.Back, it.Index)
-		var num int
-		if _, e2 := fmt.Sscanf(it.Back.ID, "p%d", &num); e2 == nil {
-			srcFile.Next = max(srcFile.Next, num+1)
+		var n int
+		if _, e2 := fmt.Sscanf(it.Back.ID, "p%d", &n); e2 == nil {
+			srcFile.Next = max(srcFile.Next, n+1)
 		}
+		srcChanged = true
 	}
-	for _, it := range sortedIndexed(backPending, func(v transferPending) int { return v.Index }) {
+	backC := map[string]int{}
+	for _, v := range srcFile.Pending {
+		backC[pointContentFingerprint(v)]++
+	}
+	for _, it := range sortedIndexed(u.Pending, func(v undoPending) int { return v.Index }) {
+		fp := pointContentFingerprint(it.Point)
+		if backC[fp] > 0 {
+			backC[fp]--
+			continue
+		}
 		idx := min(it.Index, len(srcFile.Pending))
 		srcFile.Pending = append(srcFile.Pending, TopicPoint{})
 		copy(srcFile.Pending[idx+1:], srcFile.Pending[idx:])
 		srcFile.Pending[idx] = it.Point
+		srcChanged = true
 	}
-	var meta Topic
-	switch {
-	case p.Kind == transferMerge:
-		if p.SourceMeta != nil {
-			meta = *p.SourceMeta
+	if srcChanged {
+		img := topicImage{Meta: *srcMeta, File: srcFile}
+		img.recount(now)
+		if err := s.writeImage(u.Source, &img.Meta, img.File, now); err != nil {
+			return 0, ops, err
 		}
-		meta.Slug = p.Source
-		meta.Created = p.SourceCreated
-		if meta.Created.IsZero() {
-			meta.Created = now
-		}
-	case srcPresent:
-		meta = *src
-	default:
-		for _, it := range back {
-			ops = append(ops, transferSkipped(p.Target, "point stays: source cannot be restored: "+it.ID))
-		}
-		return 0, ops, nil
+		e.index(KindTopic, img.Meta.Slug, img.Meta.Name, img.Meta.Tagging, img.Meta.Note, img.Meta.Updated)
+		s.notify(KindTopic, u.Source, "metadata")
 	}
-	img := topicImage{Meta: meta, File: srcFile}
-	img.recount(now)
-	if err := s.writeImage(p.Source, &img.Meta, img.File, now); err != nil {
-		return 0, ops, err
+	// Subtopics the merge moved go back to the source, when the merge's parent is still the one there.
+	for i := len(u.Children) - 1; i >= 0; i-- {
+		c := u.Children[i]
+		t, ok := s.Topic(c.Slug)
+		if !ok || !c.Created.IsZero() && !t.Created.UTC().Equal(c.Created) {
+			ops = append(ops, transferSkipped(kind, c.Slug, "child gone or made again"))
+			continue
+		}
+		if t.Parent != c.After {
+			ops = append(ops, transferSkipped(kind, c.Slug, "child changed"))
+			continue
+		}
+		if c.Before != "" && (c.Before == t.Slug || closesCycle(t.Slug, c.Before, TopicParents(s.Topics()))) {
+			ops = append(ops, transferSkipped(kind, c.Slug, "child parent would close a cycle"))
+			continue
+		}
+		if err := s.editTopicParent(c.Slug, func(parent *string, tg *Tagging) { *parent = c.Before }); err != nil {
+			return restored, ops, err
+		}
+		restored++
 	}
-	e.index(KindTopic, img.Meta.Slug, img.Meta.Name, img.Meta.Tagging, img.Meta.Note, img.Meta.Updated)
-	s.notify(KindTopic, p.Source, "metadata")
-	return len(back) + len(backPending) + 1, ops, nil
+	// Then the destination loses what goes back, and a merge loses whatever additions are still there.
+	targetChanged := false
+	for _, it := range u.Points {
+		j := slices.IndexFunc(df.Points, func(v TopicPoint) bool { return v.ID == it.ID })
+		if j < 0 || fingerprintOf(df.Points[j]) != fingerprintOf(it.Point) {
+			ops = append(ops, transferSkipped(kind, u.Target, "point changed: "+it.ID))
+			continue
+		}
+		df.Points = slices.Delete(df.Points, j, j+1)
+		targetChanged = true
+		restored++
+	}
+	for _, it := range u.Pending {
+		fp := pointContentFingerprint(it.Point)
+		j := slices.IndexFunc(df.Pending, func(v TopicPoint) bool { return pointContentFingerprint(v) == fp })
+		if j < 0 {
+			ops = append(ops, transferSkipped(kind, u.Target, "candidate changed or gone"))
+			continue
+		}
+		df.Pending = slices.Delete(df.Pending, j, j+1)
+		targetChanged = true
+		restored++
+	}
+	if u.Kind == transferMerge {
+		ch := revertMergeMeta(u, dst, &ops)
+		targetChanged = targetChanged || ch
+	}
+	if targetChanged {
+		img := topicImage{Meta: *dst, File: df}
+		img.recount(now)
+		if err := s.writeImage(u.Target, &img.Meta, img.File, now); err != nil {
+			return restored, ops, err
+		}
+		e.index(KindTopic, img.Meta.Slug, img.Meta.Name, img.Meta.Tagging, img.Meta.Note, img.Meta.Updated)
+		s.notify(KindTopic, u.Target, "metadata")
+	}
+	return restored, ops, nil
 }
 
-// undoTransfer is the user's undo of an applied transfer: unchanged items go back, changed or new ones stay and are
-// named. Good parts undo and are reported; when nothing at all can be put back the batch stays applied, to try again.
+// revertMergeMeta takes back the merge's metadata additions from the destination, only the values the merge added and
+// only when they are still there; later edits stay. It reports whether anything changed.
+func revertMergeMeta(u *topicUndoPlan, dst *Topic, ops *[]TopicOpResult) bool {
+	changed := false
+	for _, a := range u.AddedAliases {
+		if j := slices.Index(dst.Aliases, a); j >= 0 {
+			dst.Aliases = slices.Delete(dst.Aliases, j, j+1)
+			changed = true
+		}
+	}
+	if u.AddedPinned != "" && strings.HasSuffix(dst.Pinned, u.AddedPinned) {
+		if u.AddedPinned[0] == '\n' {
+			dst.Pinned = dst.Pinned[:len(dst.Pinned)-len(u.AddedPinned)]
+		} else if dst.Pinned == u.AddedPinned {
+			dst.Pinned = ""
+		}
+		changed = true
+	}
+	if len(u.AddedCategories) > 0 {
+		kept := slices.DeleteFunc(slices.Clone(dst.SensitiveCategories), func(c string) bool { return slices.Contains(u.AddedCategories, c) })
+		if len(kept) != len(dst.SensitiveCategories) {
+			dst.SensitiveCategories = kept
+			changed = true
+		}
+	}
+	if u.ParentAfter != u.ParentBefore && dst.Parent == u.ParentAfter {
+		dst.Parent = u.ParentBefore
+		changed = true
+	}
+	return changed
+}
+
+// finishUndo runs the recorded undo plan and marks the batch undone. Callers hold applyMu and topicMu.
+func (e *Engine) finishUndo(b *organizeBatch, now time.Time) ([]TopicOpResult, error) {
+	var ops []TopicOpResult
+	if b.UndoPlan == nil {
+		return ops, nil
+	}
+	_, ops, err := e.runUndoPlan(b.UndoPlan, now)
+	if err != nil {
+		return ops, err
+	}
+	b.State, b.Decided, b.Inflight = kbwire.TopicBatchUndone, now, nil
+	b.Transfer, b.UndoPlan = nil, nil
+	return ops, nil
+}
+
+// undoTransfer is the user's undo of an applied transfer: it plans first (reading both topics), records the plan as
+// applying, then runs it - source first, destination after. Unchanged items go back, changed or new ones stay and are
+// named. When nothing at all can be put back the batch stays applied, to try again.
 func (e *Engine) undoTransfer(l *organizeLog, b *organizeBatch, now time.Time) (TopicOrganizeResult, error) {
 	p := b.Transfer
-	res := TopicOrganizeResult{Batch: b.ID}
+	res := TopicOrganizeResult{Batch: b.ID, Ops: []TopicOpResult{}}
 	if p == nil {
 		return res, ErrConflict
 	}
-	restored, ops, err := e.undoParts(p, now)
+	kind := opKindOf(p.Kind)
+	u, ops, err := e.planUndo(p, now)
+	res.Ops = append(res.Ops, ops...)
 	if err != nil {
 		return res, err
 	}
-	res.Ops = append(res.Ops, ops...)
-	if restored == 0 {
-		res.Ops = append(res.Ops, TopicOpResult{Topic: b.Edits[0].Topic, Op: transferKind, Outcome: kbwire.TopicOpSkipped, Reason: kbwire.TopicOpChanged, Detail: "nothing could be put back; the batch stays applied"})
+	if u == nil {
 		return res, e.Store.writeOrganize(*l, now)
 	}
-	b.State, b.Decided, b.Transfer = kbwire.TopicBatchUndone, now, nil
-	res.Ops = append(res.Ops, TopicOpResult{Topic: b.Edits[0].Topic, Op: transferKind, Outcome: kbwire.TopicOpUndone})
+	id := b.ID
+	b.UndoPlan = u
+	b.Inflight = &organizeInflight{Resume: kbwire.TopicBatchApplied}
+	b.State, b.Decided = kbwire.TopicBatchApplying, now
+	if err := e.Store.writeOrganize(*l, now); err != nil {
+		return res, err
+	}
+	live := l.find(id)
+	ran, err := e.finishUndo(live, now)
+	res.Ops = append(res.Ops, ran...)
+	if err != nil {
+		return res, errors.Join(err, e.Store.writeOrganize(*l, now))
+	}
+	res.Ops = append(res.Ops, TopicOpResult{Topic: b.Edits[0].Topic, Op: kind, Outcome: kbwire.TopicOpUndone})
 	return res, e.Store.writeOrganize(*l, now)
 }
 
-func transferSkipped(slug, why string) TopicOpResult {
-	return TopicOpResult{Topic: slug, Op: transferKind, Outcome: kbwire.TopicOpSkipped, Reason: kbwire.TopicOpChanged, Detail: why}
+func transferSkipped(kind TopicOpKind, slug, why string) TopicOpResult {
+	return TopicOpResult{Topic: slug, Op: kind, Outcome: kbwire.TopicOpSkipped, Reason: kbwire.TopicOpChanged, Detail: why}
 }
-
-const transferKind = kbwire.TopicOpMergeInto
 
 // confirmMerge applies a pending merge proposal as the user confirmed it. New points or candidates in either topic
 // while it waited move along; what must still hold is that both are the same topics with the same parent and holder,
@@ -961,7 +1100,7 @@ const transferKind = kbwire.TopicOpMergeInto
 func (e *Engine) confirmMerge(l *organizeLog, b *organizeBatch, now time.Time) (TopicOrganizeResult, error) {
 	m := b.merge()
 	s := e.Store
-	r := TopicOrganizeResult{Batch: b.ID, Ops: []TopicOpResult{{Topic: m.Topic, Op: transferKind, Outcome: TopicOpApplied}}}
+	r := TopicOrganizeResult{Batch: b.ID, Ops: []TopicOpResult{{Topic: m.Topic, Op: kbwire.TopicOpMergeInto, Outcome: TopicOpApplied}}}
 	if err := l.waits(m.Topic, m.MergeInto); err != nil {
 		return r, err
 	}
@@ -985,7 +1124,7 @@ func (e *Engine) confirmMerge(l *organizeLog, b *organizeBatch, now time.Time) (
 		return stale()
 	}
 	all := s.Topics()
-	p := buildMergePlan(src, dst, all, now)
+	p := buildMergePlan(src, dst, all)
 	b.Applier = UserWriter
 	return r, e.commitTransfer(l, b, p, now)
 }

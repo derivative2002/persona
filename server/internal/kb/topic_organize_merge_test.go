@@ -439,3 +439,78 @@ func TestMergeUndoNothingRestorableStaysApplied(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// stopAfter runs f and stops it, as a killed process would, right after topic slug was written: the change hook is
+// called there.
+func stopTransferAfter(t *testing.T, e *Engine, slug string, f func()) {
+	t.Helper()
+	e.Changed = func(c Change) {
+		if c.Kind == KindTopic && c.ID == slug {
+			panic("stopped")
+		}
+	}
+	e.ObserveChanges()
+	stopped := false
+	func() {
+		defer func() { stopped = recover() != nil }()
+		f()
+	}()
+	e.Changed = func(Change) {}
+	e.ObserveChanges()
+	if !stopped {
+		t.Fatal("control failed: it did not stop there")
+	}
+}
+
+func topicPointCount(e *Engine, slugs ...string) int {
+	n := 0
+	for _, slug := range slugs {
+		n += len(e.Store.TopicPoints(slug))
+	}
+	return n
+}
+
+// An undo of a merge stopped between its two writes leaves no point in neither topic: the recorded undo plan is
+// settled by the next call, which writes the source first and takes the points out of the destination after.
+func TestMergeUndoStoppedHalfway(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	n0 := topicPointCount(e, "beds", "compost")
+	stopTransferAfter(t, e, "compost", func() { e.UndoTopicBatch("compost", id, UserWriter, organizeNow) })
+	r, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := topicPointCount(e, "beds", "compost"); n != n0 || len(e.Store.TopicPoints("beds")) != 6 {
+		t.Fatalf("points after undo: %d (want %d)", n, n0)
+	}
+	if r.Ops[len(r.Ops)-1].Outcome != TopicOpUndone {
+		t.Fatalf("answer: %+v", r.Ops)
+	}
+	l, _ := e.readOrganizeLog()
+	if l.find(id).State != kbwire.TopicBatchUndone {
+		t.Fatalf("state %s", l.find(id).State)
+	}
+}
+
+// A merge stopped after writing the destination, then a moved point reworded before it is finished: finishing does
+// not add the old text again. Reserved destination ids tell a written-then-edited point from one that took the id.
+func TestStoppedMergeThenPointReworded(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	n0 := topicPointCount(e, "beds", "compost")
+	stopTransferAfter(t, e, "compost", func() { e.ConfirmTopicBatch("beds", id, organizeNow) })
+	d, _ := e.Store.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	f.Points[len(f.Points)-1].Text += " (confirmed again)"
+	putTopic(t, e, d, f)
+	if _, err := e.ConfirmTopicBatch("compost", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	if n := topicPointCount(e, "beds", "compost"); n != n0 {
+		t.Errorf("%d points became %d: the reworded point is there twice", n0, n)
+	}
+}

@@ -59,6 +59,10 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 			}
 		}
 		return done(res, nil, false)
+	case b.State == kbwire.TopicBatchUndone && b.merge() != nil:
+		// An undo already finished (possibly by this call settling a stop): say so, with its own operation kind.
+		res := TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{{Topic: b.Edits[0].Topic, Op: kbwire.TopicOpMergeInto, Outcome: kbwire.TopicOpUndone, Detail: "undone already"}}}
+		return done(res, nil, false)
 	case b.State != kbwire.TopicBatchPending:
 		return done(TopicOrganizeResult{}, fmt.Errorf("%w: batch %s is %s, not pending", ErrInvalidOrganize, id, b.State), false)
 	case b.merge() != nil:
