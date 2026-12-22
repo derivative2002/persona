@@ -1285,7 +1285,7 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
 | `move_points` | `[{ids, to}]`: points filed under a subtopic that exists or a new one; `to: []` is the topic itself |
 | `rename_path` | `[{path, name}]`: a subtopic's last level renamed; what is under it moves along (onto a sibling's name, the two join) |
 | `fold_path` | `[{path}]`: a subtopic folded into the level above |
-| `merge_into` | A whole-topic merge, in a call of its own: only ever proposed (below) |
+| `merge_into` | A whole-topic merge, in a call of its own: proposed for user confirmation (below) |
 
 - **Each edit is checked on its own** and a failing one is dropped with its reason, the others applied: ids the topic
   does not hold (`point_not_found`, naming them: one unknown id refuses the whole move), a path with no point at or
@@ -1365,12 +1365,14 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
     already confirmed answers as the first time did.
 
   Rejecting keeps it, `rejected`. A pending batch whose topics have all been removed turns `stale`.
-- **Merges are only proposed**: an extension's `merge_into` on a topic (with `expected_fingerprint`, and only `why`
+- **Merges require confirmation**: an extension's `merge_into` on a topic (with `expected_fingerprint`, and only `why`
   and `dry_run` besides) becomes a pending batch of its own (`proposed`, its id in the detail, flagged when either side
   has confirmed facts or held fields or the reason doubts itself). It is refused past 300 points together
   (`too_many_points`: set a parent instead), and when the same merge waits already or the user rejected it
-  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Applying a merge is not
-  available yet: the user can reject one or leave it. A proposal one side of which is removed turns `stale`.
+  (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Only the user can confirm. Both topic fingerprints must still match; older proposals without
+  both checks turn stale. Points, candidates, child topics, aliases, links and confirmed facts move together.
+  Colliding point ids are remapped in the private batch journal. Undo from the destination within the usual
+  retention window; changed imports stay there and are reported. A proposal one side of which is removed turns `stale`.
 - **Reading back**: `kb.get` on a topic gives `organizing`, the pending, applying, stale and rejected batches that name
   it (merge proposals into it among them), so a pass puts what waits and what the user turned down into its next prompt. `GET /api/v1/kb-organizing` lists
   every batch kept, newest first.

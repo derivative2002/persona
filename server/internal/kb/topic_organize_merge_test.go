@@ -27,7 +27,7 @@ func propose(t *testing.T, e *Engine, slug, into string, o TopicOrganize, writer
 
 // A whole-topic merge is proposed, never applied, and waits as a pending batch; the same merge again is told it
 // waits; a merge past a topic's 300 points is refused with the way to do it instead; a rejected proposal is not
-// proposed again; confirming one is not available yet.
+// proposed again upon retry.
 func TestTopicOrganizeMergeIsOnlyProposed(t *testing.T) {
 	e := organizeFixture(t)
 	res := propose(t, e, "compost", "beds", TopicOrganize{Why: "the same area"}, ExtensionWriter("curator"))
@@ -39,9 +39,6 @@ func TestTopicOrganizeMergeIsOnlyProposed(t *testing.T) {
 	}
 	if b := e.TopicBatches("beds"); len(b) != 1 || b[0].State != "pending" || b[0].Edits[0].MergeInto != "beds" {
 		t.Fatalf("beds's pending batches: %+v", b)
-	}
-	if _, err := e.ConfirmTopicBatch("beds", res.Batch, organizeNow); err == nil || !strings.Contains(err.Error(), "not available yet") {
-		t.Errorf("a merge proposal was confirmed: %v", err)
 	}
 	// A dry run answers without keeping anything.
 	dry := propose(t, e, "compost", "garden", TopicOrganize{DryRun: true}, ExtensionWriter("curator"))
@@ -177,5 +174,100 @@ func TestTopicOrganizeMergeWaitsForAStoppedWrite(t *testing.T) {
 	}
 	if res := propose(t, e, "compost", "garden", TopicOrganize{DryRun: true}, ExtensionWriter("curator")); res.Ops[0].Outcome != TopicOpProposed {
 		t.Errorf("a merge of another topic: %+v", res)
+	}
+}
+
+func TestConfirmAndUndoMerge(t *testing.T) {
+	e := organizeFixture(t)
+	s := e.Store
+	putTopic(t, e, &Topic{Slug: "pot", Name: "Pot", Parent: "beds"}, topicFile{})
+	putTopic(t, e, &Topic{Slug: "compost", Name: "Compost"}, topicFile{Points: []TopicPoint{{ID: "p1", Text: "existing"}}})
+	beds, _ := s.Topic("beds")
+	beds.Aliases = []string{"Plots"}
+	f := topicFileOf(t, e, "beds")
+	f.Pending = []TopicPoint{{Text: "waiting"}}
+	f.Points[0].Sources = []TopicSource{{Kind: KindChat, ID: "chat"}, {Kind: KindProject, ID: "project"}}
+	putTopic(t, e, beds, f)
+	for slug, fact := range map[string]string{"beds": "fact", "compost": "original"} {
+		if _, err := e.ApplyUser(KindTopic, slug, UserUpdate{Pinned: &fact}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := fingerprintNow(t, e, "beds")
+	dst := fingerprintNow(t, e, "compost")
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, ok := s.Topic("beds"); !ok {
+		t.Fatal("applied before confirmation")
+	}
+	if r, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil || r.Stale {
+		t.Fatal(r, err)
+	}
+	d, _ := s.Topic("compost")
+	c, _ := s.Topic("pot")
+	_, exists := s.Topic("beds")
+	if exists || d.Points != 7 || d.Waiting != 1 || len(d.Chats) != 1 || len(d.Projects) != 1 || d.Pinned != "original\nfact" || c.Parent != "compost" || !slices.Contains(d.Aliases, "Plots") || s.findTopic("Beds", s.Topics()) == nil || s.findTopic("Beds", s.Topics()).Slug != "compost" {
+		t.Fatal(d, c)
+	}
+	if _, err := e.UndoTopicBatch("compost", id, PipelineWriter, organizeNow); err == nil {
+		t.Fatal("pipeline undid user merge")
+	}
+	if _, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow.Add(organizeKeepFor)); err != nil {
+		t.Fatal(err)
+	}
+	c, _ = s.Topic("pot")
+	if c.Parent != "beds" || before != fingerprintNow(t, e, "beds") || dst != fingerprintNow(t, e, "compost") {
+		t.Fatal("not restored")
+	}
+}
+func TestChangedMergeTarget(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	putTopic(t, e, &Topic{Slug: "compost", Name: "Different"}, topicFile{})
+	if r, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil || !r.Stale {
+		t.Fatal(r, err)
+	}
+}
+
+func TestMergeReplayAndSelectiveUndo(t *testing.T) {
+	e := organizeFixture(t)
+	s := e.Store
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	src, err := s.transferImage("beds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	l, err := e.readOrganizeLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := l.find(id)
+	// Simulate stopping after writing the destination but before removing the source.
+	b.State = kbwire.TopicBatchApplying
+	b.Inflight = &organizeInflight{Resume: kbwire.TopicBatchPending}
+	if err := s.writeOrganize(l, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(s.entityPath(KindTopic, "beds"), src.Meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(s.path(KindTopic, "beds", topicPointsFile), src.File); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ConfirmTopicBatch("compost", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := s.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	if d.Points != 6 {
+		t.Fatal(d.Points)
+	}
+	f.Points[0].Text = "Changed"
+	putTopic(t, e, d, f)
+	r, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow)
+	if err != nil || len(r.Ops) != 2 || r.Ops[0].Outcome != kbwire.TopicOpSkipped || len(s.TopicPoints("beds")) != 5 || s.TopicPoints("compost")[0].Text != "Changed" {
+		t.Fatal(r, err)
 	}
 }

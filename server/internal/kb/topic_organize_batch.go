@@ -23,7 +23,6 @@ import (
 // When either fails, nothing is written and the batch turns stale, the answer naming the topics and edits that
 // stopped it; the pass proposes again from what is there now. Confirming a batch the user confirmed already answers
 // as the first time did, with nothing written (a confirmation a stop left is finished first: topic_organize_log.go).
-// A merge proposal cannot be confirmed yet (topic_organize_merge.go).
 func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) (TopicOrganizeResult, error) {
 	if e.Store.ReadOnly() {
 		return TopicOrganizeResult{}, ErrReadOnly
@@ -63,7 +62,7 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 	case b.State != kbwire.TopicBatchPending:
 		return done(TopicOrganizeResult{}, fmt.Errorf("%w: batch %s is %s, not pending", ErrInvalidOrganize, id, b.State), false)
 	case b.merge() != nil:
-		return done(TopicOrganizeResult{}, fmt.Errorf("%w: merging topics is not available yet; reject the proposal or leave it", ErrInvalidOrganize), false)
+		return e.confirmMerge(&l, b, now)
 	}
 	if err := l.waits(b.topics()...); err != nil {
 		return done(TopicOrganizeResult{}, err, false)
@@ -311,6 +310,9 @@ func (e *Engine) UndoTopicBatch(slug string, id TopicBatchID, by string, now tim
 		return TopicOrganizeResult{}, err
 	}
 	res := TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{}}
+	if b.Transfer != nil {
+		return e.undoTransfer(&l, b, now)
+	}
 	for i := len(b.Undo) - 1; i >= 0; i-- {
 		ops, err := e.putBack(b.Undo[i], i, now)
 		res.Ops = append(res.Ops, ops...)
