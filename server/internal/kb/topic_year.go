@@ -2,6 +2,7 @@ package kb
 
 import (
 	"os"
+	"strings"
 	"time"
 )
 
@@ -81,6 +82,9 @@ func (s *Store) correctedPointDay(src TopicSource, today string) string {
 		}
 		info, err := os.Stat(file(d))
 		if err == nil && info.Mode().IsRegular() {
+			if !s.chatArchivePrecedes(src.ID, d) {
+				return ""
+			}
 			return d
 		}
 		if !os.IsNotExist(err) {
@@ -88,4 +92,25 @@ func (s *Store) correctedPointDay(src TopicSource, today string) string {
 		}
 	}
 	return ""
+}
+
+// chatArchivePrecedes reports positive evidence that the chat has no archive from before the corrected day's year:
+// any day file dated in an earlier year means the chat was already archived then, so the claimed older date may be a
+// genuine old point whose own day file was pruned past the text retention. Without such a trace the missing day is
+// taken as the year having been written early.
+func (s *Store) chatArchivePrecedes(id, day string) bool {
+	entries, err := os.ReadDir(s.path(KindChat, id, "messages"))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() || !strings.HasSuffix(name, ".md") {
+			continue
+		}
+		if d, ok := strings.CutSuffix(name, ".md"); ok && len(d) == len(time.DateOnly) && d[:4] < day[:4] {
+			return false
+		}
+	}
+	return true
 }
