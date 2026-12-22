@@ -1272,6 +1272,8 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
   column where there is room; `docs/design/DESIGN_SYSTEM.md` "Knowledge map outline"). The Android app shows them too (#7678: Knowledge › Topics, a topic's points by subtopic, a point in a sheet, and the map as an outline; `docs/android/android.md` "Inbox AI drafting and handoff; knowledge base categories, entries and tagging"), without the web's graph canvas.
 - **Deleting a source** removes the points that came only from it ("Deleting a connector's saved knowledge" above).
 
+Before the first candidate merge per engine, `RepairPointYears` checks older confirmation dates against chat archive filenames. Only a matching source day absent on disk with the same calendar day one or two years later (through today) qualifies. Preview with `preview=true`. To reverse a correction, use the topic’s `.year-repair.json` point id and source index and restore both dates from `Before` only if both still match `After`.
+
 ### Organizing topics
 
 An organizing pass (the built-in pipeline, or an extension with `kb.write` over `kb.update`) changes the topics' tree and a
