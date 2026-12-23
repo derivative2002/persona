@@ -1377,11 +1377,12 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   planned id in it is the moved point's own (edited since or not); when none is there, a point holding a planned id
   is another one, and the moved point is added under a free id instead (a copy more rather than one lost). The
   private batch journal keeps only what moved, and forgetting a chat or a project scrubs its words from the journal
-  and any undo plan. A stop between writes leaves the batch applying; the daily merge and forgetting settle a
-  stopped transfer or undo first (finishing it) before they change any topic, and leave the topics of one they
-  cannot settle yet alone; an ordinary path or parent batch is settled as before, by the next organizing call. A
-  daily merge already waiting for the model checks again before it writes. A settled write also repairs a topic
-  whose summary or metadata lag behind its points file. Undo from the destination within the usual retention window records its plan as applying
+  and any undo plan. A stop between writes leaves the batch applying. The daily merge settles a stopped transfer or
+  undo first (finishing it) before it changes any topic, and leaves the topics of one it cannot settle yet alone;
+  forgetting also settles it first, but even when it cannot settle it the forgotten source is removed all the same
+  and the journal's matching words are scrubbed (privacy comes first). An ordinary path or parent batch is settled
+  as before, by the next organizing call. A daily merge already waiting for the model checks again before it
+  writes. A settled write also repairs a topic whose summary or metadata lag behind its points file. Undo from the destination within the usual retention window records its plan as applying
   before writing, puts back the unchanged moved items (the source first, the destination after, so a stop between is
   finished by the next call, and a stopped undo is finished as an undo, not redone as a merge) and reports those
   changed or added since; a merge that can restore nothing stays applied. A proposal one side of which is removed
