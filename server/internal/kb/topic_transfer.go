@@ -143,9 +143,16 @@ func nextPointNumber(f topicFile) int {
 }
 
 // writeImage writes a topic image straight: its points file, its summary and its metadata. Callers hold topicMu.
+// A sensitive category decides who may read the topic, so when this write adds one it is written to the metadata
+// first: a stop between the files then never leaves points a reader without the category could see.
 func (s *Store) writeImage(slug string, t *Topic, f topicFile, now time.Time) error {
 	if f.Points == nil {
 		f.Points = []TopicPoint{}
+	}
+	if s.addsSensitiveCategories(slug, t) {
+		if err := writeJSON(s.entityPath(KindTopic, slug), t); err != nil {
+			return err
+		}
 	}
 	if err := writeJSON(s.path(KindTopic, slug, topicPointsFile), f); err != nil {
 		return err
@@ -154,6 +161,26 @@ func (s *Store) writeImage(slug string, t *Topic, f topicFile, now time.Time) er
 		return err
 	}
 	return writeJSON(s.entityPath(KindTopic, slug), t)
+}
+
+// addsSensitiveCategories reports whether the metadata on disk lacks a sensitive category t carries.
+func (s *Store) addsSensitiveCategories(slug string, t *Topic) bool {
+	want := normalizeSensitiveCategories(t.SensitiveCategories)
+	if len(want) == 0 {
+		return false
+	}
+	var cur Topic
+	ok, err := readJSON(s.entityPath(KindTopic, slug), &cur)
+	if !ok || err != nil {
+		return true
+	}
+	have := normalizeSensitiveCategories(cur.SensitiveCategories)
+	for _, c := range want {
+		if !slices.Contains(have, c) {
+			return true
+		}
+	}
+	return false
 }
 
 // imageOutOfDate reports whether a topic's summary file or metadata no longer matches its points file: a previous
@@ -1113,7 +1140,9 @@ func (e *Engine) runUndoPlan(u *topicUndoPlan, now time.Time) (restored int, ops
 }
 
 // revertMergeMeta takes back the merge's metadata additions from the destination, only the values the merge added and
-// only when they are still there; later edits stay. It reports whether anything changed.
+// only when they are still there; later edits stay. Sensitive categories are not taken back: like the rest of the
+// store, they are add-only across merges and an undo leaves them (dedupe.go), because points left in the destination
+// and categories found there since still need them. It reports whether anything changed.
 func revertMergeMeta(u *topicUndoPlan, dst *Topic, ops *[]TopicOpResult) bool {
 	changed := false
 	for _, a := range u.AddedAliases {
@@ -1129,13 +1158,6 @@ func revertMergeMeta(u *topicUndoPlan, dst *Topic, ops *[]TopicOpResult) bool {
 			dst.Pinned = ""
 		}
 		changed = true
-	}
-	if len(u.AddedCategories) > 0 {
-		kept := slices.DeleteFunc(slices.Clone(dst.SensitiveCategories), func(c string) bool { return slices.Contains(u.AddedCategories, c) })
-		if len(kept) != len(dst.SensitiveCategories) {
-			dst.SensitiveCategories = kept
-			changed = true
-		}
 	}
 	if u.ParentAfter != u.ParentBefore && dst.Parent == u.ParentAfter {
 		dst.Parent = u.ParentBefore

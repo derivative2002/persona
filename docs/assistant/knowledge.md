@@ -1372,7 +1372,11 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Only the user can confirm. Confirming checks that both are still the same topics with the same parent and holder and
   that together they stay within 300 points; points, candidates or links arriving while it waited move along (older
   proposals without both checks turn stale). Points, candidates, child topics, aliases, links and confirmed facts
-  move together. Colliding point ids get fresh ids in order from the destination's Next. The destination's points
+  move together. Sensitive categories (what decides who may read the topic) are add-only: the merge adds the
+  source's categories to the destination, and an undo does not take them back, because points left in the
+  destination and categories found there since still need them. A write that adds a category writes the topic's
+  metadata first, before its points, so a stop between the files never leaves points a reader without the category
+  could see. Colliding point ids get fresh ids in order from the destination's Next. The destination's points
   file is written whole, so a moved point found there unchanged means the destination was written already and every
   planned id in it is the moved point's own (edited since or not); when none is there, a point holding a planned id
   is another one, and the moved point is added under a free id instead (a copy more rather than one lost). The
@@ -1385,8 +1389,9 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   writes. A settled write also repairs a topic whose summary or metadata lag behind its points file. Undo from the destination within the usual retention window records its plan as applying
   before writing, puts back the unchanged moved items (the source first, the destination after, so a stop between is
   finished by the next call, and a stopped undo is finished as an undo, not redone as a merge) and reports those
-  changed or added since; a merge that can restore nothing stays applied. A proposal one side of which is removed
-  turns `stale`.
+  changed or added since; a merge that can restore nothing stays applied. Aliases, confirmed facts and the parent
+  the merge added are taken back when still as the merge left them; sensitive categories are not. A proposal one
+  side of which is removed turns `stale`.
 - **Reading back**: `kb.get` on a topic gives `organizing`, the pending, applying, stale and rejected batches that name
   it (merge proposals into it among them), so a pass puts what waits and what the user turned down into its next prompt. `GET /api/v1/kb-organizing` lists
   every batch kept, newest first.
