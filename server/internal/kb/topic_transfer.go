@@ -912,10 +912,10 @@ type topicUndoPlan struct {
 }
 
 // isTransferBatch: b is a transfer batch (a merge or a cross-topic move).
-func (b *organizeBatch) isTransferBatch() bool { return b.merge() != nil }
+func (b *organizeBatch) isTransferBatch() bool { return b.merge() != nil || b.moveAcrossEdit() != nil }
 
 // transferUndoneKind is the operation kind an undone transfer batch reports.
-func (b *organizeBatch) transferUndoneKind() TopicOpKind { return kbwire.TopicOpMergeInto }
+func (b *organizeBatch) transferUndoneKind() TopicOpKind { return b.transferOpKind() }
 
 func (u *topicUndoPlan) opKind() TopicOpKind { return opKindOf(u.Kind) }
 

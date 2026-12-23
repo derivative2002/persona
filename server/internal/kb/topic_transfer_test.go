@@ -245,3 +245,40 @@ func TestMoveAcrossUndoSourceUnreadable(t *testing.T) {
 		t.Fatalf("after undo: beds %d, compost %d", len(e.Store.TopicPoints("beds")), len(e.Store.TopicPoints("compost")))
 	}
 }
+
+// Undoing a cross-topic move twice answers "undone already" under its own operation kind, whether the first undo
+// finished or was stopped halfway and this call settled it.
+func TestMoveAcrossUndoAgain(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		name := map[bool]string{false: "after a finished undo", true: "after a stopped undo"}[stopped]
+		t.Run(name, func(t *testing.T) {
+			e := organizeFixture(t)
+			r, err := e.OrganizeTopic("beds", TopicOrganize{ExpectedFingerprint: fingerprintNow(t, e, "beds"), MoveAcross: &kbwire.TopicMoveAcross{
+				Target: "compost", ExpectedTargetFingerprint: fingerprintNow(t, e, "compost"), IDs: []TopicPointID{"p2", "p5"}, To: []string{"New"}}}, PipelineWriter, false, organizeNow)
+			if err != nil || r.Batch == "" {
+				t.Fatal("setting up: ", r, err)
+			}
+			if stopped {
+				dir := e.Store.path(KindTopic, "compost")
+				if err := os.Chmod(dir, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.UndoTopicBatch("beds", r.Batch, UserWriter, organizeNow); err == nil {
+					t.Fatal("control failed: the undo should have failed")
+				}
+				if err := os.Chmod(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := e.UndoTopicBatch("beds", r.Batch, UserWriter, organizeNow); err != nil {
+				t.Fatal(err)
+			}
+			res, err := e.UndoTopicBatch("beds", r.Batch, UserWriter, organizeNow)
+			if err != nil {
+				t.Fatalf("undoing again: %v", err)
+			}
+			if len(res.Ops) != 1 || res.Ops[0].Outcome != kbwire.TopicOpUndone || res.Ops[0].Op != kbwire.TopicOpMoveAcross {
+				t.Fatalf("undoing again answers %+v, want one undone move_across", res.Ops)
+			}
+		})
+	}
+}
