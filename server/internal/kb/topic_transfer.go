@@ -452,6 +452,18 @@ func buildMovePlan(src, dst topicImage, ids []TopicPointID, path []string) (*top
 	}
 	p := &topicTransfer{Kind: transferMove, Source: src.Meta.Slug, Target: dst.Meta.Slug,
 		SourceCreated: src.Meta.Created.UTC(), TargetCreated: dst.Meta.Created.UTC()}
+	// The destination carries the source's sensitive categories while it holds the moved points, as a merge does:
+	// who may read the destination must cover what it now holds.
+	had := map[string]bool{}
+	for _, c := range dst.Meta.SensitiveCategories {
+		had[c] = true
+	}
+	for _, c := range mergeSensitiveCategories(dst.Meta.SensitiveCategories, src.Meta.SensitiveCategories) {
+		if !had[c] {
+			had[c] = true
+			p.AddedCategories = append(p.AddedCategories, c)
+		}
+	}
 	used := map[string]bool{}
 	next := nextPointNumber(dst.File)
 	for _, pt := range dst.File.Points {
@@ -580,12 +592,16 @@ func (e *Engine) writeTargetAdds(p *topicTransfer, now time.Time) (bool, error) 
 				changed = true
 			}
 		}
-		for _, c := range p.AddedCategories {
-			if !slices.Contains(dst.SensitiveCategories, c) {
-				dst.SensitiveCategories = mergeSensitiveCategories(dst.SensitiveCategories, []string{c})
-				changed = true
-			}
+	}
+	// Sensitive categories are add-only for every transfer: the destination carries the source's categories while
+	// it holds moved points, and an undo does not take them back (as the rest of the store treats them).
+	for _, c := range p.AddedCategories {
+		if !slices.Contains(dst.SensitiveCategories, c) {
+			dst.SensitiveCategories = mergeSensitiveCategories(dst.SensitiveCategories, []string{c})
+			changed = true
 		}
+	}
+	if p.Kind == transferMerge {
 		if p.ParentAfter != p.ParentBefore && dst.Parent == p.ParentBefore {
 			dst.Parent = p.ParentAfter
 			changed = true

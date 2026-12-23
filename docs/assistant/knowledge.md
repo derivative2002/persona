@@ -1283,7 +1283,7 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
 | `new_group` | `{name, note}`: the topic `id`, which is not there yet, made as a group: a topic with a name and one line and no points of its own, for other topics to sit under (below) |
 | `parent` | The topic to sit under, by slug (or name); `""` is the top level |
 | `move_points` | `[{ids, to}]`: points filed under a subtopic that exists or a new one; `to: []` is the topic itself |
-| `move_across` | `{target, expected_target_fingerprint, ids, to}`: selected points moved to another topic, under `to` there (empty is the target itself); a call of its own |
+| `move_across` | `{target, expected_target_fingerprint, ids, to}`: selected points moved to another topic, under `to` there (empty is the target itself); a call of its own; the destination carries the source's sensitive categories |
 | `rename_path` | `[{path, name}]`: a subtopic's last level renamed; what is under it moves along (onto a sibling's name, the two join) |
 | `fold_path` | `[{path}]`: a subtopic folded into the level above |
 | `merge_into` | A whole-topic merge, in a call of its own: proposed for user confirmation (below) |
@@ -1373,9 +1373,9 @@ and carries its edits, without the topic's own fields (name, note, aliases, tags
   (`rejected`): a rejection is remembered apart from the batches, so it outlives them. Only the user can confirm. Confirming checks that both are still the same topics with the same parent and holder and
   that together they stay within 300 points; points, candidates or links arriving while it waited move along (older
   proposals without both checks turn stale). Points, candidates, child topics, aliases, links and confirmed facts
-  move together. Sensitive categories (what decides who may read the topic) are add-only: the merge adds the
-  source's categories to the destination, and an undo does not take them back, because points left in the
-  destination and categories found there since still need them. A write that adds a category writes the topic's
+  move together. Sensitive categories (what decides who may read the topic) are add-only: a merge or a cross-topic
+  move adds the source's categories to the destination, and an undo does not take them back, because points left in
+  the destination and categories found there since still need them. A write that adds a category writes the topic's
   metadata first, before its points, so a stop between the files never leaves points a reader without the category
   could see. Colliding point ids get fresh ids in order from the destination's Next. The destination's points
   file is written whole, so a moved point found there unchanged means the destination was written already and every
