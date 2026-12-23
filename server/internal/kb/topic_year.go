@@ -1,9 +1,16 @@
 package kb
 
 import (
+	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 )
+
+// yearRepairedFile marks the one-time point year repair done for a store. Its name starts with a dot, so it is not
+// read as a topic.
+const yearRepairedFile = ".year-repaired"
 
 // PointYearChange identifies both dates to put back without retaining a copy of the knowledge.
 type PointYearChange struct {
@@ -15,10 +22,19 @@ type PointYearChange struct {
 // agree, whose day has no chat archive file while the same calendar day one or two years later does (not after
 // today), and whose chat was created after the claimed day with no imported history. A point confirmed again on
 // another day is not backdated to match an older source. Preview never writes a journal.
+//
+// It is a one-time clean-up of a store: after it finishes without error, a marker in the topics' directory says so and
+// later calls change nothing, so a genuinely old point that later comes to look like a wrong one is left alone.
 func (e *Engine) RepairPointYears(now time.Time, preview bool) ([]PointYearChange, error) {
 	s := e.Store
 	if !preview && s.ReadOnly() {
 		return nil, ErrReadOnly
+	}
+	marker := filepath.Join(s.Dir, KindTopic, yearRepairedFile)
+	if !preview {
+		if _, err := os.Lstat(marker); err == nil || !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil // repaired already, or the marker cannot be read now
+		}
 	}
 	today := now.In(s.Zone()).Format(time.DateOnly)
 	s.applyMu.Lock()
@@ -63,6 +79,11 @@ func (e *Engine) RepairPointYears(now time.Time, preview bool) ([]PointYearChang
 			return changes, err
 		}
 		e.index(KindTopic, t.Slug, t.Name, t.Tagging, t.Note, t.Updated)
+	}
+	if !preview {
+		if err := writeJSON(marker, map[string]any{"done": now.UTC(), "corrected": len(changes)}); err != nil {
+			return changes, err
+		}
 	}
 	return changes, nil
 }
