@@ -1,6 +1,8 @@
 package kb
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -471,7 +473,8 @@ func topicPointCount(e *Engine, slugs ...string) int {
 }
 
 // An undo of a merge stopped between its two writes leaves no point in neither topic: the recorded undo plan is
-// settled by the next call, which writes the source first and takes the points out of the destination after.
+// settled by the next call on another topic, which writes the source first and takes the points out of the
+// destination after.
 func TestMergeUndoStoppedHalfway(t *testing.T) {
 	e := organizeFixture(t)
 	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
@@ -480,15 +483,9 @@ func TestMergeUndoStoppedHalfway(t *testing.T) {
 	}
 	n0 := topicPointCount(e, "beds", "compost")
 	stopTransferAfter(t, e, "compost", func() { e.UndoTopicBatch("compost", id, UserWriter, organizeNow) })
-	r, err := e.UndoTopicBatch("compost", id, UserWriter, organizeNow)
-	if err != nil {
-		t.Fatal(err)
-	}
+	organize(t, e, "garden", TopicOrganize{DryRun: true, TopicEdits: TopicEdits{Parent: strPtr("")}}, PipelineWriter, false)
 	if n := topicPointCount(e, "beds", "compost"); n != n0 || len(e.Store.TopicPoints("beds")) != 6 {
 		t.Fatalf("points after undo: %d (want %d)", n, n0)
-	}
-	if r.Ops[len(r.Ops)-1].Outcome != TopicOpUndone {
-		t.Fatalf("answer: %+v", r.Ops)
 	}
 	l, _ := e.readOrganizeLog()
 	if l.find(id).State != kbwire.TopicBatchUndone {
@@ -497,7 +494,8 @@ func TestMergeUndoStoppedHalfway(t *testing.T) {
 }
 
 // A merge stopped after writing the destination, then a moved point reworded before it is finished: finishing does
-// not add the old text again. Reserved destination ids tell a written-then-edited point from one that took the id.
+// not add the old text again. The reworded point keeps its id, kind, date and sources, which is what tells it from
+// another point that took the id.
 func TestStoppedMergeThenPointReworded(t *testing.T) {
 	e := organizeFixture(t)
 	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
@@ -512,5 +510,185 @@ func TestStoppedMergeThenPointReworded(t *testing.T) {
 	}
 	if n := topicPointCount(e, "beds", "compost"); n != n0 {
 		t.Errorf("%d points became %d: the reworded point is there twice", n0, n)
+	}
+}
+
+// An undo stopped halfway is settled by the next organizing call on another topic, not only by undoing again: the
+// recorded undo plan is run first, the batch is undone and the content is back where it was.
+func TestMergeUndoStoppedSettledByOtherCall(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	n0 := topicPointCount(e, "beds", "compost")
+	stopTransferAfter(t, e, "beds", func() { e.UndoTopicBatch("compost", id, UserWriter, organizeNow) })
+	// Another topic's organizing call settles it.
+	organize(t, e, "garden", TopicOrganize{DryRun: true, TopicEdits: TopicEdits{Parent: strPtr("")}}, PipelineWriter, false)
+	l, _ := e.readOrganizeLog()
+	if l.find(id).State != kbwire.TopicBatchUndone {
+		t.Fatalf("state %s, want undone", l.find(id).State)
+	}
+	if n := topicPointCount(e, "beds", "compost"); len(e.Store.TopicPoints("beds")) != 6 || n != n0 {
+		t.Fatalf("content not back: beds %d, total %d (want 6, %d)", len(e.Store.TopicPoints("beds")), n, n0)
+	}
+	if _, ok := e.Store.Topic("beds"); !ok {
+		t.Fatal("the source topic is not back")
+	}
+}
+
+// Forgetting a chat while an undo is stopped halfway takes its words out of the recorded undo plan too, and the
+// plan then settles without bringing them back.
+func TestMergeUndoPlanScrubbedOnForget(t *testing.T) {
+	e := organizeFixture(t)
+	b, _ := e.Store.Topic("beds")
+	f := topicFileOf(t, e, "beds")
+	f.Points[0].Text = "SECRET-WORDS"
+	f.Points[0].Sources = []TopicSource{{Kind: KindChat, ID: "source-x", Day: "2026-01-02"}}
+	putTopic(t, e, b, f)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err != nil {
+		t.Fatal(err)
+	}
+	stopTransferAfter(t, e, "beds", func() { e.UndoTopicBatch("compost", id, UserWriter, organizeNow) })
+	if _, err := e.forgetTopicSources([]string{"source-x"}, nil, func(string, []string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(e.Store.path(KindTopic, ".organize.json"))
+	if strings.Contains(string(raw), "SECRET-") {
+		t.Fatal("forgotten words left in the undo plan")
+	}
+	organize(t, e, "garden", TopicOrganize{DryRun: true, TopicEdits: TopicEdits{Parent: strPtr("")}}, PipelineWriter, false)
+	for _, p := range e.Store.TopicPoints("beds") {
+		if strings.Contains(p.Text, "SECRET-") {
+			t.Fatal("settling the undo brought forgotten words back")
+		}
+	}
+}
+
+// The daily merge settles a stopped merge before it changes a topic: the source is gone, every point is there once,
+// and the moved points take ids in order from the destination's Next (no wide reserved gap).
+func TestDailyMergeSettlesStoppedMergeFirst(t *testing.T) {
+	m := &scriptModel{replies: []string{`{"note":"","ops":[]}`}}
+	e := organizeFixture(t)
+	e.Model = m
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	stopTransferAfter(t, e, "compost", func() { e.ConfirmTopicBatch("beds", id, organizeNow) })
+	// The daily merge runs on both topics while the merge is still applying.
+	e.RefreshTopics(context.Background(), 10)
+	l, _ := e.readOrganizeLog()
+	if l.find(id).State != kbwire.TopicBatchApplied {
+		t.Fatalf("state %s, want applied", l.find(id).State)
+	}
+	if _, ok := e.Store.Topic("beds"); ok {
+		t.Fatal("the source is still there")
+	}
+	seen := map[string]bool{}
+	for _, p := range e.Store.TopicPoints("compost") {
+		if seen[p.ID] {
+			t.Fatalf("point id %s twice", p.ID)
+		}
+		seen[p.ID] = true
+		var n int
+		if _, err := fmt.Sscanf(p.ID, "p%d", &n); err == nil && n > 100 {
+			t.Fatalf("point id %s past the reserved gap", p.ID)
+		}
+	}
+	if n := len(e.Store.TopicPoints("compost")); n != 6 {
+		t.Fatalf("compost holds %d points, want 6", n)
+	}
+}
+
+// A point that takes a moved id in the destination before the moved point is written is not mistaken for it: no
+// moved point is there unchanged, so the destination was not written yet, and the moved point is added under a free
+// id. Nothing is lost.
+func TestStoppedMergeIdTakenByAnotherPoint(t *testing.T) {
+	e := organizeFixture(t)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	// The destination cannot be written while the user confirms: the merge stays applying, nothing written.
+	dir := e.Store.path(KindTopic, "compost")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err == nil {
+		t.Fatal("control failed: the confirmation should have failed")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Another point took the moved point's id in the destination.
+	d, _ := e.Store.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	f.Points = append(f.Points, TopicPoint{ID: "p1", Kind: "fact", Text: "another point took p1", When: "2026-02-09",
+		Sources: []TopicSource{{Kind: KindChat, ID: "chat-other", Day: "2026-02-09"}}})
+	f.Next = 2
+	putTopic(t, e, d, f)
+	organize(t, e, "garden", TopicOrganize{DryRun: true, TopicEdits: TopicEdits{Parent: strPtr("")}}, PipelineWriter, false)
+	texts := map[string]bool{}
+	for _, p := range e.Store.TopicPoints("compost") {
+		texts[p.Text] = true
+	}
+	for _, want := range []string{"Raised beds drain well", "another point took p1"} {
+		if !texts[want] {
+			t.Errorf("missing %q after settling", want)
+		}
+	}
+}
+
+// dailyMergeModel answers the daily merge with no edits; during runs once inside the call.
+type dailyMergeModel struct {
+	during func()
+	done   bool
+}
+
+func (m *dailyMergeModel) JSONMax(_ context.Context, _, _ string, _ int, out any) error {
+	if !m.done {
+		m.done = true
+		if f := m.during; f != nil {
+			f()
+		}
+	}
+	return json.Unmarshal([]byte(`{"note":"","ops":[]}`), out)
+}
+
+// A daily merge waiting for the model when the user confirms a merge into its topic: the confirmation is stopped
+// before writing the destination. When the model answers, the daily merge settles the stopped transfer first and
+// does not write the topic this round, so no new point takes a moved id and the merged topic is not left behind.
+func TestDailyMergeWaitingDoesNotWriteStoppedTransfer(t *testing.T) {
+	e := organizeFixture(t)
+	m := &dailyMergeModel{}
+	e.Model = m
+	d, _ := e.Store.Topic("compost")
+	f := topicFileOf(t, e, "compost")
+	f.Pending = []TopicPoint{{Kind: "fact", Text: "a new fact", When: "2026-02-01",
+		Sources: []TopicSource{{Kind: KindChat, ID: "chat-1", Day: "2026-02-01"}}}}
+	putTopic(t, e, d, f)
+	id := propose(t, e, "beds", "compost", TopicOrganize{}, PipelineWriter).Batch
+	dir := e.Store.path(KindTopic, "compost")
+	m.during = func() {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.ConfirmTopicBatch("beds", id, organizeNow); err == nil {
+			t.Fatal("control failed: the confirmation should have failed")
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.RefreshTopics(context.Background(), 10) // the merge answers: it settles first and does not write the topic
+	if n := len(topicFileOf(t, e, "compost").Pending); n != 1 {
+		t.Fatalf("the daily merge wrote the topic while a transfer was stopped: %d candidates left, want 1", n)
+	}
+	e.RefreshTopics(context.Background(), 10)
+	l, _ := e.readOrganizeLog()
+	if l.find(id).State != kbwire.TopicBatchApplied {
+		t.Fatalf("state %s, want applied", l.find(id).State)
+	}
+	if _, ok := e.Store.Topic("beds"); ok {
+		t.Fatal("the merged topic is still there")
+	}
+	if n := len(e.Store.TopicPoints("compost")); n != 6 {
+		t.Fatalf("compost holds %d points, want the 6 moved", n)
 	}
 }

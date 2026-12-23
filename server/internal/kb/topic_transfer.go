@@ -130,13 +130,8 @@ func freshPointID(next *int, used map[string]bool) string {
 	}
 }
 
-// transferIDBase is where ids fresh from a transfer start: past a wide gap above every id the destination's file
-// holds or will next hand out. Another writer allocating in order from the file's Next cannot reach that range before
-// the transfer writes, so a point found later at a transferred id is the transferred point (written, maybe edited
-// since), never a different point that took the id.
-const transferIDGap = 1000000
-
-func transferIDBase(f topicFile) int {
+// nextPointNumber is where a new id p<n> starts: past the file's Next and every id it holds.
+func nextPointNumber(f topicFile) int {
 	next := max(f.Next, 1)
 	for _, pt := range f.Points {
 		var n int
@@ -144,7 +139,7 @@ func transferIDBase(f topicFile) int {
 			next = max(next, n+1)
 		}
 	}
-	return next + transferIDGap
+	return next
 }
 
 // writeImage writes a topic image straight: its points file, its summary and its metadata. Callers hold topicMu.
@@ -159,6 +154,18 @@ func (s *Store) writeImage(slug string, t *Topic, f topicFile, now time.Time) er
 		return err
 	}
 	return writeJSON(s.entityPath(KindTopic, slug), t)
+}
+
+// imageOutOfDate reports whether a topic's summary file or metadata no longer matches its points file: a previous
+// write stopped between the three files. A recovery writing the topic again repairs it.
+func (s *Store) imageOutOfDate(t *Topic, f topicFile) bool {
+	projects, chats := topicLinks(f.Points)
+	if t.Points != len(f.Points) || t.Waiting != len(f.Pending) || t.Dirty != (len(f.Pending) > 0) ||
+		!slices.Equal(t.Projects, projects) || !slices.Equal(t.Chats, chats) {
+		return true
+	}
+	old, err := os.ReadFile(s.path(KindTopic, t.Slug, "summary.md"))
+	return err != nil || string(old) != topicSummary(t, f.Points)
 }
 
 func pointSourceGone(src TopicSource, chats, projects []string) bool {
@@ -221,7 +228,54 @@ func scrubTransfer(p *topicTransfer, chats, projects []string) bool {
 	return changed
 }
 
-// scrubLogTransfers scrubs every transfer in the log. Callers hold topicMu.
+// scrubUndoPlan takes forgotten sources out of an undo plan the same way: points and candidates keep only their other
+// sources and go when none is left. It reports whether it changed anything.
+func scrubUndoPlan(u *topicUndoPlan, chats, projects []string) bool {
+	if u == nil || len(chats)+len(projects) == 0 {
+		return false
+	}
+	changed := false
+	var points []undoPoint
+	for _, it := range u.Points {
+		var a, b bool
+		it.Point, a = stripPointSources(it.Point, chats, projects)
+		it.Back, b = stripPointSources(it.Back, chats, projects)
+		if a || b {
+			changed = true
+		}
+		if len(it.Point.Sources) > 0 && len(it.Back.Sources) > 0 {
+			points = append(points, it)
+		}
+	}
+	if len(points) != len(u.Points) {
+		u.Points = points
+	}
+	var pending []undoPending
+	for _, it := range u.Pending {
+		pt, ch := stripPointSources(it.Point, chats, projects)
+		if ch {
+			changed = true
+		}
+		if len(pt.Sources) > 0 {
+			it.Point = pt
+			pending = append(pending, it)
+		}
+	}
+	if len(pending) != len(u.Pending) {
+		u.Pending = pending
+	}
+	if m := u.SourceMeta; m != nil {
+		chatsN, projectsN := slices.Clone(m.Chats), slices.Clone(m.Projects)
+		m.Chats = slices.DeleteFunc(m.Chats, func(v string) bool { return slices.Contains(chats, v) })
+		m.Projects = slices.DeleteFunc(m.Projects, func(v string) bool { return slices.Contains(projects, v) })
+		if len(chatsN) != len(m.Chats) || len(projectsN) != len(m.Projects) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// scrubLogTransfers scrubs every transfer and undo plan in the log. Callers hold topicMu.
 func (e *Engine) scrubLogTransfers(chats, projects []string) error {
 	l, err := e.readOrganizeLog()
 	if err != nil {
@@ -232,6 +286,9 @@ func (e *Engine) scrubLogTransfers(chats, projects []string) error {
 		if scrubTransfer(l.Batches[i].Transfer, chats, projects) {
 			changed = true
 		}
+		if scrubUndoPlan(l.Batches[i].UndoPlan, chats, projects) {
+			changed = true
+		}
 	}
 	if !changed {
 		return nil
@@ -240,6 +297,30 @@ func (e *Engine) scrubLogTransfers(chats, projects []string) error {
 		l.Batches = []organizeBatch{}
 	}
 	return writeJSON(e.Store.organizePath(), l)
+}
+
+// settleOrganizing settles what a stop left applying in the organizing log before an ordinary write (the daily
+// merge, forgetting) changes a topic: a transfer or undo a stop left unfinished is finished (or put back) here, while
+// nothing else writes those topics. Nothing is read once the log is known settled, until a transfer starts again
+// (organizeSettled). It returns the topics of a batch that could not be settled now, which the caller leaves alone.
+// Callers hold applyMu and topicMu.
+func (e *Engine) settleOrganizing(now time.Time) (map[string]TopicBatchID, error) {
+	if e.Store.organizeSettled.Load() {
+		return nil, nil
+	}
+	l, dirty, err := e.organizeTransfersRecovered(now)
+	if err != nil {
+		return nil, err
+	}
+	if dirty {
+		if err := e.Store.writeOrganize(l, now); err != nil {
+			return l.waiting, err
+		}
+	}
+	if len(l.waiting) == 0 {
+		e.Store.organizeSettled.Store(true)
+	}
+	return l.waiting, nil
 }
 
 // pointContentFingerprint is a point's content as a moved candidate is checked against: its kind and text (candidates
@@ -278,7 +359,7 @@ func buildMergePlan(src, dst topicImage, all []*Topic) *topicTransfer {
 	p := &topicTransfer{Kind: transferMerge, Source: src.Meta.Slug, Target: dst.Meta.Slug,
 		SourceCreated: src.Meta.Created.UTC(), TargetCreated: dst.Meta.Created.UTC()}
 	used := map[string]bool{}
-	next := transferIDBase(dst.File)
+	next := nextPointNumber(dst.File)
 	for _, pt := range dst.File.Points {
 		used[pt.ID] = true
 	}
@@ -345,7 +426,7 @@ func buildMovePlan(src, dst topicImage, ids []TopicPointID, path []string) (*top
 	p := &topicTransfer{Kind: transferMove, Source: src.Meta.Slug, Target: dst.Meta.Slug,
 		SourceCreated: src.Meta.Created.UTC(), TargetCreated: dst.Meta.Created.UTC()}
 	used := map[string]bool{}
-	next := transferIDBase(dst.File)
+	next := nextPointNumber(dst.File)
 	for _, pt := range dst.File.Points {
 		used[pt.ID] = true
 	}
@@ -394,12 +475,26 @@ func (e *Engine) writeTargetAdds(p *topicTransfer, now time.Time) (bool, error) 
 			next = max(next, n+1)
 		}
 	}
-	next = max(next, transferIDBase(df))
+	next = max(next, nextPointNumber(df))
+	// The destination's points file is written whole in one go: if any moved point is there unchanged, the transfer
+	// wrote the destination already and every planned id in it is the moved point's own (edited since, or not).
+	// When none is there, it was not written yet: a point holding a planned id is another one that took the id.
+	written := slices.ContainsFunc(p.Points, func(it transferPoint) bool {
+		j := slices.IndexFunc(df.Points, func(v TopicPoint) bool { return v.ID == it.ID })
+		return j >= 0 && fingerprintOf(df.Points[j]) == fingerprintOf(it.Point)
+	})
 	for i := range p.Points {
 		it := &p.Points[i]
 		if j := slices.IndexFunc(df.Points, func(v TopicPoint) bool { return v.ID == it.ID }); j >= 0 {
-			// The id is in the destination's reserved range or an id that was free before: a point here is the moved
-			// point written already, and a different text means it was edited since. Leave it as it is.
+			if written {
+				continue // the moved point written already, edited since or not
+			}
+			// Another point took the id. Never take it for the moved point: keep the moved point under a free id. A
+			// copy more is better than one lost.
+			it.ID = freshPointID(&next, used)
+			it.Point.ID = it.ID
+			df.Points = append(df.Points, it.Point)
+			changed = true
 			continue
 		}
 		used[it.ID] = true
@@ -469,7 +564,7 @@ func (e *Engine) writeTargetAdds(p *topicTransfer, now time.Time) (bool, error) 
 			changed = true
 		}
 	}
-	if changed {
+	if changed || s.imageOutOfDate(dst, df) {
 		img := topicImage{*dst, df}
 		img.recount(now)
 		dst = &img.Meta
@@ -542,7 +637,7 @@ func (e *Engine) takeFromSource(p *topicTransfer, now time.Time) (taken bool, er
 			}
 			kept = append(kept, pt)
 		}
-		if !taken {
+		if !taken && !s.imageOutOfDate(src, sf) {
 			return false, nil
 		}
 		sf.Points = kept
@@ -607,7 +702,7 @@ func (e *Engine) takeFromSource(p *topicTransfer, now time.Time) (taken bool, er
 		s.notify(KindTopic, p.Source, "metadata")
 		return taken, nil
 	}
-	if !taken {
+	if !taken && !s.imageOutOfDate(src, left) {
 		return false, nil
 	}
 	if err := s.writeImage(p.Source, src, left, now); err != nil {
@@ -648,7 +743,7 @@ func (e *Engine) finishTransfer(b *organizeBatch, now time.Time) error {
 			return err
 		}
 	}
-	b.State, b.Inflight = kbwire.TopicBatchApplied, nil
+	b.State, b.Decided, b.Inflight = kbwire.TopicBatchApplied, now, nil
 	return nil
 }
 
@@ -740,6 +835,7 @@ func (e *Engine) commitTransfer(l *organizeLog, b *organizeBatch, p *topicTransf
 	b.Transfer = p
 	b.Inflight = &organizeInflight{Resume: b.State}
 	b.State, b.Decided = kbwire.TopicBatchApplying, now
+	e.Store.organizeSettled.Store(false) // a stop from here on leaves a write for the next ordinary one to settle
 	id := b.ID
 	if err := e.Store.writeOrganize(*l, now); err != nil {
 		return err
@@ -787,6 +883,12 @@ type topicUndoPlan struct {
 	ParentAfter     string          `json:"parent_after,omitempty"`
 	Children        []transferChild `json:"children,omitempty"`
 }
+
+// isTransferBatch: b is a transfer batch (a merge or a cross-topic move).
+func (b *organizeBatch) isTransferBatch() bool { return b.merge() != nil }
+
+// transferUndoneKind is the operation kind an undone transfer batch reports.
+func (b *organizeBatch) transferUndoneKind() TopicOpKind { return kbwire.TopicOpMergeInto }
 
 func (u *topicUndoPlan) opKind() TopicOpKind { return opKindOf(u.Kind) }
 
@@ -879,7 +981,9 @@ func (e *Engine) runUndoPlan(u *topicUndoPlan, now time.Time) (restored int, ops
 			return 0, nil, err
 		}
 		srcMeta, srcFile = t, f
-	} else if !(u.Recreate && !pathExists(s.path(KindTopic, u.Source))) {
+	} else if !(u.Recreate && (!pathExists(s.path(KindTopic, u.Source)) || !pathExists(s.entityPath(KindTopic, u.Source)))) {
+		// A topic made again is another, and an undo leaves it; a directory an earlier try started to write and
+		// stopped before its metadata (the recreation in progress) is written whole again.
 		ops = append(ops, transferSkipped(kind, u.Source, "topic gone or made again"))
 		for _, it := range u.Points {
 			ops = append(ops, transferSkipped(kind, u.Target, "point stays: source cannot be restored: "+it.ID))
@@ -939,7 +1043,7 @@ func (e *Engine) runUndoPlan(u *topicUndoPlan, now time.Time) (restored int, ops
 		srcFile.Pending[idx] = it.Point
 		srcChanged = true
 	}
-	if srcChanged {
+	if srcChanged || srcExists && s.imageOutOfDate(srcMeta, srcFile) {
 		img := topicImage{Meta: *srcMeta, File: srcFile}
 		img.recount(now)
 		if err := s.writeImage(u.Source, &img.Meta, img.File, now); err != nil {
@@ -996,7 +1100,7 @@ func (e *Engine) runUndoPlan(u *topicUndoPlan, now time.Time) (restored int, ops
 		ch := revertMergeMeta(u, dst, &ops)
 		targetChanged = targetChanged || ch
 	}
-	if targetChanged {
+	if targetChanged || s.imageOutOfDate(dst, df) {
 		img := topicImage{Meta: *dst, File: df}
 		img.recount(now)
 		if err := s.writeImage(u.Target, &img.Meta, img.File, now); err != nil {
@@ -1077,6 +1181,7 @@ func (e *Engine) undoTransfer(l *organizeLog, b *organizeBatch, now time.Time) (
 	b.UndoPlan = u
 	b.Inflight = &organizeInflight{Resume: kbwire.TopicBatchApplied}
 	b.State, b.Decided = kbwire.TopicBatchApplying, now
+	e.Store.organizeSettled.Store(false) // a stop from here on leaves a write for the next ordinary one to settle
 	if err := e.Store.writeOrganize(*l, now); err != nil {
 		return res, err
 	}

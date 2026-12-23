@@ -295,9 +295,13 @@ func (e *Engine) UndoTopicBatch(slug string, id TopicBatchID, by string, now tim
 		return TopicOrganizeResult{}, err
 	}
 	b := l.find(id)
+	var res TopicOrganizeResult
 	switch {
 	case b == nil || !b.names(slug):
 		err = fmt.Errorf("%w: no batch %s on topic %s", ErrNotFound, id, slug)
+	case b.State == kbwire.TopicBatchUndone && b.isTransferBatch():
+		// An undo already finished (possibly by this call settling a stop): say so, with its own operation kind.
+		res = TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{{Topic: b.Edits[0].Topic, Op: b.transferUndoneKind(), Outcome: kbwire.TopicOpUndone, Detail: "undone already"}}}
 	case b.State != kbwire.TopicBatchApplied:
 		err = fmt.Errorf("%w: batch %s is %s, not applied", ErrInvalidOrganize, id, b.State)
 	case by != UserWriter && by != b.Applier:
@@ -311,9 +315,15 @@ func (e *Engine) UndoTopicBatch(slug string, id TopicBatchID, by string, now tim
 		if dirty {
 			err = errors.Join(err, s.writeOrganize(l, now))
 		}
-		return TopicOrganizeResult{}, err
+		return res, err
 	}
-	res := TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{}}
+	if b.State == kbwire.TopicBatchUndone && b.isTransferBatch() {
+		if dirty {
+			err = s.writeOrganize(l, now)
+		}
+		return res, err
+	}
+	res = TopicOrganizeResult{Batch: id, Ops: []TopicOpResult{}}
 	if b.Transfer != nil {
 		return e.undoTransfer(&l, b, now)
 	}
