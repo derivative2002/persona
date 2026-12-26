@@ -406,6 +406,14 @@ export function currentModelRow(models: AgentModel[], model: string | undefined)
   return hits.find((m) => !m.default) ?? hits[0];
 }
 
+/** Equivalent IDs on the requested row, not its label or any effort variants folded into the picker. */
+export function replyAliases(models: AgentModel[] | undefined, asked: string | undefined): string[] | undefined {
+  if (!asked || !models) return undefined;
+  const row = currentModelRow(models, asked);
+  if (!row || row.default || row.custom || effortOfModel(row, asked) || (!row.resolved && !row.aliases?.length)) return undefined;
+  return rowModelIds(row).filter((id): id is string => Boolean(id) && !effortOfModel(row, id));
+}
+
 /** A model ID by its name for people where no list names it (#26534, lib/model-display.ts): "Opus 5.5", "GPT-6.2 Sol",
  *  "Seed Ultrafast", without a gateway's route or a context-window marker. The ID itself is in the model's details
  *  (the panel's row, the reply's model label, Session info), never the label. */
