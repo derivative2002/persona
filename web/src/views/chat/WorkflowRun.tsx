@@ -213,19 +213,12 @@ export function WorkflowPhaseBars({ run }: { run: Workflow }) {
  *  the failed agents first, then the phases each with its own bar, then the whole run's bar last. */
 function Body({ run, scope, now }: { run: Workflow; scope: string; now: number }) {
   const bars = useWorkflowPhaseBarsLab();
-  if (bars) {
-    return (
-      <div className="flex flex-col" data-workflow-body data-workflow-phase-bars>
-        <Failed run={run} now={now} />
-        <Phases run={run} scope={scope} now={now} bars />
-        <Progress run={run} last />
-      </div>
-    );
-  }
   return (
-    <div className="flex flex-col" data-workflow-body>
-      <Progress run={run} />
-      <Phases run={run} scope={scope} now={now} />
+    <div className="flex flex-col" data-workflow-body data-workflow-phase-bars={bars || undefined}>
+      {!bars && <Progress run={run} />}
+      {bars && <Failed run={run} now={now} />}
+      <Phases run={run} scope={scope} now={now} bars={bars} />
+      {bars && <Progress run={run} last />}
     </div>
   );
 }
