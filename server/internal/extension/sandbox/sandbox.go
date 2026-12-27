@@ -9,10 +9,8 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -22,20 +20,26 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/acceptloop"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/osproc/sandboxinit"
 )
 
 // RunCommand is personad's hidden subcommand that is the sandbox's first process on Linux: it carries the proxy's
 // unix socket to a port on the sandbox's own loopback, then runs the program.
-const RunCommand = "__sandbox-run"
+const RunCommand = sandboxinit.RunCommand
 
 // ProxyPort is that port inside the sandbox (its network namespace is its own, so it is the same in every one).
 const ProxyPort = 3128
 
+// ExtensionEnv is set to 1 in every extension process started in the extension sandbox (Linux, including strict
+// source runtimes, and macOS). Extensions must test it instead of inferring the sandbox from proxy variables: an
+// unsandboxed process can inherit the hub's proxies too. The process host reserves the name against the hub's
+// environment and extension configuration; only the sandbox wrapper can set it.
+const ExtensionEnv = "PERSONA_EXTENSION_SANDBOXED"
+
 // SelfPath is where personad is inside a Linux sandbox.
-const SelfPath = "/run/persona/personad"
+const SelfPath = sandboxinit.SelfPath
 
 // Plan is one start of a program in a sandbox.
 type Plan struct {
@@ -46,12 +50,17 @@ type Plan struct {
 	// the proxy's, ProxySocket).
 	Pkg, Data, Run string
 	// Tools are its command-line programs (manifest.tools), read-only; "" when it has none.
-	Tools       string
+	Tools string
+	// MachineTools are its links to host-installed programs (manifest.tools), read-only; "" when it has none.
+	MachineTools string
+	// Grants (macOS) are the extra paths the owner let it read and the helpers it may run (ResolveGrant, #31778);
+	// none for every extension the owner granted nothing.
+	Grants      []GrantedPath
 	ProxySocket string
 	// ProxyURL (macOS) is the hub's proxy on loopback with the extension's credential; its port is the only one the
 	// profile lets the program reach (Darwin).
 	ProxyURL string
-	// Self is personad (Linux: the sandbox's first process).
+	// Self is the server executable for built-in guests and the Linux init fallback.
 	Self string
 	// MemoryMB and CPUPercent cap it (Linux, with a systemd user scope).
 	MemoryMB, CPUPercent int
@@ -119,6 +128,8 @@ type Support struct {
 	SandboxExec bool
 	Why         string        // why there is no sandbox, when there is none
 	Reason      *StatusReason `json:"reason,omitempty"` // structured form of Persona-owned Why, when available
+	// Transient: the probe was cut short (cutShort), so Why says nothing about the machine. Try again.
+	Transient bool
 }
 
 // WhyIn renders Persona-owned probe reasons in lang. A probe without metadata keeps its original diagnostic verbatim.
@@ -153,6 +164,9 @@ var (
 // (see Probe): LookPath is cheap, so it is tried on every call and recovers the moment bwrap is installed.
 const probeRetryInterval = 2 * time.Second
 
+// probeTime is how long the probe's sandbox checks may take together, and then its systemd-run (tests shorten it).
+var probeTime = 10 * time.Second
+
 // Probe finds out what this machine can do. A machine that can sandbox is probed once. A machine that cannot is
 // probed again at most every probeRetryInterval (a broken mount stays cached so list endpoints do not spawn bwrap over
 // and over), except that a missing bwrap is checked on every call: LookPath costs microseconds and one installed a
@@ -173,7 +187,11 @@ func Probe() Support {
 
 func probe() Support {
 	s := Support{OS: runtime.GOOS}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if osproc.IsHarmonyOS() {
+		s.setReason("extension-status.sandbox_harmony", nil)
+		return s
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeTime)
 	defer cancel()
 	switch runtime.GOOS {
 	case "linux":
@@ -202,20 +220,29 @@ func probe() Support {
 		out, err := exec.CommandContext(ctx, path, bwrapProbeArgs(pkg, data, run, trueBin)...).CombinedOutput()
 		if err != nil {
 			s.setReason("extension-status.sandbox_bwrap_start", i18n.Args{"err": firstLine(out, err)})
+			s.Transient = cutShort(ctx, err)
 			return s
 		}
 		// The namespaces alone are not enough: a container or a restricted user namespace may let bwrap make them and
 		// still refuse /proc, the tmpfs mounts or the read-only remount. Try the very mounts a start makes.
-		if reason := probeMounts(ctx, path); reason != nil {
-			s.Why, s.Reason = reason.Error(), reason
+		if reason, transient := probeMounts(ctx, path); reason != nil {
+			s.Why, s.Reason, s.Transient = reason.Error(), reason, transient
 			return s
 		}
-		s.Bwrap = path
 		if p, err := exec.LookPath("systemd-run"); err == nil {
-			if exec.CommandContext(ctx, p, "--user", "--scope", "--quiet", "--collect", "--", "true").Run() == nil {
-				s.Scope = true
+			// Its own time, or a slow bwrap would leave it none. Cut short, it says nothing about scopes: a success kept
+			// without one would run every extension without its memory and CPU limits until the manager restarts.
+			ctx, cancel := context.WithTimeout(context.Background(), probeTime)
+			defer cancel()
+			err := exec.CommandContext(ctx, p, "--user", "--scope", "--quiet", "--collect", "--", "true").Run()
+			if err != nil && cutShort(ctx, err) {
+				s.setReason("extension-status.sandbox_scope", i18n.Args{"err": err.Error()})
+				s.Transient = true
+				return s
 			}
+			s.Scope = err == nil
 		}
+		s.Bwrap = path
 	case "darwin":
 		if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {
 			s.setReason("extension-status.sandbox_no_exec", nil)
@@ -223,6 +250,7 @@ func probe() Support {
 		}
 		if out, err := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true").CombinedOutput(); err != nil {
 			s.setReason("extension-status.sandbox_exec_start", i18n.Args{"err": firstLine(out, err)})
+			s.Transient = cutShort(ctx, err)
 			return s
 		}
 		s.SandboxExec = true
@@ -233,26 +261,42 @@ func probe() Support {
 }
 
 // probeMounts runs true in a sandbox set up exactly as Linux sets one up, with throwaway directories for the
-// package, data, run directory and personad; nil when it starts, else a structured reason why not.
-func probeMounts(ctx context.Context, bwrap string) *StatusReason {
+// package, data, run directory and personad; nil when it starts, else a structured reason why not and
+// whether it was only cut short.
+func probeMounts(ctx context.Context, bwrap string) (*StatusReason, bool) {
 	dir, err := os.MkdirTemp("", "persona-sandbox-probe-")
 	if err != nil {
-		return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
+		return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()}), false
 	}
 	defer os.RemoveAll(dir)
 	plan := Plan{Pkg: filepath.Join(dir, "pkg"), Data: filepath.Join(dir, "data"), Run: filepath.Join(dir, "run"), Self: filepath.Join(dir, "self")}
 	for _, d := range []string{plan.Pkg, plan.Data, plan.Run} {
 		if err := os.Mkdir(d, 0o700); err != nil {
-			return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
+			return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()}), false
 		}
 	}
 	if err := os.WriteFile(plan.Self, nil, 0o600); err != nil {
-		return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
+		return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()}), false
 	}
 	if out, err := exec.CommandContext(ctx, bwrap, append(linuxSetup(plan), "--", "true")...).CombinedOutput(); err != nil {
-		return NewStatusReason("extension-status.sandbox_mount", i18n.Args{"err": firstLine(out, err)})
+		return NewStatusReason("extension-status.sandbox_mount", i18n.Args{"err": firstLine(out, err)}), cutShort(ctx, err)
 	}
-	return nil
+	return nil, false
+}
+
+// cutShort says whether a probe's command failed because ctx's deadline passed or it was killed from outside (SIGKILL,
+// SIGTERM), as happens on a busy machine, rather than because the machine refused it. Any other signal is the program's
+// own end, such as a seccomp filter's SIGSYS or a crash, and comes again on every try.
+func cutShort(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	st, ok := exit.Sys().(syscall.WaitStatus)
+	return ok && st.Signaled() && (st.Signal() == syscall.SIGKILL || st.Signal() == syscall.SIGTERM)
 }
 
 func firstLine(out []byte, err error) string {
@@ -345,10 +389,36 @@ func sandboxSystemDirs() []string {
 	return bound
 }
 
+// The manager and personad share a trusted install directory. Never search PATH
+// or the extension's working directory for an executable that runs before bwrap.
+func initProgram(self string) string {
+	return initProgramWithAccess(self, executableByCurrentUser)
+}
+
+// initProgramWithAccess is initProgram with the effective-permission check supplied by the caller, so the fallback
+// can be tested without creating a file owned by another user.
+func initProgramWithAccess(self string, canExecute func(string) bool) string {
+	if filepath.IsAbs(self) {
+		path := filepath.Join(filepath.Dir(self), "persona-sandbox-init")
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() &&
+			info.Mode().Perm()&0111 != 0 && canExecute(path) {
+			return path
+		}
+	}
+	return self
+}
+
 // Linux is the command line that runs plan in bubblewrap (in a systemd scope with plan.Scope), and the environment it
 // adds. The program sees HTTP(S)_PROXY on its loopback (RunCommand carries it to plan.ProxySocket), HOME its data.
 func Linux(bwrap string, plan Plan) (string, []string, []string) {
-	launch := []string{SelfPath, RunCommand, "--proxy-socket", plan.ProxySocket, "--listen", "127.0.0.1:" + strconv.Itoa(ProxyPort)}
+	program, inside := initProgram(plan.Self), SelfPath
+	var initMount []string
+	if program != plan.Self {
+		// Keep SelfPath for built-in guests and development re-exec.
+		inside = "/run/persona/persona-sandbox-init"
+		initMount = []string{"--ro-bind", program, inside}
+	}
+	launch := []string{inside, RunCommand, "--proxy-socket", plan.ProxySocket, "--listen", "127.0.0.1:" + strconv.Itoa(ProxyPort)}
 	if plan.Development != nil {
 		launch = append(launch, "--development-limits")
 		launch = append(launch, plan.Development.args()...)
@@ -358,7 +428,7 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 		command = SelfPath
 	}
 	launch = append(launch, "--", command)
-	args := append(linuxSetup(plan), append([]string{"--"}, launch...)...)
+	args := append(linuxSetup(plan, initMount...), append([]string{"--"}, launch...)...)
 	args = append(args, plan.Args...)
 	proxy := "http://127.0.0.1:" + strconv.Itoa(ProxyPort)
 	env := ProxyEnv(proxy)
@@ -369,17 +439,17 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	if !plan.Scope {
 		if adj > 0 && plan.Self != "" {
 			wrap := append([]string{RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--", bwrap}, args...)
-			return plan.Self, wrap, env
+			return program, wrap, env
 		}
 		return bwrap, args, env
 	}
 	unit := fmt.Sprintf("persona-ext-%s-%d", plan.ID, time.Now().UnixNano())
 	launcher := []string{bwrap}
 	if plan.Strict {
-		launcher = []string{plan.Self, RunCommand, "--resource-check", strconv.Itoa(plan.MemoryMB), strconv.Itoa(plan.CPUPercent), unit + ".scope", "--", bwrap}
+		launcher = []string{program, RunCommand, "--resource-check", strconv.Itoa(plan.MemoryMB), strconv.Itoa(plan.CPUPercent), unit + ".scope", "--", bwrap}
 	}
 	if adj > 0 && plan.Self != "" {
-		launcher = append([]string{plan.Self, RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--"}, launcher...)
+		launcher = append([]string{program, RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--"}, launcher...)
 	}
 	scope := []string{"--user", "--scope", "--quiet", "--collect", "--unit", unit,
 		"-p", "MemoryMax=" + strconv.Itoa(plan.MemoryMB) + "M", "-p", "MemorySwapMax=0",
@@ -393,9 +463,20 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	return "systemd-run", append(scope, args...), env
 }
 
+// systemMounts are the namespaces and mounts every (not strict) Linux start makes before its own directories: the
+// system directories read-only, procfs, devices, and an empty /tmp and /run. ToolCheckArgs runs a machine's program
+// under the same ones before the hub reuses it (#31218).
+func systemMounts() []string {
+	args := bwrapNamespaces()
+	for _, d := range sandboxSystemDirs() {
+		args = append(args, "--ro-bind-try", d, d)
+	}
+	return append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run")
+}
+
 // linuxSetup is bwrap's options for plan, everything before the program: Linux runs the program after them, probe
 // runs true after them, so the probe tries what a start does.
-func linuxSetup(plan Plan) []string {
+func linuxSetup(plan Plan, initMount ...string) []string {
 	args := []string{"--die-with-parent"}
 	if plan.Strict {
 		args = append(args, "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--cap-drop", "ALL",
@@ -408,13 +489,10 @@ func linuxSetup(plan Plan) []string {
 				args = append(args, "--ro-bind", m.Source, m.Target)
 			}
 		}
+		args = append(args, initMount...)
 		return append(args, "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "XDG_RUNTIME_DIR", "--remount-ro", "/", "--chdir", "/tmp")
 	}
-	args = append(args, bwrapNamespaces()...)
-	for _, d := range sandboxSystemDirs() {
-		args = append(args, "--ro-bind-try", d, d)
-	}
-	args = append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run")
+	args = append(args, systemMounts()...)
 	workDir := plan.Data
 	if plan.Pkg != "" {
 		args = append(args, "--ro-bind", plan.Pkg, plan.Pkg)
@@ -425,8 +503,12 @@ func linuxSetup(plan Plan) []string {
 		"--bind", plan.Run, plan.Run,
 		"--ro-bind", plan.Self, SelfPath,
 	)
+	args = append(args, initMount...)
 	if plan.Tools != "" {
 		args = append(args, "--ro-bind-try", plan.Tools, plan.Tools)
+	}
+	if plan.MachineTools != "" {
+		args = append(args, "--ro-bind-try", plan.MachineTools, plan.MachineTools)
 	}
 	args = append(args,
 		"--setenv", "HOME", plan.Data, "--setenv", "TMPDIR", "/tmp",
@@ -438,12 +520,13 @@ func linuxSetup(plan Plan) []string {
 	return args
 }
 
-// ProxyEnv points every common HTTP client at proxy, and nothing past it. Node's own fetch and WebSocket ignore these
-// variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and later; older versions ignore it), so a sandboxed
-// Node program would otherwise dial straight out and fail with ENETUNREACH before the proxy ever sees it (#15707).
-// With no proxy (strict sandboxes, which address their broker explicitly) Node is not told to use one.
+// ProxyEnv points every common HTTP client at proxy, and nothing past it. It also sets ExtensionEnv, even when proxy
+// is empty (strict sandboxes address their broker explicitly), so the program has one authoritative sandbox signal.
+// Node's own fetch and WebSocket ignore these variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and
+// later; older versions ignore it), so a sandboxed Node program would otherwise dial straight out and fail with
+// ENETUNREACH before the proxy ever sees it (#15707). With no proxy Node is not told to use one.
 func ProxyEnv(proxy string) []string {
-	env := []string{"HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
+	env := []string{ExtensionEnv + "=1", "HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
 		"ALL_PROXY=" + proxy, "all_proxy=" + proxy, "NO_PROXY=", "no_proxy="}
 	if proxy != "" {
 		env = append(env, "NODE_USE_ENV_PROXY=1")
@@ -461,7 +544,7 @@ func toolsRule(tools string, real func(string) string) string {
 
 // Darwin is the command line that runs plan under sandbox-exec, and the environment it adds: no network but the hub's
 // proxy on loopback, no writing but its data and run directories, no reading the home directory but its package,
-// data and run directories.
+// data and run directories, and the paths the owner granted it (plan.Grants, read-only).
 func Darwin(plan Plan) (string, []string, []string) {
 	home, _ := os.UserHomeDir()
 	real := func(p string) string {
@@ -482,7 +565,11 @@ func Darwin(plan Plan) (string, []string, []string) {
 	// directory, so without these every such path fails (execvp: Operation not permitted). Each link is allowed on
 	// its own (literal): reading it gives only where it points, and what is behind it is checked by its real path.
 	var links []string
-	for _, p := range []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools} {
+	paths := []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools, plan.MachineTools}
+	for _, g := range plan.Grants {
+		paths = append(paths, g.path)
+	}
+	for _, p := range paths {
 		if p == "" {
 			continue
 		}
@@ -504,7 +591,7 @@ func Darwin(plan Plan) (string, []string, []string) {
 	if plan.Pkg != "" {
 		programRead = `(subpath ` + q(real(plan.Pkg)) + `)`
 	}
-	profile := strings.Join([]string{
+	rules := []string{
 		"(version 1)",
 		"(allow default)",
 		"(deny network-outbound)",
@@ -515,8 +602,12 @@ func Darwin(plan Plan) (string, []string, []string) {
 		`(deny file-read* (subpath ` + q(real(home)) + `))`,
 		`(allow file-read* ` + programRead + ` (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
 		toolsRule(plan.Tools, real),
+		toolsRule(plan.MachineTools, real),
 		linkRule,
-	}, "\n")
+	}
+	// The owner's grants come last and only allow reading (and running a granted helper): the network and write
+	// denials above stay whole.
+	profile := strings.Join(append(rules, grantRules(plan.Grants)...), "\n")
 	args := append([]string{"-p", profile, plan.Command}, plan.Args...)
 	env := append(ProxyEnv(plan.ProxyURL), "HOME="+plan.Data, "TMPDIR="+tmp)
 	return "/usr/bin/sandbox-exec", args, env
@@ -568,131 +659,9 @@ func linksOn(p string) []string {
 	return links
 }
 
-var verifyResources = VerifyResources
+var verifyResources = sandboxinit.VerifyResources
 
-// Run is RunCommand: carry the sandbox's loopback port to the proxy's socket, run the program with this process's
-// stdin, stdout and stderr, pass on the signals the hub sends, and exit as it does.
+// Run preserves the hidden subcommand for installations without the sibling executable.
 func Run(args []string, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == "--oom-score-adj" {
-		return runOOMScoreAdjExec(args[1:], stderr)
-	}
-	if len(args) > 0 && args[0] == "--development-exec" {
-		return runDevelopmentExec(args[1:], stderr)
-	}
-	if len(args) > 0 && args[0] == "--resource-check" {
-		if len(args) < 6 || args[4] != "--" {
-			return 2
-		}
-		memory, mErr := strconv.Atoi(args[1])
-		cpu, cErr := strconv.Atoi(args[2])
-		if mErr != nil || cErr != nil {
-			return 2
-		}
-		if err := verifyResources(memory, cpu, args[3]); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return runSupervised(args[5], args[6:], stderr, stderr)
-	}
-	var sock, listen string
-	var dev []string
-	for len(args) > 0 && args[0] != "--" {
-		if args[0] == "--development-limits" {
-			if !developmentResourcesBuilt || len(args) < 4 {
-				return 2
-			}
-			dev, args = args[1:4], args[4:]
-			continue
-		}
-		if len(args) < 2 {
-			fmt.Fprintln(stderr, "sandbox: --proxy-socket <path> --listen <addr> -- <command> …")
-			return 2
-		}
-		switch args[0] {
-		case "--proxy-socket":
-			sock = args[1]
-		case "--listen":
-			listen = args[1]
-		default:
-			fmt.Fprintf(stderr, "sandbox: unknown %s\n", args[0])
-			return 2
-		}
-		args = args[2:]
-	}
-	if len(args) < 2 || sock == "" || listen == "" {
-		fmt.Fprintln(stderr, "sandbox: --proxy-socket <path> --listen <addr> -- <command> …")
-		return 2
-	}
-	ln, err := osproc.Listen("tcp", listen)
-	if err != nil {
-		fmt.Fprintf(stderr, "sandbox: %v\n", err)
-		return 1
-	}
-	defer ln.Close()
-	go carry(ln, sock, stderr)
-	if dev != nil {
-		return runDevelopmentChild(append(dev, args...), SelfPath, stderr)
-	}
-	return runSupervised(args[1], args[2:], os.Stderr, stderr)
-}
-
-func runSupervised(name string, args []string, childStderr, errOut io.Writer) int {
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	cmd := exec.Command(name, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, childStderr
-	if err := cmd.Start(); err != nil {
-		signal.Stop(sigs)
-		fmt.Fprintf(errOut, "sandbox: %v\n", err)
-		return 127
-	}
-	proc := cmd.Process
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case s := <-sigs:
-				_ = proc.Signal(s)
-			case <-done:
-				return
-			}
-		}
-	}()
-	err := cmd.Wait()
-	signal.Stop(sigs)
-	close(done)
-	wg.Wait()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		if st, ok := exit.Sys().(syscall.WaitStatus); ok && st.Signaled() {
-			return 128 + int(st.Signal())
-		}
-		return exit.ExitCode()
-	}
-	if err != nil {
-		fmt.Fprintf(errOut, "sandbox: %v\n", err)
-		return 1
-	}
-	return 0
-}
-
-// carry relays each connection on ln to the proxy's socket sock until ln is closed. A run of Accept failures is
-// logged to stderr, with the sandbox's own errors.
-func carry(ln net.Listener, sock string, stderr io.Writer) {
-	logf := func(format string, args ...any) { fmt.Fprintf(stderr, "sandbox: "+format+"\n", args...) }
-	acceptloop.Run(context.Background(), ln, logf, func(c net.Conn) {
-		go func() {
-			defer c.Close()
-			u, err := net.Dial("unix", sock)
-			if err != nil {
-				return
-			}
-			defer u.Close()
-			go func() { _, _ = io.Copy(u, c); _ = u.(*net.UnixConn).CloseWrite() }()
-			_, _ = io.Copy(c, u)
-		}()
-	})
+	return sandboxinit.Run(args, stderr, verifyResources)
 }

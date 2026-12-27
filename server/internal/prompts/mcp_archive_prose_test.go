@@ -5,19 +5,25 @@ import (
 	"testing"
 )
 
-// D regression: the agent_archive tool description must state the custody-chain confirmation rule — an agent the
-// caller dispatched or supervises closes without a phone card; only an agent outside the caller's custody chain asks
-// the user. It must not carry the stale unconditional "the user confirms on the phone first" wording.
+// D regression: the agent_archive tool description must state the custody-chain confirmation rule — an agent in the
+// caller's custody chain closes without a phone card, and so does one outside it, except for the callers and agents the
+// phone still asks about (unattended, restricted or outside-content turns, Space agents, unconfirmed computers). It
+// must carry neither the stale unconditional "the user confirms on the phone first" nor the older "only outside the
+// chain asks" wording.
 func TestAgentArchiveDescriptionStatesCustodyConfirmation(t *testing.T) {
 	tool := Tool("agent_archive")
 	desc := tool.Description
-	for _, want := range []string{"custody chain", "directly with no phone confirmation", "outside the caller's custody chain"} {
+	for _, want := range []string{"custody chain", "directly with no phone confirmation", "as does one outside it",
+		"unattended, guest, Inbox, side-chat, meeting or Space turn", "one that read outside content",
+		"in a Space or on an unconfirmed computer", "then the phone asks"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("agent_archive description missing %q:\n%s", want, desc)
 		}
 	}
-	if strings.Contains(desc, "the user confirms on the phone first") {
-		t.Errorf("agent_archive description still carries the stale unconditional phone-confirmation wording:\n%s", desc)
+	for _, stale := range []string{"the user confirms on the phone first", "only an agent outside the caller's custody chain asks"} {
+		if strings.Contains(desc, stale) {
+			t.Errorf("agent_archive description still carries the stale wording %q:\n%s", stale, desc)
+		}
 	}
 	schema := string(tool.InputSchema)
 	if !strings.Contains(schema, "custody chain") {
@@ -50,5 +56,27 @@ func TestA2ASessionsAndSendPromptContracts(t *testing.T) {
 		if !strings.Contains(send.Description, want) {
 			t.Errorf("a2a_send description missing %q", want)
 		}
+	}
+}
+
+func TestDispatchCapabilitySchemaGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		tool  string
+		wants []string
+	}{
+		{"task_plan", []string{"Omit to inherit global tier", "workspace"}},
+		{"agent_start", []string{"Omit to inherit global tier", "workspace", "acceptEdits"}},
+		{"leader_task_plan", []string{"omit on routine writable tasks to inherit", "workspace", "acceptEdits"}},
+		{"dispatch_start", []string{"omit on routine writable tasks to inherit", "workspace", "acceptEdits"}},
+		{"a2a_send", []string{"omitting both capability and permission_mode defaults to readonly/plan", "full", "workspace", "acceptEdits"}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			blob := string(Tool(tc.tool).InputSchema)
+			for _, want := range tc.wants {
+				if !strings.Contains(blob, want) {
+					t.Errorf("%s capability schema missing %q:\n%s", tc.tool, want, blob)
+				}
+			}
+		})
 	}
 }

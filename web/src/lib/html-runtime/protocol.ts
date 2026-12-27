@@ -16,6 +16,8 @@ export interface CardInfo {
   /** The app's language (Intl), and whether it is dark (prefers-color-scheme inside the card). */
   lang: string;
   dark: boolean;
+  /** The frame's theme values (`--p-*`), for a script that reads one with getComputedStyle. */
+  vars?: Readonly<Record<string, string>>;
   /** Optional runtime profile ("card" default; "extension_web" for Tier 1 extension Web bundles). */
   profile?: RuntimeProfile;
   /** Optional bridge mode ("card" is the default for Assistant cards). */
@@ -27,6 +29,11 @@ export interface BundleResources {
   styles?: Record<string, string>;
 }
 
+export interface WorkerBundleResources extends BundleResources {
+  json?: Record<string, string>;
+  imports?: Record<string, string[]>;
+}
+
 export type ActionPayload = Record<string, string>;
 export interface ActionResult {
   toast?: string;
@@ -34,7 +41,7 @@ export interface ActionResult {
 }
 
 export type ToWorker =
-  | { type: "start"; module: WebAssembly.Module; html: string; info: CardInfo; profile?: RuntimeProfile; resources?: BundleResources }
+  | { type: "start"; module: WebAssembly.Module; html: string; info: CardInfo; profile?: RuntimeProfile; resources?: WorkerBundleResources }
   | { type: "event"; event: GuestEvent; gesture?: number }
   | { type: "settle"; id: number; ok: boolean; result?: string }
   | { type: "resize"; width: number; height: number }

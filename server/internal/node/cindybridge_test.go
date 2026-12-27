@@ -3,18 +3,16 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestCindyEngineDetected(t *testing.T) {
@@ -81,9 +79,8 @@ func TestCindyEngineDetected(t *testing.T) {
 }
 
 func TestCindyBridgeSessionsAndOperations(t *testing.T) {
-	oldPoll, oldRestart := cindyBridgePoll, cindyBridgeRestart
-	cindyBridgePoll, cindyBridgeRestart = 30*time.Millisecond, 30*time.Millisecond
-	t.Cleanup(func() { cindyBridgePoll, cindyBridgeRestart = oldPoll, oldRestart })
+	swap(t, &cindy.PollInterval, 30*time.Millisecond)
+	swap(t, &cindy.RestartInterval, 30*time.Millisecond)
 
 	n, _ := runtimeNode(t)
 	home := t.TempDir()
@@ -172,13 +169,9 @@ func TestCindyBridgeSessionsAndOperations(t *testing.T) {
 		case "/api/sessions/list":
 			_ = json.NewEncoder(w).Encode(sessions)
 		case "/api/runtime/sessions":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"sessionId": "s2", "isTurnRunning": true},
-			})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"sessionId": "s2", "isTurnRunning": true}})
 		case "/api/project-aliases/list":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"projectKey": "/code/app", "alias": "App Monorepo"},
-			})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"projectKey": "/code/app", "alias": "App Monorepo"}})
 		case "/api/interactions/pending":
 			_ = json.NewEncoder(w).Encode([]any{})
 		case "/api/sessions/messages":
@@ -279,20 +272,5 @@ func TestCindyBridgeSessionsAndOperations(t *testing.T) {
 	defer mu.Unlock()
 	if len(enqueued) < 2 || len(stopped) != 1 || stopped[0] != "s2" || len(patches) < 2 {
 		t.Fatalf("enqueued=%d stopped=%v patches=%d", len(enqueued), stopped, len(patches))
-	}
-}
-
-// Cindy has no image-input contract. Sending or starting with pictures must refuse explicitly, never answer ok after
-// dropping them (#11084).
-func TestCindyImageInputIsExplicitlyUnsupported(t *testing.T) {
-	b := &cindyBridge{}
-	for _, method := range []string{"session.send", "session.start"} {
-		params, _ := json.Marshal(map[string]any{"session_id": "s1", "text": "read this", "prompt": "read this",
-			"images": []map[string]any{{"mime": "image/png", "data": "aW1hZ2U="}}})
-		_, err := b.request(context.Background(), method, params)
-		var rpcErr *rpc.Error
-		if !errors.As(err, &rpcErr) || rpcErr.Code != "image_input_unsupported" || !strings.Contains(rpcErr.Message, "does not support image input") {
-			t.Fatalf("%s: %v, want image_input_unsupported", method, err)
-		}
 	}
 }

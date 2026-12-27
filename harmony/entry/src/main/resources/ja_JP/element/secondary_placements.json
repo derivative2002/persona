@@ -1,5 +1,7 @@
 {
   "string": [
+    {"name": "conversation_layout_conversation_list", "value": "会話リスト"},
+    {"name": "conversation_layout_direction_badge", "value": "方向アイコン"},
     {"name": "conversation_layout_tasks", "value": "タスク"},
     {"name": "conversation_layout_inbox_list", "value": "受信トレイの一覧"},
     {"name": "conversation_layout_inbox_detail", "value": "受信トレイの詳細"},
@@ -15,6 +17,9 @@
     {"name": "conversation_layout_preview_port", "value": "ローカルプレビュー"},
     {"name": "conversation_layout_file_browser", "value": "ファイルブラウザ"},
     {"name": "conversation_layout_shown", "value": "表示"},
-    {"name": "conversation_layout_restore_group", "value": "グループの既定値に戻す"}
+    {"name": "conversation_layout_restore_group", "value": "グループの既定値に戻す"},
+    {"name": "conversation_layout_sidebar_mode", "value": "サイドバーレイアウト"},
+    {"name": "conversation_layout_sidebar_mode_default", "value": "標準1列"},
+    {"name": "conversation_layout_sidebar_mode_three_column", "value": "3タブ"}
   ]
 }

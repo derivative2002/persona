@@ -14,6 +14,8 @@ import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Haptics } from '../platform/Haptics';
+import { PhoneStyle } from '../design/PhoneStyle';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 import type { TalkCapsulePhase, TalkReleaseZone } from '../core/TalkCapsuleState';
 import {
   ComposerFieldHoldCatcher,
@@ -23,7 +25,6 @@ import {
 } from './ComposerTalkCapsule';
 import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
 import { PhoneDictationControl } from './PhoneDictationControl';
-import { SpeechSetupSheet } from './SpeechSetupSheet';
 import { VoiceBar } from './VoiceBar';
 
 const COMPOSER_GLOW_OUTSET: number = 14;
@@ -150,7 +151,8 @@ export class ConversationVoiceCoordinator {
       },
       onSwitchKeyboard: (): void => {
         onRequestInputFocus();
-      }
+      },
+      prepareHubDictation: () => model.prepareHubDictationSocketFactory()
     };
   }
 
@@ -209,6 +211,17 @@ export struct ConversationVoiceHost {
   @Event onComposerAreaChange: (width: number, height: number) => void = () => {};
   @Event onOpenVoiceSettings: (page: string, row: ResourceRow) => void = (_page: string, _row: ResourceRow): void => {};
 
+  private releaseAudioHost: (() => void) | undefined;
+
+  aboutToAppear(): void {
+    this.releaseAudioHost = this.device.attachVoiceAudioHost();
+  }
+
+  aboutToDisappear(): void {
+    this.releaseAudioHost?.();
+    this.releaseAudioHost = undefined;
+  }
+
   @Monitor('model.selected', 'model.profile')
   voiceContextChanged(): void {
     this.coordinator.cancelFieldHold();
@@ -239,6 +252,52 @@ export struct ConversationVoiceHost {
         label: this.coordinator.voiceBarLabel(this.model),
         onOpenSettings: (page: string, row: ResourceRow) => this.onOpenVoiceSettings(page, row)
       }).width('100%')
+    } else if (['opening', 'still_opening', 'hanging_up', 'binding'].includes(this.device.starterCallPhase)) {
+      Column({ space: Tokens.spaceXs }) {
+        Row({ space: Tokens.spaceS }) {
+          LoadingProgress()
+            .width(18)
+            .height(18)
+            .color(Colors.link)
+          Text(
+            this.device.starterCallPhase === 'hanging_up'
+              ? tr('starter_call_hanging_up')
+              : this.device.starterCallPhase === 'still_opening'
+                ? tr('starter_call_still_opening')
+                : this.device.starterCallPhase === 'binding'
+                  ? tr('starter_call_calling_label').replace('{label}', this.device.starterCallLabel || tr('persona'))
+                  : tr('starter_call_opening')
+          )
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+            .id('chat.voice.dialing.status')
+          Button(tr('cancel'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 34 })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .backgroundColor(Colors.control)
+            .fontColor(Colors.danger)
+            .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .enabled(this.device.starterCallPhase !== 'hanging_up')
+            .onClick(() => this.cancel())
+            .id('chat.voice.dialing.cancel')
+        }
+        .width('100%')
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceS, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .backgroundColor(Colors.surface)
+        .borderRadius(25)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: Colors.link, radius: 25 })
+        .shadow(PhoneStyle.floatingElevation(nativeEnvironment.dark))
+        .id('chat.voice.dialing.bar')
+      }
+      .width('100%')
     } else {
       Stack() { this.composerBody() }
         .width('100%')
@@ -251,6 +310,10 @@ export struct ConversationVoiceHost {
         })
         .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
     }
+  }
+
+  private cancel(): void {
+    this.device.cancelStarterVoiceCall();
   }
 }
 
@@ -338,7 +401,8 @@ export struct ConversationTalkCapsuleStrip {
       onSwitchKeyboard: () => {
         this.coordinator.talkMode = false;
         this.onRequestInputFocus();
-      }
+      },
+      prepareHubDictation: () => this.model.prepareHubDictationSocketFactory()
     })
   }
 }
@@ -351,24 +415,6 @@ export struct ConversationVoiceStartButton {
   @Require @Param actionSize: number;
   @Param controlsActive: boolean = false;
   @Event onStopEditing: () => void = () => {};
-  @Local private speechSetupOpen: boolean = false;
-
-  @Builder speechSetupSheetContent() {
-    if (this.device.voiceCallsOffer) {
-      SpeechSetupSheet({
-        offer: this.device.voiceCallsOffer,
-        onSubmit: async (key: string): Promise<void> => {
-          await this.device.submitCallsSpeechSetup(key);
-        },
-        onDone: () => {
-          this.speechSetupOpen = false;
-        },
-        onClose: () => {
-          this.speechSetupOpen = false;
-        }
-      })
-    }
-  }
 
   build() {
     if (this.device.canStartVoiceInChat(this.model)) {
@@ -383,34 +429,15 @@ export struct ConversationVoiceStartButton {
         .height(this.actionSize)
         .padding(0)
         .responseRegion(ButtonStyles.touchRegion(this.actionSize))
-        .accessibilityText(
-          !this.device.canStartVoice() && !this.model.demo && this.device.voiceCallsOffer
-            ? tr('speech_setup_button').replace('{service}', this.device.voiceCallsOffer.name)
-            : tr('voice_start')
-        )
-        .bindTips(
-          !this.device.canStartVoice() && !this.model.demo && this.device.voiceCallsOffer
-            ? tr('speech_setup_button').replace('{service}', this.device.voiceCallsOffer.name)
-            : tr('voice_start')
-        )
+        .accessibilityText(tr('voice_start'))
+        .bindTips(tr('voice_start'))
         .enabled(this.controlsActive)
         .onClick(() => {
           Haptics.impactMedium();
           this.onStopEditing();
-          if (!this.device.canStartVoice() && !this.model.demo && this.device.voiceCallsOffer) {
-            this.speechSetupOpen = true;
-            return;
-          }
           this.device.startVoiceInChat(this.model).catch(() => {});
         })
         .id('chat.voice.start')
-
-        Column().width(0).height(0).bindSheet($$this.speechSetupOpen, this.speechSetupSheetContent(), {
-          height: SheetSize.LARGE,
-          showClose: false,
-          backgroundColor: Colors.sheetBackground,
-          onDisappear: () => { this.speechSetupOpen = false; }
-        })
       }
     }
   }
@@ -447,6 +474,7 @@ export struct ConversationDictationButton {
       onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
       allowed: (owner: string) => owner === this.coordinator.dictationOwner(this.model) && this.canSendCurrent() && this.isComposerAvailable(),
       keyboard: () => this.onRequestInputFocus(),
+      prepareHubDictation: () => this.model.prepareHubDictationSocketFactory(),
       insert: (text: string, owner: string): boolean => {
         const admitted = this.canSendCurrent() && this.isComposerAvailable() && !this.sending;
         return this.coordinator.insertDictationText(this.model, owner, text, admitted);

@@ -331,7 +331,7 @@ extension AppModel {
         let cardRow = cardSessionResolver()
         let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         let names = Dictionary(machines.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let tasks = TasksStore.shared
+        let taskAgents = TasksStore.shared.taskAgents()
         func place(_ key: SessionKey) -> TabBadges.Place {
             TabBadges.place(key, session: byKey[key], quiet: isQuiet(key), mutes: pinsStore(key.group)?.mutes)
         }
@@ -339,7 +339,7 @@ extension AppModel {
             // waiting sessions through the cards' projection, as the Agents badge counts them (`countBadges`)
             needsYou: AgentsNeedsYou.rows(cards: scopedInteractions, waiting: AgentsNeedsYou.waiting(waitingRows(sessions, reading: cardRow))),
             sessions: sessions, place: place, session: { byKey[$0] }, machineName: { names[$0] },
-            isTask: { tasks.task(of: $0) != nil })
+            isTask: { taskAgents.contains($0) })
         // Persona answering in one of its own conversations: the face thinks (`FleetPersona`'s `assistant`).
         s.agents.assistantAnswering = sessions.contains { $0.assistant && $0.agentView.phase == .working }
         let loads = Dictionary(mergedFleet().stats?.loads.map { ($0.id, $0.percent) } ?? [], uniquingKeysWith: { a, _ in a })
@@ -352,33 +352,86 @@ extension AppModel {
         let data = HomeWidgetData.shared
         let now = Date()
         s.today = HomeToday.build(calendar: data.events, days: data.days, hub: HomeToday.hubMeetings(TasksStore.shared, now: now), now: now)
-        s.todos = HomeTodos.build(TodoStore.shared.todos, ticks: HomeWidgetActions.ticks, now: now, views: TodoStore.shared.views)
+        s.todos = HomeTodos.build(TodoStore.shared.todos, ticks: HomeWidgetActions.ticks, now: now, views: TodoStore.shared.views,
+                                  superseded: { TodoStore.shared.supersededFailedStarts(now: now) })
         let stats = mergedFleet().stats
         s.usage = HomeUsage.build(UsageWindows.live(UsageWindowsStore.shared.accounts, now: now), tokens: stats?.tokens ?? 0,
                                   tpm: stats?.tpm ?? 0, hourly: data.hourly, spent: data.spentToday(now))
         s.health = data.health
         s.intake = data.intake
         s.activity = data.activity
-        // Only said when off, so the file is what it was with the module on (#15214).
-        if RecordingModule.allowance == .off { s.recordingModule = .off }
+        // Write both states explicitly: an absent word never grants access.
+        s.recordingModule = RecordingModule.allowance.forWatch
         return s
     }
 
     private func homeConversationChoices() -> [HomeSnapshot.Conversation] {
         let main = assistantMain
-        let directions = Set(assistantLeaders)
-        var choices: [HomeSnapshot.Conversation] = assistantConversations.compactMap { conversation in
+        return HomeWidgetWriter.conversationChoices(
+            main: main,
+            mainTitle: assistantShownName,
+            mainUpdatedAt: main.flatMap { latest($0)?.updatedAt?.timeIntervalSince1970 },
+            conversations: assistantConversations,
+            leaders: assistantLeaders,
+            pinnedIDs: conversationPinsSupported ? pinnedConversationIDs : [],
+            backgroundSupervisor: assistantConfig?.backgroundSupervisor,
+            directionNames: directionNames
+        )
+    }
+}
+
+extension HomeWidgetWriter {
+    /// Builds the Home widget's conversation picker list while preserving the existing `.main`, `.direction`, and
+    /// `.recent` wire roles. Ordinary pinned conversations stay `.recent` and are prioritized ahead of non-pinned
+    /// recent chats so the cap never evicts them.
+    nonisolated static func conversationChoices(
+        main: SessionKey?,
+        mainTitle: String,
+        mainUpdatedAt: Double?,
+        conversations: [Session],
+        leaders: [String],
+        pinnedIDs: [String],
+        backgroundSupervisor: String?,
+        directionNames: [String: String]
+    ) -> [HomeSnapshot.Conversation] {
+        let mainID = main?.sessionID
+        let directionSet = Set(leaders)
+        var byID: [String: Session] = [:]
+        for conversation in conversations where !conversation.sessionID.isEmpty && byID[conversation.sessionID] == nil {
+            byID[conversation.sessionID] = conversation
+        }
+        var out: [HomeSnapshot.Conversation] = []
+        if let mainID, !mainID.isEmpty {
+            out.append(.init(id: mainID, title: mainTitle, role: .main, updatedAt: mainUpdatedAt))
+        }
+        let directions: [HomeSnapshot.Conversation] = conversations.compactMap { conversation in
             let id = conversation.sessionID
-            guard !id.isEmpty, id != main?.sessionID else { return nil }
-            return .init(id: id, title: directionNames[id] ?? conversation.displayTitle,
-                         role: directions.contains(id) ? .direction : .recent,
+            guard !id.isEmpty, id != mainID, directionSet.contains(id) else { return nil }
+            return .init(id: id, title: directionNames[id] ?? conversation.displayTitle, role: .direction,
                          updatedAt: conversation.updatedAt?.timeIntervalSince1970)
+        }.sorted {
+            if $0.updatedAt != $1.updatedAt { return ($0.updatedAt ?? -.infinity) > ($1.updatedAt ?? -.infinity) }
+            return $0.id < $1.id
         }
-        if let main {
-            choices.append(.init(id: main.sessionID, title: assistantShownName, role: .main,
-                                 updatedAt: latest(main)?.updatedAt?.timeIntervalSince1970))
+        out.append(contentsOf: directions)
+        var placed = Set(out.map(\.id))
+        for id in pinnedIDs {
+            guard !id.isEmpty, id != mainID, id != backgroundSupervisor, !directionSet.contains(id),
+                  placed.insert(id).inserted, let conversation = byID[id] else { continue }
+            out.append(.init(id: id, title: conversation.displayTitle, role: .recent,
+                             updatedAt: conversation.updatedAt?.timeIntervalSince1970))
         }
-        return HomeSnapshot.Conversation.pickerOrder(choices)
+        let rest: [HomeSnapshot.Conversation] = conversations.compactMap { conversation in
+            let id = conversation.sessionID
+            guard !id.isEmpty, placed.insert(id).inserted else { return nil }
+            return .init(id: id, title: conversation.displayTitle, role: .recent,
+                         updatedAt: conversation.updatedAt?.timeIntervalSince1970)
+        }.sorted {
+            if $0.updatedAt != $1.updatedAt { return ($0.updatedAt ?? -.infinity) > ($1.updatedAt ?? -.infinity) }
+            return $0.id < $1.id
+        }
+        out.append(contentsOf: rest)
+        return Array(out.prefix(HomeSnapshot.Conversation.cap))
     }
 }
 
@@ -419,10 +472,12 @@ enum HomeToday {
 enum HomeTodos {
     static let shown = 8
 
+    /// `superseded` gives `TodoTriageLogic.supersededFailedStarts` of `todos`, `views` and `now` when the caller keeps it
+    /// (`TodoStore.supersededFailedStarts(now:)`); asked only when a to-do failed to start.
     static func build(_ todos: [TodoItem], ticks: [String: HomeSnapshot.Tick], now: Date, calendar: Calendar = .current,
-                      views: [String: TodoSummary] = [:]) -> HomeSnapshot.Todos {
+                      views: [String: TodoSummary] = [:], superseded kept: (() -> Set<String>)? = nil) -> HomeSnapshot.Todos {
         let superseded = todos.contains(where: \.failedToStart)
-            ? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
+            ? kept?() ?? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
             : Set<String>()
         let open = todos.filter {
             !$0.isDone && !superseded.contains($0.id) && views[$0.id]?.isSuperseded != true
@@ -452,7 +507,7 @@ enum HomeUsage {
         return .init(accounts: accounts.prefix(kept).map { a in
             .init(id: a.id, name: a.name, windows: a.windows.map {
                 .init(label: $0.label, minutes: $0.windowMinutes, percent: $0.usedPercent, resetsAt: $0.resetsAt?.timeIntervalSince1970)
-            }, stale: a.stale)
+            }, stale: a.stale, hideAt: a.hideStaleWindows ? a.staleAt?.timeIntervalSince1970 : nil)
         }, tokensToday: tokens, tpm: tpm, hourly: hourly, costToday: spent)
     }
 

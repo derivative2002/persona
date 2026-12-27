@@ -1,9 +1,11 @@
 package textfmt
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,6 +30,94 @@ func TestClipAndCut(t *testing.T) {
 		}
 		if got := Cut(c.s, c.n); got != c.cut {
 			t.Errorf("%s: Cut(%q, %d) = %q, want %q", c.name, c.s, c.n, got, c.cut)
+		}
+	}
+}
+
+// CutBytes keeps whole runes within the byte cap: a published page's title (200 bytes) of 67 CJK characters is 201
+// bytes, and a cut at 200 would split the 67th into bytes Postgres refuses as invalid UTF-8.
+func TestCutBytes(t *testing.T) {
+	for _, c := range []struct {
+		name, s  string
+		maxBytes int
+		want     string
+	}{
+		{"ascii under the cap", "Release notes", 200, "Release notes"},
+		{"ascii at the cap", strings.Repeat("a", 200), 200, strings.Repeat("a", 200)},
+		{"ascii over the cap", strings.Repeat("a", 201), 200, strings.Repeat("a", 200)},
+		{"cjk at the cap", "ab" + strings.Repeat("页", 66), 200, "ab" + strings.Repeat("页", 66)},
+		{"cjk title over the cap", strings.Repeat("页", 67), 200, strings.Repeat("页", 66)},
+		{"cjk summary over the cap", strings.Repeat("摘", 334), 1000, strings.Repeat("摘", 333)},
+		{"two-byte runes", strings.Repeat("é", 101), 201, strings.Repeat("é", 100)},
+		{"four-byte runes", "a" + strings.Repeat("😀", 50), 200, "a" + strings.Repeat("😀", 49)},
+		{"budget smaller than the first rune", "页", 2, ""},
+		{"budget 0", "abc", 0, ""},
+		{"negative budget", "abc", -1, ""},
+		{"empty", "", 0, ""},
+	} {
+		got := CutBytes(c.s, c.maxBytes)
+		if got != c.want || !utf8.ValidString(got) || len(got) > max(c.maxBytes, 0) {
+			t.Errorf("%s: CutBytes(%d bytes, %d) = %d bytes %q, want %d bytes %q", c.name, len(c.s), c.maxBytes, len(got), got, len(c.want), c.want)
+		}
+	}
+}
+
+func TestClipMiddleAndClipRunesBounds(t *testing.T) {
+	for _, c := range []struct {
+		name, s string
+		n       int
+		want    string
+	}{
+		{"short unchanged", "abcd", 2, "abcd"},
+		{"clips middle", "abcdef", 2, "ab\n…\nef"},
+		{"cjk clips middle", "一二三四五六", 2, "一二\n…\n五六"},
+		{"zero budget", "abcdef", 0, ""},
+		{"zero budget empty", "", 0, ""},
+		{"negative budget", "abcdef", -1, ""},
+		{"negative budget empty", "", -5, ""},
+		{"overflow budget", "abcdef", math.MaxInt, "abcdef"},
+		{"half-max overflow budget", "abcdef", math.MaxInt/2 + 1, "abcdef"},
+	} {
+		if got := ClipMiddle(c.s, c.n); got != c.want {
+			t.Errorf("ClipMiddle %s: (%q, %d) = %q, want %q", c.name, c.s, c.n, got, c.want)
+		}
+	}
+
+	for _, c := range []struct {
+		name, s string
+		n       int
+		want    string
+	}{
+		{"short unchanged", "abc", 5, "abc"},
+		{"exact length", "一二三", 3, "一二三"},
+		{"clipped", "一二三四", 2, "一二"},
+		{"zero budget", "abc", 0, ""},
+		{"negative budget", "abc", -1, ""},
+		{"negative budget empty", "", -3, ""},
+	} {
+		if got := ClipRunes(c.s, c.n); got != c.want {
+			t.Errorf("ClipRunes %s: (%q, %d) = %q, want %q", c.name, c.s, c.n, got, c.want)
+		}
+	}
+}
+
+func TestClipBytes(t *testing.T) {
+	for _, c := range []struct {
+		name, s  string
+		maxBytes int
+		want     string
+	}{
+		{"fits", "hello", 5, "hello"},
+		{"budget 3", "hello", 3, ""},
+		{"negative budget", "hello", -1, ""},
+		{"ascii cut", "hello world", 8, "hello…"},
+		{"cjk boundary", "中文字", 7, "中…"},
+		{"cjk smaller than first rune", "中文字", 5, "…"},
+		{"invalid byte before cut keeps valid suffix", "ab\xff" + strings.Repeat("c", 20), 12, "ab\xffcccccc…"},
+	} {
+		got := ClipBytes(c.s, c.maxBytes)
+		if got != c.want || (c.maxBytes >= 0 && len(got) > c.maxBytes) {
+			t.Errorf("%s: ClipBytes(%q, %d) = %q (%d bytes), want %q", c.name, c.s, c.maxBytes, got, len(got), c.want)
 		}
 	}
 }
@@ -80,6 +170,7 @@ func TestAgentLabel(t *testing.T) {
 		{proto.Session{Cwd: "/code/app", SpaceName: "客户端"}, "客户端 › app"},
 		{proto.Session{Title: "修登录", SpaceName: "客户端", SlotName: "修登录"}, "客户端 › 修登录"},
 		{proto.Session{Title: "修登录", SpaceName: "客户端", SlotName: "左"}, "客户端 › 左「修登录」"},
+		{proto.Session{Title: "Research bot", SpaceName: "Research bot", Cwd: "/home/example/.orca/bots/research-bot"}, "Research bot"},
 	} {
 		if got := AgentLabel(tc.s); got != tc.want {
 			t.Errorf("AgentLabel(%+v) = %q, want %q", tc.s, got, tc.want)
@@ -299,5 +390,29 @@ func TestFinalWorkReportInlineCodeAndIndentedFences(t *testing.T) {
 				t.Fatalf("FinalWorkReport(%q) ok = %v (report=%+v), want %v", tc.reply, ok, got, tc.want)
 			}
 		})
+	}
+}
+
+// LogIdent writes an identifier bare and anything else quoted: text with a space, a quote, an equals sign or a line
+// break could be the user's words or pass for another field, so it stays quoted, and an error report hides it.
+func TestLogIdent(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                       "",
+		"info.tag":               "info.tag",
+		"legacy.kb":              "legacy.kb",
+		"gpt-6.1-terra":          "gpt-6.1-terra",
+		"vendor/model:beta@v2+x": "vendor/model:beta@v2+x",
+		"inbox_group":            "inbox_group",
+		"two words":              `"two words"`,
+		`a"b`:                    `"a\"b"`,
+		"x=1":                    `"x=1"`,
+		"line\nbreak":            `"line\nbreak"`,
+		"café":                   `"café"`,
+		strings.Repeat("a", 128): strings.Repeat("a", 128),
+		strings.Repeat("a", 129): `"` + strings.Repeat("a", 129) + `"`,
+	} {
+		if got := LogIdent(in); got != want {
+			t.Errorf("LogIdent(%q) = %s, want %s", in, got, want)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import { anyBlocked, clearExecutionCatalogCache, modelLabel, type CombinationVer
 import type { AssistantChat, AssistantSetup } from "../../lib/assistant-models";
 import type { AssistantLaunchers, ModelList } from "../../lib/session-models";
 import { effortTitle } from "../../lib/session-actions";
+import * as confirmation from "../../ui/confirm";
 import type { ModelPick, Session } from "../../lib/types";
 import { RouteFields } from "./RouteFields";
 import { ExecutionCheck } from "./ExecutionCheck";
@@ -292,6 +293,32 @@ describe("a Persona chat's model panel", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it.each(["mac", ""])("restores native:agy to the default account and confirms an unknown machine (%s)", async machine => {
+    const kept = { ...session, launcher: "agy", agent: "agy", model: "other" };
+    lastGood = { machine, spec: { runtime: "agy", channel: "native:agy", model: "gemini", effort: "high" } };
+    const confirm = vi.spyOn(confirmation, "askConfirm").mockResolvedValue(false);
+    const onKeepPick = vi.fn(async () => true);
+    try {
+      await act(async () => root.render(<AssistantModelPanel chat={{ session: kept, isMain: true, followsDefault: true, kept: true }}
+        mid="mac" anchor={anchorBtn} onClose={vi.fn()} getLatestSession={() => kept} onKeepPick={onKeepPick}
+        launchersInfo={{ launchers: [{ name: "agy", agent: "agy", assistant: true }], unavailable: [] }}
+        getModelList={() => ({ list: { agent: "agy", models: [{ id: "gemini", name: "Gemini", efforts: ["high"] }] } })}
+        setup={{ provider: "agy", model: "other", source: "own" }} canSwitch typed startServiceTier={false}
+        supervisionRequired={false} quotas={{}} execution={catalog} />));
+      await click(testId("panel-restore"));
+      if (machine) {
+        expect(confirm).not.toHaveBeenCalled();
+        expect(onKeepPick).toHaveBeenCalledWith(kept, { launcher: "agy", model: "gemini", effort: "high" });
+      } else {
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(onKeepPick).not.toHaveBeenCalled();
+      }
+      expect(calls.some(call => call.url.endsWith("/model/restore"))).toBe(false);
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
   it("hides last-good banner when no restore point differs from current setup", async () => {
     lastGood = { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, machine: "mac", at: "2026-11-27T00:00:00Z" };
     await openPanel({ kept: session });
@@ -561,6 +588,20 @@ describe("a combination's three levels", () => {
     expect(host.textContent).toContain("Runs at high.");
   });
 
+  it("names a missing engine and each way out as people call them", async () => {
+    const blocked: CombinationVerdict = {
+      spec: { runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false,
+      reasons: [{ code: "runtime_not_ready", dimension: "runtime", text: "Mac doesn't have agy." }],
+      alternatives: [{ runtime: "cursor", channel: "native:cursor" }, { runtime: "claude", channel: "shell:my-claude" }, { runtime: "claude", channel: "gw", model: "m1" }],
+    };
+    await act(async () => root.render(<VerdictNote verdict={blocked} catalog={catalog} machine="mac" />));
+    expect($('[data-verdict="blocked"]')?.textContent).toContain(t("execution.runtime_missing", { machine: "Mac", runtime: "Antigravity" }));
+    expect([0, 1, 2].map((i) => testId(`verdict-alternative-${i}`)?.textContent)).toEqual(["Cursor", "Claude Code · my-claude", "Model One · Claude Code · Team gateway"]);
+    // the hub's words stand where the computer has no name here
+    await act(async () => root.render(<VerdictNote verdict={blocked} catalog={catalog} machine="other" />));
+    expect(host.textContent).toContain("Mac doesn't have agy.");
+  });
+
   it("blocks a form's confirm and hands back an alternative as a launcher pick", async () => {
     validate = (body) => {
       const spec = body.spec as CombinationVerdict["spec"];
@@ -643,6 +684,33 @@ describe("a combination's three levels", () => {
     await settle();
     expect(calls.filter((c) => c.url.includes("/execution/validate"))).toEqual([]);
     expect(testId("execution-route-toggle")).not.toBeNull();
+  });
+
+  it("subdues the collapsed route trigger when compact and healthy, and restores emphasis when expanded or blocked", async () => {
+    validate = (body) => {
+      const spec = body.spec as CombinationVerdict["spec"];
+      return spec.model === "m9"
+        ? { spec, level: "blocked", recommended: false, reasons: [{ code: "model_not_offered", text: "Blocked." }] }
+        : { spec, level: "allowed", recommended: true };
+    };
+    await act(async () => root.render(
+      <ExecutionCheck compact machine="mac" launcher="claude" runtime="claude" channel="native:claude" model="m1" catalog={catalog} onPick={vi.fn()} />,
+    ));
+    await settle();
+    const toggle = testId("execution-route-toggle")!;
+    expect(toggle.className).toContain("text-ink-3");
+    expect(toggle.className).not.toContain("text-accent-ink");
+
+    await click(toggle);
+    expect(toggle.className).toContain("text-accent-ink");
+    await click(toggle);
+    expect(toggle.className).toContain("text-ink-3");
+
+    await act(async () => root.render(
+      <ExecutionCheck compact machine="mac" launcher="claude" runtime="claude" channel="native:claude" model="m9" catalog={catalog} onPick={vi.fn()} />,
+    ));
+    await settle();
+    expect(testId("execution-route-toggle")!.className).toContain("text-accent-ink");
   });
 });
 

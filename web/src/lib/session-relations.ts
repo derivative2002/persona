@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { cleanWorkerTitle, isAtsTaskSession } from "./agent-groups";
-import { autoOrigin } from "./conversation-origins";
+import { autoOrigin, type TaskChatFallback } from "./conversation-origins";
 import { conversationPage, spacePage } from "./conversation-page";
 import { conversationTitle } from "./conversations";
 import { sessionTitle } from "./format";
@@ -51,6 +51,7 @@ interface SessionRelationsInput {
   todos: readonly Todo[];
   main?: SessionAddress & { manager?: string };
   background?: string;
+  taskChats?: TaskChatFallback;
   machineNames: ReadonlyMap<string, string>;
 }
 
@@ -155,23 +156,35 @@ function resolveDownwardDerived(
   byKey: ReadonlyMap<string, Session>,
   todos: readonly Todo[],
   machineNames: ReadonlyMap<string, string>,
+  scopedTaskIds?: ReadonlySet<string>,
 ): ConversationDerivedSummary {
   if (!current.assistant) {
     return { derivedTodos: [], derivedTotal: 0, derivedActiveCount: 0, derivedRecentAndActive: [], derivedOlder: [] };
   }
+  const todoDirection = (td: Todo): string => td.effective_direction_id?.trim() || td.direction_id?.trim() || "";
   const directOwned = todos.filter(
-    (td) => td.origin === current.session_id || td.conversation_id === current.session_id || td.supervision?.supervisor === current.session_id,
+    (td) => td.origin === current.session_id || td.conversation_id === current.session_id ||
+      td.supervision?.supervisor === current.session_id || scopedTaskIds?.has(td.id),
   );
-  const directOwnedIds = new Set(directOwned.map((td) => td.id));
+  const directOwnedById = new Map(directOwned.map((td) => [td.id, td]));
+  const currentIsDirection = todos.some(
+    (td) => td.effective_direction_id?.trim() === current.session_id || td.direction_id?.trim() === current.session_id,
+  );
   const parentIdsFromDirect = new Set(
     directOwned.map((td) => td.part_of?.trim()).filter((id): id is string => Boolean(id)),
   );
-  const ownedTodos = todos.filter(
-    (td) =>
-      directOwnedIds.has(td.id) ||
-      (td.part_of && directOwnedIds.has(td.part_of)) ||
-      (parentIdsFromDirect.has(td.id) && resolveTodoOriginSid(td, todos) === current.session_id),
-  );
+  const ownedTodos = todos.filter((td) => {
+    if (directOwnedById.has(td.id)) return true;
+    const parentId = td.part_of?.trim();
+    const parent = parentId ? directOwnedById.get(parentId) : undefined;
+    if (parent) {
+      const childDir = todoDirection(td);
+      if (!childDir || childDir === current.session_id || (!currentIsDirection && childDir === todoDirection(parent))) {
+        return true;
+      }
+    }
+    return parentIdsFromDirect.has(td.id) && resolveTodoOriginSid(td, todos) === current.session_id;
+  });
   const ownedTodoIds = new Set(ownedTodos.map((td) => td.id));
   const ownedTodoTitleById = new Map(ownedTodos.map((td) => [td.id, td.title]));
   const derivedMap = new Map<string, Session>();
@@ -223,18 +236,21 @@ export function resolveConversationDerived({
   conversations,
   todos,
   machineNames,
+  scopedTaskIds,
 }: {
   conversation: Session;
   sessions: readonly Session[];
   conversations: readonly Session[];
   todos: readonly Todo[];
   machineNames: ReadonlyMap<string, string>;
+  /** Task IDs a scoped history read proved for this conversation but the narrow wire row does not name. */
+  scopedTaskIds?: ReadonlySet<string>;
 }): ConversationDerivedSummary {
   const normalized = { ...conversation, assistant: true };
   const byKey = buildRelationSessionMap(sessions, conversations, normalized);
   const currentKey = sessionKey(normalized);
   const current = { ...(byKey.get(currentKey) ?? normalized), assistant: true };
-  return resolveDownwardDerived(current, currentKey, byKey, todos, machineNames);
+  return resolveDownwardDerived(current, currentKey, byKey, todos, machineNames, scopedTaskIds);
 }
 
 function directTodoOriginSid(todo: Todo | undefined): string | undefined {
@@ -428,7 +444,7 @@ export function sessionRelationRoute(link: SessionRelationLink | null | undefine
   return link.space ? spacePage(link.space, link.sid) : conversationPage(link.sid, link.mid, link.manager, undefined, true);
 }
 
-export function resolveSessionRelations({ session, sessions, conversations, todos, main, background, machineNames }: SessionRelationsInput) {
+export function resolveSessionRelations({ session, sessions, conversations, todos, main, background, taskChats, machineNames }: SessionRelationsInput) {
   const byKey = buildRelationSessionMap(sessions, conversations, session);
   const currentKey = sessionKey(session);
   const current = byKey.get(currentKey) ?? session;
@@ -447,7 +463,7 @@ export function resolveSessionRelations({ session, sessions, conversations, todo
   const resolvedOriginConv = todoOriginConv ? { ...todoOriginConv, machine_id: todoOriginConv.machine_id || main?.mid || "" } : undefined;
   const directParent = (knownParent?.session_id === main?.sid ? undefined : knownParent) ?? resolvedOriginConv;
   const parentRef = knownParent ? address(knownParent) : parents[0];
-  const taskConversation = current.assistant && current.session_id !== main?.sid && autoOrigin(current, background) === "task";
+  const taskConversation = current.assistant && current.session_id !== main?.sid && autoOrigin(current, background, taskChats) === "task";
   const candidates = new Map<string, Session>();
   if (attachedId) {
     for (const agent of fullTodo?.agents ?? []) {
@@ -472,7 +488,7 @@ export function resolveSessionRelations({ session, sessions, conversations, todo
       }) ?? refs[0];
       if (canonical && keyOf(canonical) === keyOf(parentRef)) candidates.set(key, row);
     } else if (taskConversation) {
-      if (row.assistant && !row.archived && row.session_id !== main?.sid && autoOrigin(row, background) === "task") candidates.set(key, row);
+      if (row.assistant && !row.archived && row.session_id !== main?.sid && autoOrigin(row, background, taskChats) === "task") candidates.set(key, row);
     }
   }
   candidates.set(currentKey, current);

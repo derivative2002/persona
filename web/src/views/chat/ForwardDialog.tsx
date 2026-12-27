@@ -6,11 +6,12 @@
 // from and goes; nothing is sent until the user sends there. New agent opens New agent with the forward over its first
 // message. The lists are the sessions this page holds, read once as it opens: nothing is fetched for them.
 // Several at once (#3838): opened for one message of a chat that can pick, its first row is Select messages…, which closes
-// it and starts picking there with that message picked (lib/message-pick.ts, views/chat/Picking.tsx: they come with this
+// it and starts picking there with that message picked (lib/message-pick.ts, views/shell/chat/Picking.tsx: they come with this
 // dialog, so the chat draws them at once); opened for the picked ones, it shows them as
 // one card, and each goes as a block of its own, in the chat's order, each cut at its share (forward-block.ts forwardLimit).
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
+import { useCanPickMessages } from "../shell/chat/message-action-model";
 import { errorText, fullItem, imageURL } from "../../lib/api";
 import { fetchWithAuth } from "../../lib/url-sign";
 import { imagePayload, MAX_IMAGE } from "../../lib/attachments";
@@ -20,7 +21,9 @@ import type { ForwardBatch, ForwardDraft } from "../../lib/forward";
 import { forwardDraftOf } from "../../lib/forward-draft";
 import { forwardRuns } from "../../lib/forward-group";
 import { forwardLimit, forwardRef, forwardRoute } from "../../lib/forward-block";
-import { forwardBlocks, keyOf, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
+import { forwardBlocks, keyOf, orderKey, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
+import { useHubAgentSearch } from "../palette/hub-agent-search";
+import { HubSearchStatus, hubSettled } from "../palette/HubSearchStatus";
 import { agentRowOrder } from "../../lib/agent-row-order";
 import { byUpdated, priorityOrder } from "../../lib/agent-sort";
 import { currentAgentSort } from "../../lib/agents-display";
@@ -33,7 +36,8 @@ import { sidebarAgentsOrder } from "../../lib/sidebar-order";
 import { recentCount } from "../../lib/sidebar-recent";
 import { smartAgentOrder } from "../../lib/smart-agent-sort";
 import { stateOf } from "../../lib/format";
-import { addContext, whenComposer, type ContextRef } from "../../lib/links";
+import { addContext, type ContextRef } from "../../lib/links";
+import { whenComposer } from "../../lib/link-more";
 import { agentLabel } from "../../lib/mentions";
 import { machineWithHub } from "../../lib/mesh";
 import { openNewAgent } from "../../lib/new-agent";
@@ -52,23 +56,23 @@ import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { conversationTitle } from "../assistant/conversations";
 import { sidebarConversations } from "../SidebarDirections";
-import { personaChatOrder } from "../sidebar-persona-order";
+import { personaChatOrder, sidebarLeaders } from "../sidebar-persona-order";
 import { personaTargetGroups } from "./forward-persona-targets";
 import { projectSidebarConversations } from "../sidebar-placements";
 import { ForwardBar } from "./ForwardBar";
 import { ForwardGroupBar } from "./ForwardGroup";
-import { startPick } from "./Picking";
+import { startPick } from "../shell/chat/Picking";
 import { readPhoto } from "./queue-restore";
 
 type Target = { kind: "persona" } | { kind: "new" } | { kind: "session"; s: Session };
 
-const targetId = (x: Target) => (x.kind === "session" ? keyOf(x.s) : x.kind);
+const targetId = (x: Target) => (x.kind === "session" ? orderKey(x.s) : x.kind);
 
 /** Every chat this page holds: the Agents list's rows and the chats opened here, and Persona's conversations. Send To
  *  (views/settings/DevExportDialog.tsx) lists the same. */
 export function heldSessions(): Session[] {
   const st = getState();
-  const rows = st.features.includes(SESSIONS_LIST_FEATURE) ? [...st.sessionSummaries, ...Object.values(st.sessions).flat()] : Object.values(st.sessions).flat();
+  const rows = (st.features.includes(SESSIONS_LIST_FEATURE) ? [...st.sessionSummaries, ...Object.values(st.sessions).flat()] : Object.values(st.sessions).flat()).filter((s) => !s.unlisted);
   // a child session is no chat to forward to (#5120): it folds into its parent
   return [...foldRows(rows).filter((s) => !s.assistant), ...(st.assistant?.conversations ?? [])];
 }
@@ -89,9 +93,11 @@ export function sidebarOrderNow() {
   );
   const machines = selectSidebarMachines(st);
   const rowOrder = agentRowOrder(currentAgentSort(), "machine", { structural: machineSessionOrder(machines), updated: byUpdated, priority: priorityOrder(), smart: smartAgentOrder({ pins: st.pins, mutes: st.mutes }) });
-  // a pinned chat by its direction's name, as the sidebar's row says it
+  // Only real directions use their direction name; ordinary and pinned chats keep their own titles.
   const names = directionNamesNow();
-  const conversationTitleOf = (s: Session) => directionLabel(names, s.session_id, conversationTitle(s));
+  const leaderIds = new Set(sidebarLeaders(a));
+  const conversationTitleOf = (s: Session) =>
+    leaderIds.has(s.session_id) ? directionLabel(names, s.session_id, conversationTitle(s)) : conversationTitle(s);
   return { persona, agents: sidebarAgentsOrder(), machines: machines.map((m) => ({ id: m.id, name: machineWithHub(m.id, st.machines) })), rowOrder, conversationTitle: conversationTitleOf };
 }
 
@@ -153,7 +159,7 @@ function deliver(target: Target, refs: ContextRef[], images: DraftImage[], lost:
   }
   if (target.kind === "persona") {
     const a = getState().assistant;
-    // no main conversation yet: the new one's box (views/PersonaAssistant.tsx Starter)
+    // no main conversation yet: the new one's box (views/shell/overlays/PersonaAssistant.tsx Starter)
     place(a?.main ? `${a.machine_id}/${a.main}` : "persona-new", routed(forwardRoute(from)), images, lost);
     navigate({ name: "persona" });
     return;
@@ -171,11 +177,12 @@ export function ForwardDialog(props: { batch: ForwardBatch; open: boolean; onClo
 
 /** The message menu's Select messages (#9469): picking starts with that message, the picker never shown. */
 function StartNow({ batch, onClose }: { batch: ForwardBatch; onClose: () => void }) {
+  const canPick = useCanPickMessages();
   useEffect(() => {
     const s = batch.select;
-    if (s) s.start(startPick(s.first));
+    if (canPick && s) s.start(startPick(s.first));
     onClose();
-  }, [batch, onClose]);
+  }, [batch, canPick, onClose]);
   return null;
 }
 
@@ -187,15 +194,19 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   const draft = drafts[0];
   // what the page holds as it opens (iOS reads the list once): rows don't move under the pointer while it is open
   const held = useMemo(() => ({ sessions: heldSessions(), machines: getState().machines, assistant: getState().assistant, order: sidebarOrderNow() }), [batch]);
-  const from = `${draft.source.mid}/${draft.source.sid}`;
+  const from = orderKey({ machine_id: draft.source.mid, session_id: draft.source.sid });
   const a = held.assistant;
-  const main = a?.main ? `${a.machine_id}/${a.main}` : undefined;
+  const main = a?.main ? orderKey({ machine_id: a.machine_id, session_id: a.main }) : undefined;
   const preview = useMemo(() => {
     const refs = drafts.map((d) => forwardRef(d.raw, d.source, forwardLimit(drafts.length)));
     return forwardRuns(refs).map((run) => run.map((i) => refs[i]));
   }, [drafts]);
   // Select messages… (#3838): one message of a chat that can pick more
-  const select = drafts.length === 1 ? batch.select : undefined;
+  const canPick = useCanPickMessages();
+  const select = drafts.length === 1 && canPick ? batch.select : undefined;
+  // what is typed also asks the hub for the Agents the page does not hold; they come after the rows shown
+  const hub = useHubAgentSearch({ query, on: open, loaded: held.sessions });
+  const found = useMemo(() => hub.finds.map((f) => f.s), [hub.finds]);
   const blocks = useMemo(
     () =>
       forwardBlocks({
@@ -205,8 +216,10 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
         ...held.order,
         query,
         online: (mid) => held.machines.find((m) => m.id === mid)?.online === true,
+        found,
+        foundTitle: t("chat-forwardto.other_agents"),
       }),
-    [held, from, main, query],
+    [held, from, main, query, found],
   );
   const machineOf = rowMachine(held.machines);
 
@@ -267,7 +280,7 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
                   <span aria-hidden className="flex size-7 shrink-0 items-center justify-center rounded-control bg-field text-ink-2 shadow-hairline">
                     <Icon name="check" size={14} />
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink">{t("chat-forwardto.select_messages")}</span>
+                  <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{t("chat-forwardto.select_messages")}</span>
                 </button>
               )}
               {select && <hr aria-hidden className="mx-2.5 my-1 border-line" />}
@@ -279,7 +292,7 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
             <Block key={block.id} block={block}>
               {(group) => group.sessions.map((s) => (
                 <TargetRow
-                  key={keyOf(s)}
+                  key={orderKey(s)}
                   s={s}
                   title={targetTitle(s, held.order.conversationTitle)}
                   machine={machineOf(s, group)}
@@ -290,14 +303,15 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
               ))}
             </Block>
           ))}
-          {query.trim() && !blocks.length && (
-            <p className="px-2.5 py-6 text-center text-[12.5px] text-ink-3" data-forward-none>
+          {query.trim() && <HubSearchStatus search={hub} />}
+          {query.trim() && !blocks.length && hubSettled(hub) && (
+            <p className="px-2.5 py-6 text-center text-meta text-ink-3" data-forward-none>
               {t("chat-forwardto.no_match")}
             </p>
           )}
         </div>
         {error && (
-          <p role="alert" className="text-[12px] text-red">
+          <p role="alert" className="text-meta text-red">
             {error}
           </p>
         )}
@@ -343,8 +357,8 @@ export function FixedRow({ icon, title, detail, busy, disabled, onClick, id }: {
         <Icon name={icon} size={14} />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-medium text-ink">{title}</span>
-        <span className="block truncate text-[11.5px] text-ink-3">{detail}</span>
+        <span className="block truncate text-meta font-medium text-ink">{title}</span>
+        <span className="block truncate text-submeta text-ink-3">{detail}</span>
       </span>
       {busy && <Spinner size={13} />}
     </button>
@@ -356,19 +370,19 @@ export function FixedRow({ icon, title, detail, busy, disabled, onClick, id }: {
 export function TargetRow({ s, title, machine, busy, disabled, onClick }: { s: Session; title?: string; machine?: string; busy: boolean; disabled: boolean; onClick: () => void }) {
   const st = stateOf(s);
   return (
-    <button type="button" className={ROW} disabled={disabled && !busy} onClick={onClick} data-forward-target={keyOf(s)}>
+    <button type="button" className={ROW} disabled={disabled && !busy} onClick={onClick} data-forward-target={orderKey(s)}>
       <span aria-hidden className={cx("flex size-7 shrink-0 items-center justify-center rounded-control", s.assistant ? "bg-accent-tint text-accent-ink" : "bg-field shadow-hairline")}>
         {s.assistant ? <Icon name="spark" size={14} /> : <SessionMark s={s} size={14} decorative />}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-medium text-ink">{title ?? targetTitle(s, (x) => conversationTitle(x))}</span>
-        <span className="block truncate text-[11.5px] text-ink-3">{targetDetail(s, machine)}</span>
+        <span className="block truncate text-meta font-medium text-ink">{title ?? targetTitle(s, (x) => conversationTitle(x))}</span>
+        <span className="block truncate text-submeta text-ink-3">{targetDetail(s, machine)}</span>
       </span>
       {busy ? (
         <Spinner size={13} />
       ) : (
         !s.assistant && (
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px] whitespace-nowrap text-ink-3">
+          <span className="flex shrink-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3">
             <StatusMark state={st} size="sm" label={false} />
             {STATE_LABEL[st]}
           </span>

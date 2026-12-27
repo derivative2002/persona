@@ -2,6 +2,7 @@
 // Organizes proactive runs (routines, watches, lazy AI twin), consolidated conversation/follow-up flow,
 // task dispatch & trust rules, agent follow-up, flat supervision & orchestration, session triage,
 // and consolidated session compaction & idle release.
+import { placementAction } from "../../lib/ui-placement-menu";
 import { Suspense, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { moduleById, moduleOn, useModuleStates } from "../../core/module-host";
 import { moduleSwitchedOff } from "../../core/module-switch";
@@ -12,18 +13,27 @@ import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
-import { integrationHref } from "../../lib/settings-href";
+import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR } from "../../lib/agent-permission-copy";
+import { integrationHref, settingsHref } from "../../lib/settings-href";
+import { githubAuthSettingsHref } from "../../lib/delivery-verification";
+import { useDeliveryGateAuthStatus } from "../../lib/useDeliveryGateAuthStatus";
 import { refreshAssistant, useStore } from "../../lib/store";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { usePublicUIPlacementsCapabilities } from "../../lib/ui-placements-plan";
+import { useMedia } from "../../lib/viewport";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
+import { SHEET_QUERY } from "../../ui/overlay";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
 import type { AutoCompactProfile } from "../settings/AutoCompactSettings";
 import { AutoFreshSegmentControl } from "../settings/AutoFreshSegmentControl";
-import type { AutoFreshSegmentSettings, TodosV2AttentionPrefs } from "../../lib/types";
+import type { AutoFreshSegmentSettings, GitHubAuthStatus, TodosV2AttentionPrefs } from "../../lib/types";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
+import { DeliveryGateAuthStatus } from "../../ui/DeliveryGateAuthStatus";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { MainBackgroundDetachPreview } from "../settings/MainBackgroundDetachPreview";
 import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
@@ -31,6 +41,12 @@ import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPoli
 import { hasPromptSlim, PromptSlimRows, type PromptSlimInfo } from "../settings/PromptSlimSwitches";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
+import { WatchStallSettings } from "../settings/WatchStallSettings";
+import { ReworkEscalationCard } from "../settings/ReworkEscalationCard";
+import {
+  projectUsageTaskOutcomesRow,
+  SCHEDULES_USAGE_TASK_OUTCOMES,
+} from "../assistant/schedules-automation-placements";
 import {
   SupervisionDigestRows,
   supportsSupervisionDigest,
@@ -45,8 +61,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   manager?: string;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
+  main_background_to_notifications?: boolean;
   interject_background?: boolean;
-  fold_routine_relay_replies?: boolean;
   recent_task_chats?: boolean;
   next_suggestions?: boolean;
   dashboards?: boolean;
@@ -58,6 +74,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
   tasks_kernel?: boolean;
   agent_tasks?: boolean;
@@ -67,6 +84,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   inbox_signals?: boolean;
   inbox_todo_forward?: boolean;
   idle_close_hours?: number;
+  done_close_minutes?: number;
   archive_closed_days?: number;
   main_supervises_own_tasks?: boolean;
   auto_supervision_messages?: boolean;
@@ -77,11 +95,17 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   stale_todo_brief_after_minutes?: number;
   stale_todo_owner_after_minutes?: number;
   delivery_gate?: string;
+  github_auth_status?: GitHubAuthStatus;
   orchestration_policy?: string;
   /** "model_led_retired" when the hub moved the retired model_led tier to guided. */
   orchestration_policy_notice?: string;
+  /** Unified three-tier permission level ("default" | "auto" | "bypassPermissions"). Present on unified managers. */
+  permission_tier?: string;
   task_lessons?: boolean;
   wait_until?: boolean;
+  accept_goal_landing_check?: boolean;
+  accept_unlanded_followup_required?: boolean;
+  handoff_requires_structure?: boolean;
   autopull_idle_directions?: boolean;
   supervision_batch_minutes?: number;
   claude_interactive?: boolean;
@@ -89,15 +113,16 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   cache_keepalive_minutes?: number;
   cache_keepalive_max?: number;
   work_guide?: boolean;
+  /** Task outcomes entry in usage details (#33451); absent from older hubs (row hidden). */
+  usage_task_outcomes?: boolean;
 }
 
 const MAX_ARCHIVE_DAYS = 3650;
 const MAX_IDLE_HOURS = 8760;
+const MAX_DONE_MINUTES = 525600;
 const DELIVERY_GATES = ["off", "merged", "live"] as const;
 const SUPERVISION_MODES = ["all", "outcomes", "off"] as const;
 const LEGACY_SUPERVISION_MODES = ["all", "off"] as const;
-const AGENT_CARD_SUPERVISION_SCOPES = ["main_only", "supervised", "all", "off"] as const;
-const LEGACY_AGENT_CARD_SUPERVISION_SCOPES = ["all", "off"] as const;
 const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 const ROTATION_LIMITS = [
   { field: "idle_auto_rotate_minutes", max: 10080 },
@@ -129,12 +154,6 @@ const COMPACT_TOGGLE_FIELDS = Object.keys(COMPACT_IDLE_FIELDS) as CompactToggleF
 function supervisionModeOf(info: Pick<AutomationProfile, "auto_supervision_mode" | "auto_supervision_messages"> | null | undefined): string | undefined {
   if (typeof info?.auto_supervision_mode === "string") return info.auto_supervision_mode;
   if (typeof info?.auto_supervision_messages === "boolean") return info.auto_supervision_messages ? "all" : "off";
-  return undefined;
-}
-
-function agentCardSupervisionOf(info: Pick<AutomationProfile, "agent_card_supervision" | "agent_cards_to_owner"> | null | undefined): string | undefined {
-  if (typeof info?.agent_card_supervision === "string") return info.agent_card_supervision;
-  if (typeof info?.agent_cards_to_owner === "boolean") return info.agent_cards_to_owner ? "off" : "all";
   return undefined;
 }
 
@@ -178,6 +197,11 @@ function AutomationPageInner({
   const pagesAnnounced = useStore((s) => s.features.includes(ASSISTANT_PAGES_FEATURE));
   const machines = useStore((s) => s.machines);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  const publicPlacements = usePublicUIPlacements();
+  const placementCapabilities = usePublicUIPlacementsCapabilities();
+  const timelineTakenOver = placementCapabilities.timelineV2 && Boolean(publicPlacements?.layout.timeline?.adopted);
+  const phoneLayout = useMedia(SHEET_QUERY);
+  const automationPlacements = projectUsageTaskOutcomesRow(publicPlacements, phoneLayout ? "compact" : "regular");
 
   const [info, setInfo] = useState<AutomationProfile | null>(null);
   const [error, setError] = useState("");
@@ -185,7 +209,6 @@ function AutomationPageInner({
   const [busyField, setBusyField] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [inboxTwinEnabled, setInboxTwinEnabled] = useState<boolean>();
-  const relayHintId = useId();
   const inboxSignalsHintId = useId();
   const triageHintId = useId();
 
@@ -193,6 +216,7 @@ function AutomationPageInner({
     (path, init) => api(path, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), [MANAGER_HEADER]: manager } }),
     [manager],
   );
+  const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -363,10 +387,7 @@ function AutomationPageInner({
   const inboxForwardHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
   const openTaskWorkspace = () => navigate(integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager));
 
-  const agentCardSupervision = agentCardSupervisionOf(info);
-  const agentCardChoices: readonly string[] = typeof info?.agent_card_supervision === "string"
-    ? AGENT_CARD_SUPERVISION_SCOPES
-    : LEGACY_AGENT_CARD_SUPERVISION_SCOPES;
+  const hasAgentRouting = typeof info?.agent_card_supervision === "string" || typeof info?.agent_cards_to_owner === "boolean";
   const supervisionMode = supervisionModeOf(info);
   const routineMessagesOff = supervisionMode !== undefined && supervisionMode !== "all";
   const supervisionChoices: readonly string[] = typeof info?.auto_supervision_mode === "string"
@@ -377,16 +398,19 @@ function AutomationPageInner({
     || (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes)
     || (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
+  const deliveryAuthNeedsAttention = info?.delivery_gate !== undefined && info.delivery_gate !== "off"
+    && (githubAuthStatus?.state === "missing" || githubAuthStatus?.state === "error");
 
   const hasAgentFollowUp = Boolean(
     info && (
       supportsAgentAutoNaming(info)
       || typeof info.agent_tasks === "boolean"
       || typeof info.close_ended_terminals === "boolean"
-      || agentCardSupervision !== undefined
+      || hasAgentRouting
       || typeof info.inbox_signals === "boolean"
       || typeof info.inbox_todo_forward === "boolean"
       || typeof info.idle_close_hours === "number"
+      || typeof info.done_close_minutes === "number"
       || typeof info.archive_closed_days === "number"
     ),
   );
@@ -408,7 +432,6 @@ function AutomationPageInner({
   );
 
   const readOnly = !info || info.manager !== manager;
-  const relayNeedsBackground = info?.main_background_folded === false;
   const inboxSignalsNeedTwin = inboxTwinEnabled === false;
 
   return (
@@ -457,7 +480,23 @@ function AutomationPageInner({
         </PageBoundary>
       </Group>
 
-      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      {typeof info?.permission_tier === "string" && info.permission_tier !== "" ? (
+        <Group title={t("settings-park-watch.title")}>
+          <Row
+            anchor="park-watch-auto-approve"
+            label={t("settings-park-watch.auto_approve")}
+            hint={t("settings-agent-permissions.unified_managed_hint")}
+            wrapHint
+            wrapLabel
+            onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+          >
+            <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+          </Row>
+        </Group>
+      ) : (
+        <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      )}
+      <WatchStallSettings manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
 
       {/* 2. Conversation & follow-up flow: consolidates legacy single-switch cards & footers */}
       {!info && !error ? (
@@ -479,47 +518,53 @@ function AutomationPageInner({
               label={t("settings-assistantsettings.quiet_tasks")}
             />
           </Row>
-          <Row
-            anchor="background-folded"
-            label={t("settings-assistantsettings.background_folded")}
-            hint={t("settings-assistantsettings.background_folded_footer")}
-            wrapHint
-            wrapLabel
-          >
-            <Switch
-              on={info.main_background_folded ?? true}
-              disabled={busyField === "main_background_folded"}
-              onChange={(on) => void patchOptimistic("main_background_folded", { main_background_folded: on }, { refresh: true })}
-              label={t("settings-assistantsettings.background_folded")}
-            />
-          </Row>
-          {typeof info.fold_routine_relay_replies === "boolean" && (
+          {!timelineTakenOver && (
             <Row
-              anchor="relay-replies"
-              label={t("settings-assistantsettings.relay_replies")}
-              hint={t(relayNeedsBackground ? "settings-assistantsettings.relay_replies_inactive_hint" : "settings-assistantsettings.relay_replies_footer")}
-              hintId={relayHintId}
-              indented
-              muted={relayNeedsBackground}
+              anchor="background-folded"
+              label={t("settings-assistantsettings.background_folded")}
+              hint={t("settings-assistantsettings.background_folded_footer")}
               wrapHint
               wrapLabel
             >
               <Switch
-                on={info.fold_routine_relay_replies}
-                disabled={busyField === "fold_routine_relay_replies"}
-                className={relayNeedsBackground ? "opacity-60" : undefined}
-                describedBy={relayHintId}
-                onChange={(on) => void patchConfirmed(
-                  "fold_routine_relay_replies",
-                  { fold_routine_relay_replies: on },
-                  (r) => r.fold_routine_relay_replies === on,
-                  "settings-assistantsettings.relay_unconfirmed",
-                  { refresh: true },
-                )}
-                label={t("settings-assistantsettings.relay_replies")}
+                on={info.main_background_folded ?? true}
+                disabled={busyField === "main_background_folded"}
+                onChange={(on) => void patchOptimistic("main_background_folded", { main_background_folded: on }, { refresh: true })}
+                label={t("settings-assistantsettings.background_folded")}
               />
             </Row>
           )}
+          {typeof info.main_background_to_notifications === "boolean" && (
+            <div>
+              <Row
+                anchor="main-background-to-notifications"
+                label={t("settings-assistantsettings.main_background_to_notifications")}
+                hint={t("settings-assistantsettings.main_background_to_notifications_footer")}
+                wrapHint
+                wrapLabel
+              >
+                <Switch
+                  on={info.main_background_to_notifications}
+                  disabled={readOnlySession || readOnly || busyField === "main_background_to_notifications"}
+                  onChange={(on) => {
+                    if (readOnlySession || readOnly) return;
+                    void patchConfirmed(
+                      "main_background_to_notifications",
+                      { main_background_to_notifications: on },
+                      (r) => r.main_background_to_notifications === on,
+                      "settings-assistantsettings.main_background_to_notifications_unconfirmed",
+                      { refresh: true },
+                    );
+                  }}
+                  label={t("settings-assistantsettings.main_background_to_notifications")}
+                />
+              </Row>
+              <div className="px-4 pb-3 pt-0.5">
+                <MainBackgroundDetachPreview enabled={info.main_background_to_notifications} />
+              </div>
+            </div>
+          )}
+          {/* Unified follow-up delivery mode across Assistant and Agents (#32511): false = Queue (default), true = Steer. */}
           {typeof info.interject_background === "boolean" && (
             <Row
               anchor="follow-up-behavior"
@@ -678,6 +723,35 @@ function AutomationPageInner({
               <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
             </select>
           </Row>
+          {info.agent_reply_wake_default && (
+            <Row
+              anchor="reply-wake-default"
+              label={t("settings-assistantsettings.reply_wake_default")}
+              hint={t("settings-assistantsettings.reply_wake_default_hint")}
+              wrapHint
+              stackOnNarrow
+            >
+              <select
+                aria-label={t("settings-assistantsettings.reply_wake_default")}
+                value={info.agent_reply_wake_default}
+                disabled={readOnly || busyField === "agent_reply_wake_default"}
+                className={cx(settingsFieldClass, "w-full sm:w-auto")}
+                onChange={(e) => {
+                  const val = e.target.value as "immediate" | "deferred" | "none";
+                  void patchConfirmed(
+                    "agent_reply_wake_default",
+                    { agent_reply_wake_default: val },
+                    (r) => r.agent_reply_wake_default === val,
+                    "settings-assistantsettings.reply_wake_unconfirmed",
+                  );
+                }}
+              >
+                <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+                <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+                <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
+              </select>
+            </Row>
+          )}
           <WorkspaceCleanupRetentionRow
             value={info.workspace_cleanup_retention}
             disabled={readOnly || busyField === "workspace_cleanup_retention"}
@@ -720,7 +794,7 @@ function AutomationPageInner({
         <PageBoundary page="workspace-naming">
           <Suspense
             fallback={(
-              <Group anchor="workspace-naming" title={t("workspace-naming.title")}>
+              <Group anchor="workspace-naming" title={t("workspace-naming.title")} collapsible>
                 <div className="px-4 py-3"><Loading /></div>
               </Group>
             )}
@@ -731,6 +805,7 @@ function AutomationPageInner({
               version={info.workspace_naming_version}
               title={t("workspace-naming.title")}
               anchor="workspace-naming"
+              collapsible
             />
           </Suspense>
         </PageBoundary>
@@ -746,7 +821,7 @@ function AutomationPageInner({
 
       {/* 4. Agent follow-up & lifecycle */}
       {hasAgentFollowUp && info && (
-        <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
+        <Group anchor="agents" title={t("settings-assistantsettings.agents_title")} collapsible>
           {supportsAgentAutoNaming(info) && (
             <AgentAutoNaming
               info={info}
@@ -798,42 +873,15 @@ function AutomationPageInner({
               />
             </Row>
           )}
-          {agentCardSupervision !== undefined && (
+          {hasAgentRouting && (
             <Row
               anchor="agent-card-supervision"
-              label={t("settings-assistantsettings.agent_card_supervision")}
-              hint={t("settings-assistantsettings.agent_card_supervision_hint")}
+              label={t("settings-agent-approval-routing.title")}
+              hint={t("settings-agent-approval-routing.open_permissions")}
               wrapHint
-              stackOnNarrow
-            >
-              <select
-                aria-label={t("settings-assistantsettings.agent_card_supervision")}
-                value={agentCardSupervision}
-                disabled={readOnly || busyField === "agent_card_supervision"}
-                className={settingsFieldClass}
-                onChange={(e) => {
-                  const scope = e.target.value;
-                  const body = typeof info.agent_card_supervision === "string"
-                    ? { agent_card_supervision: scope }
-                    : { agent_cards_to_owner: scope === "off" };
-                  void patchConfirmed(
-                    "agent_card_supervision",
-                    body,
-                    (r) => agentCardSupervisionOf(r) === scope,
-                    "settings-assistantsettings.agent_card_supervision_unconfirmed",
-                  );
-                }}
-              >
-                {!agentCardChoices.includes(agentCardSupervision) && (
-                  <option value={agentCardSupervision} disabled>{agentCardSupervision}</option>
-                )}
-                {agentCardChoices.map((scope) => (
-                  <option key={scope} value={scope}>
-                    {t(`settings-assistantsettings.agent_card_supervision_${scope}`)}
-                  </option>
-                ))}
-              </select>
-            </Row>
+              wrapLabel
+              onClick={() => navigate(settingsHref("safety", null, false, manager) + "#agent-approval-routing")}
+            />
           )}
           {typeof info.inbox_signals === "boolean" && (
             <Row
@@ -899,6 +947,22 @@ function AutomationPageInner({
               <span className="whitespace-nowrap">{t("settings-assistantsettings.idle_close_unit")}</span>
             </Row>
           )}
+          {typeof info.done_close_minutes === "number" && (
+            <Row
+              label={t("settings-assistantsettings.done_close")}
+              hint={t("settings-assistantsettings.done_close_hint")}
+              wrapHint
+            >
+              <IntegerField
+                value={info.done_close_minutes}
+                max={MAX_DONE_MINUTES}
+                label={t("settings-assistantsettings.done_close")}
+                disabled={busyField === "done_close_minutes"}
+                onCommit={(minutes) => void patchOptimistic("done_close_minutes", { done_close_minutes: minutes })}
+              />
+              <span className="whitespace-nowrap">{t("settings-assistantsettings.done_close_unit")}</span>
+            </Row>
+          )}
           {typeof info.archive_closed_days === "number" && (
             <Row
               label={t("settings-assistantsettings.archive_closed")}
@@ -920,7 +984,7 @@ function AutomationPageInner({
 
       {/* 5. Flat supervision & orchestration (no nested Advanced Disclosure wrapper) */}
       {hasSupervision && info && (
-        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")}>
+        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")} collapsible reveal={deliveryAuthNeedsAttention}>
           {typeof info.main_supervises_own_tasks === "boolean" && (
             <Row
               anchor="main-supervises"
@@ -1058,38 +1122,101 @@ function AutomationPageInner({
             );
           })}
           {typeof info.delivery_gate === "string" && (
-            <Row
-              anchor="delivery-gate"
-              label={t("settings-assistantsettings.delivery_gate")}
-              hint={t("settings-assistantsettings.delivery_gate_hint")}
-              wrapHint
-              stackOnNarrow
-            >
-              <select
-                aria-label={t("settings-assistantsettings.delivery_gate")}
-                value={info.delivery_gate}
-                disabled={readOnly || busyField === "delivery_gate"}
-                className={settingsFieldClass}
-                onChange={(e) => {
-                  const gate = e.target.value;
-                  void patchConfirmed(
-                    "delivery_gate",
-                    { delivery_gate: gate },
-                    (r) => r.delivery_gate === gate,
-                    "settings-assistantsettings.delivery_gate_unconfirmed",
-                  );
-                }}
+            <>
+              <Row
+                anchor="delivery-gate"
+                label={t("settings-assistantsettings.delivery_gate")}
+                hint={t("settings-assistantsettings.delivery_gate_hint")}
+                wrapHint
+                stackOnNarrow
               >
-                {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && (
-                  <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>
-                )}
-                {DELIVERY_GATES.map((gate) => (
-                  <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>
-                ))}
-              </select>
+                <select
+                  aria-label={t("settings-assistantsettings.delivery_gate")}
+                  value={info.delivery_gate}
+                  disabled={readOnly || busyField === "delivery_gate"}
+                  className={settingsFieldClass}
+                  onChange={(e) => {
+                    const gate = e.target.value;
+                    void patchConfirmed(
+                      "delivery_gate",
+                      { delivery_gate: gate },
+                      (r) => r.delivery_gate === gate,
+                      "settings-assistantsettings.delivery_gate_unconfirmed",
+                    );
+                  }}
+                >
+                  {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && (
+                    <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>
+                  )}
+                  {DELIVERY_GATES.map((gate) => (
+                    <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>
+                  ))}
+                </select>
+              </Row>
+              <DeliveryGateAuthStatus
+                deliveryGate={info.delivery_gate}
+                authStatus={githubAuthStatus}
+                githubAuthHref={githubAuthSettingsHref(manager !== defaultId ? manager : undefined)}
+              />
+            </>
+          )}
+          {typeof info.accept_goal_landing_check === "boolean" && (
+            <Row
+              anchor="accept-goal-landing-check"
+              label={t("settings-assistantsettings.accept_goal_landing_check")}
+              hint={t("settings-assistantsettings.accept_goal_landing_check_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.accept_goal_landing_check}
+                disabled={readOnly || busyField === "accept_goal_landing_check"}
+                onChange={(on) => void patchOptimistic("accept_goal_landing_check", { accept_goal_landing_check: on }, { confirmKey: "accept_goal_landing_check" })}
+                label={t("settings-assistantsettings.accept_goal_landing_check")}
+              />
             </Row>
           )}
-          {typeof info.orchestration_policy === "string" && (
+          {typeof info.accept_unlanded_followup_required === "boolean" && (
+            <Row
+              anchor="accept-unlanded-followup"
+              label={t("settings-assistantsettings.accept_unlanded_followup_required")}
+              hint={t("settings-assistantsettings.accept_unlanded_followup_required_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.accept_unlanded_followup_required}
+                disabled={readOnly || busyField === "accept_unlanded_followup_required"}
+                onChange={(on) => void patchOptimistic("accept_unlanded_followup_required", { accept_unlanded_followup_required: on }, { confirmKey: "accept_unlanded_followup_required" })}
+                label={t("settings-assistantsettings.accept_unlanded_followup_required")}
+              />
+            </Row>
+          )}
+          {typeof info.handoff_requires_structure === "boolean" && (
+            <Row
+              anchor="handoff-requires-structure"
+              label={t("settings-assistantsettings.handoff_requires_structure")}
+              hint={t("settings-assistantsettings.handoff_requires_structure_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.handoff_requires_structure}
+                disabled={readOnly || busyField === "handoff_requires_structure"}
+                onChange={(on) => void patchOptimistic("handoff_requires_structure", { handoff_requires_structure: on }, { confirmKey: "handoff_requires_structure" })}
+                label={t("settings-assistantsettings.handoff_requires_structure")}
+              />
+            </Row>
+          )}
+          {typeof info.permission_tier === "string" && info.permission_tier !== "" ? (
+            <Row
+              anchor="orchestration-policy"
+              label={t("settings-assistantsettings.orchestration_policy")}
+              hint={t("settings-agent-permissions.unified_managed_hint")}
+              wrapHint
+              wrapLabel
+              onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+            >
+              <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+            </Row>
+          ) : typeof info.orchestration_policy === "string" && (
             <OrchestrationPolicyRow
               value={info.orchestration_policy}
               notice={info.orchestration_policy_notice}
@@ -1108,6 +1235,34 @@ function AutomationPageInner({
               unconfirmedKey: "settings-assistantsettings.prompt_slim_unconfirmed",
             })}
           />
+          {/* Opt-in per-tier rework escalation ladder: its own manager-scoped JSON document and save lifecycle (#31963). */}
+          <ReworkEscalationCard disabled={readOnly} requester={scopedApi} />
+          {/* Task outcomes in Resources → Token usage: independent of dispatch_mode, off by default (#33451/#33440).
+              The row is itself a hidden-by-default placement entry; the owner reveals it in the Interface Layout
+              editor. The typeof guard keeps old hubs (no field) from rendering it; confirm + rollback stay intact. */}
+          {typeof info.usage_task_outcomes === "boolean" && automationPlacements.usageTaskOutcomesRowVisible && (
+            <Row
+              anchor="usage-task-outcomes"
+              data-ui-placement={SCHEDULES_USAGE_TASK_OUTCOMES}
+              label={t("settings-assistantsettings.usage_task_outcomes")}
+              hint={t("settings-assistantsettings.usage_task_outcomes_hint")}
+              wrapHint
+            >
+              <Switch
+                data-ui-placement={SCHEDULES_USAGE_TASK_OUTCOMES}
+                on={info.usage_task_outcomes}
+                disabled={readOnly || busyField === "usage_task_outcomes"}
+                onChange={placementAction(
+                  phoneLayout ? "compact" : "regular", "core/schedules.automation-toolbar", SCHEDULES_USAGE_TASK_OUTCOMES, "direct",
+                  (on: boolean) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
+                    confirmKey: "usage_task_outcomes",
+                    unconfirmedKey: "settings-assistantsettings.save_failed",
+                  }),
+                )}
+                label={t("settings-assistantsettings.usage_task_outcomes")}
+              />
+            </Row>
+          )}
           {typeof info.claude_interactive === "boolean" && (
             <Row
               anchor="claude-interactive"
@@ -1280,7 +1435,7 @@ function SessionCompactionGroup({
 
   return (
     <form noValidate onSubmit={(event) => void submit(event)}>
-      <Group anchor="auto-compaction" title={t("settings-autocompact.title")}>
+      <Group anchor="auto-compaction" title={t("settings-autocompact.title")} collapsible>
         {legacy && <SettingsHint caution>{t("settings-autocompact.legacy")}</SettingsHint>}
         <CompactNumberRow
           anchor="main-compact-window"
@@ -1432,7 +1587,7 @@ function CompactNumberRow({
       wrapHint
       wrapLabel
       hint={
-        <span id={hintId} title={hintText} className={invalid ? "text-red" : undefined}>
+        <span id={hintId} role={invalid ? "alert" : undefined} title={hintText} className={invalid ? "text-red" : undefined}>
           {hintText}
         </span>
       }

@@ -35,7 +35,7 @@ nonisolated enum AnswerPartMemo {
         return memo(text) { AnswerParts.split($0, lines: target.lines, bytes: target.bytes) }
     }
 
-    /// The row memo key of part `index` of the message whose key is `message` (`RowMemo.key`).
+    /// The row memo key of part `index` of the message whose key is `message` (`RowMemo.renderKey`).
     static func key(_ message: String, _ index: Int) -> String { message + "\u{1}part\(index)" }
 }
 
@@ -43,6 +43,9 @@ extension ChatLines {
     /// The chat's long finished answers as their parts (`AnswerParts`), each a line of its own; everything else as it is.
     static func splitAnswers(_ lines: [ChatLine]) -> [ChatLine] {
         var out: [ChatLine]?
+        #if os(iOS)
+        var remappedLastID: [String: String] = [:]
+        #endif
         for (n, line) in lines.enumerated() {
             guard case .row(.assistant(let item)) = line.content else {
                 out?.append(line)
@@ -54,15 +57,34 @@ extension ChatLines {
                 continue
             }
             if out == nil { out = Array(lines[..<n]) }
+            #if os(iOS)
+            if line.questionReadSpan?.lastID == item.id {
+                remappedLastID[item.id] = ChatLine.answerPartID(item.id, index: parts.count - 1)
+            }
+            #endif
             for (index, part) in parts.enumerated() {
                 var row = ChatLine.answerPart(item: item, part: part, index: index, count: parts.count)
                 #if os(iOS)
                 row.questionRead = line.questionRead
+                row.questionReadSpan = line.questionReadSpan
                 #endif
+                if index == parts.count - 1 { row.replyModel = line.replyModel }
                 out?.append(row)
             }
         }
+        #if os(iOS)
+        guard var result = out else { return lines }
+        if !remappedLastID.isEmpty {
+            for index in result.indices {
+                if let oldLast = result[index].questionReadSpan?.lastID, let newLast = remappedLastID[oldLast] {
+                    result[index].questionReadSpan?.lastID = newLast
+                }
+            }
+        }
+        return result
+        #else
         return out ?? lines
+        #endif
     }
 }
 
@@ -86,17 +108,29 @@ struct AssistantTextPart: View, Equatable {
 
     private var last: Bool { index == count - 1 }
 
+    /// Takes the list's row spacing back to the answer's own block gap.
+    static func topPadding(index: Int, gap: CGFloat) -> CGFloat {
+        index == 0 ? 0 : gap - Theme.Space.l
+    }
+
+    /// Keeps the row some height after its negative top padding. A part drawn empty (a translation with no words for
+    /// it) had none, never reported as drawn, and was taken for a missing row to build the list again for (#38608).
+    static func minimumHeight(index: Int, gap: CGFloat) -> CGFloat {
+        Theme.Space.xxs - min(0, topPadding(index: index, gap: gap))
+    }
+
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AssistantTextPart")
         #endif
-        let message = RowMemo.key(memoScope, item.id)
+        let message = RowMemo.renderKey(memoScope, item)
         let key = AnswerPartMemo.key(message, index)
         let text = RowMemo.assistant(key) { _ in AssistantRowText(part.text) } // prewarmed with the message
         let whole = last ? RowMemo.assistant(message) { _ in AssistantRowText(item.text ?? "") } : nil
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AnswerPartShown(item: item, text: text, key: key, message: message, index: index)
                 .environment(\.pressesLinks, text.pressesLinks) // #26211
+                .environment(\.drawsFormulas, text.drawsFormulas) // #36057
                 .contentShape(.rect)
                 .messageLongPress(id: item.id, card: true, part: index) {
                     AnswerPartsLift(item: item, message: message, pressed: index)
@@ -111,11 +145,12 @@ struct AssistantTextPart: View, Equatable {
         }
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(whole.map { PathRefs.unique(text.asked + $0.chips, limit: 40) } ?? text.asked)
-        .task(id: item.id) { if last { await AssistantText.preloadLinks(item) } }
+        .task(id: message) { if last { await AssistantText.preloadLinks(item) } }
         .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, showsStar: index == 0,
                           showsShortcuts: last)
+        .frame(minHeight: Self.minimumHeight(index: index, gap: part.gap), alignment: .top)
         // The list puts its own spacing between rows; the part sits where the answer's next block would.
-        .padding(.top, index == 0 ? 0 : part.gap - Theme.Space.l)
+        .padding(.top, Self.topPadding(index: index, gap: part.gap))
     }
 }
 
@@ -137,6 +172,7 @@ private struct AnswerPartShown: View {
         } original: {
             AnswerPartWords(text: text, key: key, message: message)
         }
+        .environment(\.answerFiles, RowMemo.assistant(message) { _ in AssistantRowText(item.text ?? "") }.paths.nameable)
     }
 }
 
@@ -165,7 +201,7 @@ private struct AnswerPartWords: View {
 /// of the words, its lines on the chat's in each part laid out (`ShownWords.segments`).
 struct AnswerPartsLift: View {
     var item: Item
-    /// The answer's row memo key (`RowMemo.key`).
+    /// The answer's row memo key (`RowMemo.renderKey`).
     var message: String
     var pressed: Int
     @Environment(\.liftPartRoom) private var room

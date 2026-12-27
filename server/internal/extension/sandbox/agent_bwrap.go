@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // The Linux agent sandbox uses only user and mount namespaces. In particular it does not unshare the network or pid
@@ -28,6 +29,10 @@ func linuxAgentProbe() Support {
 // The full generated profile is checked separately before each distinct agent start profile.
 func probeLinuxAgent() Support {
 	s := Support{OS: "linux"}
+	if osproc.IsHarmonyOS() {
+		s.setReason("extension-status.sandbox_harmony", nil)
+		return s
+	}
 	path, err := exec.LookPath("bwrap")
 	if err != nil {
 		s.setReason("extension-status.sandbox_no_bwrap", nil)
@@ -94,7 +99,7 @@ func LinuxAgent(bwrap string, plan AgentPlan) ([]string, error) {
 	// equivalent of Darwin's no-write rules on the data directory and every folder above it.
 	mounted := map[string]bool{"/": true}
 	for _, d := range dirs {
-		for p := filepath.Dir(d.real); p != "/" && p != "."; p = filepath.Dir(p) {
+		for p := filepath.Dir(d.real); !atWalkTop(p); p = filepath.Dir(p) {
 			if !mounted[p] {
 				args = append(args, "--bind", p, p)
 				mounted[p] = true

@@ -38,9 +38,17 @@ func ParseSyncPayload(params json.RawMessage) (proto.CodexInteractions, bool) {
 
 // StripNodeOwnedFields clears manager-owned display/policy fields on a node-reported Codex card.
 func StripNodeOwnedFields(ix proto.Interaction) proto.Interaction {
+	ix.AnswerState = proto.AnswerDelivery{}
+	ix.LintReport, ix.DraftSHA256 = nil, ""
+	return StripCardFields(ix)
+}
+
+// StripCardFields discards policy and display metadata before a card is routed.
+func StripCardFields(ix proto.Interaction) proto.Interaction {
+	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
+	ix.PlanSelfEntered = false
 	ix.MirrorOf, ix.MirrorMain = "", false
 	ix.TodoID = ""
-	ix.AnswerState = proto.AnswerDelivery{}
 	ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 	ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
 	ix.OwnerProposal, ix.NoExpiry = false, false
@@ -50,10 +58,9 @@ func StripNodeOwnedFields(ix proto.Interaction) proto.Interaction {
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand, ix.MessagePreview = nil, nil
 	}
-	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand = "", nil, false
+	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed = "", nil, false, false
 	ix = ix.WithoutQuestionBodies()
 	ix.SenderOptions, ix.DefaultSender = nil, ""
-	ix.LintReport, ix.DraftSHA256 = nil, ""
 	return ix
 }
 
@@ -189,7 +196,10 @@ func EvaluateResult(ix proto.Interaction, intent *db.CodexQuestionIntent, facts 
 }
 
 // DisplayInteraction overlays manager-owned delivery/source status onto a pending interaction copy.
-func DisplayInteraction(ix proto.Interaction, delivery proto.AnswerDelivery, terminalOnly, sourceUnknown bool, waitReason string, interruptRequested bool) proto.Interaction {
+func DisplayInteraction(ix proto.Interaction, delivery proto.AnswerDelivery, terminalOnly, sourceUnknown bool, waitReason string, interruptRequested, canSkip bool) proto.Interaction {
+	if ix.IsNativeCodexQuestion() {
+		ix.CanCancel = canSkip
+	}
 	ix.AnswerState = delivery
 	ix.TerminalOnly = ix.TerminalOnly || terminalOnly
 	ix.QuestionSourceUnavailable = sourceUnknown || ix.QuestionSourceUnavailable
@@ -268,9 +278,7 @@ type DeliveryHooks interface {
 	SetWait(reason string) bool
 	// LogWait logs a changed wait reason.
 	LogWait(reason string)
-	// MarkGone marks the delivery unconfirmed once the node no longer has the native question.
-	MarkGone()
-	// MarkFailure records the code of an attempt that failed for good.
+	// MarkFailure records a stopped delivery, including a native question awaiting its final receipt.
 	MarkFailure(ctx context.Context, code string)
 	// Finish ends the card with the answer, who gave it, and the failure code ("" once delivered).
 	Finish(r proto.Resolution, by, failure string)
@@ -305,6 +313,21 @@ func Recheck(ch chan<- struct{}) {
 	select {
 	case ch <- struct{}{}:
 	default:
+	}
+}
+
+// RecheckOnIdle wakes a queued answer when a turn ends without changing the
+// question inventory. A reconnect can put an unknown snapshot between the two.
+// This is only a hint: the node still checks the original occurrence and writer.
+func RecheckOnIdle(ch chan<- struct{}, ix *proto.Interaction, machine, previous, current string) {
+	if current != proto.StatusIdle && current != proto.StatusDone {
+		return
+	}
+	if previous != proto.StatusWorking && previous != proto.StatusBlocked && previous != proto.StatusUnknown {
+		return
+	}
+	if ix.MachineID == machine && ix.IsNativeCodexQuestion() {
+		Recheck(ch)
 	}
 }
 
@@ -351,6 +374,11 @@ func Deliver(ctx context.Context, ix proto.Interaction, r proto.Resolution, by s
 			case <-timer.C:
 			case <-recheckCh:
 				timer.Stop()
+				// The session list can turn idle just before the rollout or send lock
+				// catches up. Don't carry the busy turn's full delay across that edge.
+				if ix.IsNativeCodexQuestion() {
+					pace = retryPace{}
+				}
 			case <-interruptCh:
 				timer.Stop()
 				pace = retryPace{}
@@ -360,7 +388,8 @@ func Deliver(ctx context.Context, ix proto.Interaction, r proto.Resolution, by s
 			}
 		case proto.CodexAnswerGone, screen.PromptChanged:
 			if ix.IsNativeCodexQuestion() {
-				h.MarkGone()
+				// The native receipt, not the disappearance of the prompt, determines the outcome.
+				h.MarkFailure(ctx, proto.AnswerUnconfirmed)
 				h.Show()
 				return
 			}

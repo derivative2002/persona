@@ -30,6 +30,7 @@ import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
+import persona.core.contracts.api.PermissionTier
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JButton
@@ -94,8 +95,8 @@ internal fun followUpBehaviorLabel(immediate: Boolean): String = stringResource(
 )
 
 /**
- * Follow-up message behavior picker (#3278, #23266): Queue (default, false) or Send immediately (true),
- * shown only when the hub reports `interject_background`.
+ * Unified follow-up message behavior picker (#3278, #23266, #32511) for both Assistant and Agents:
+ * Queue (default, false) or Steer (true), shown only when the hub reports `interject_background`.
  */
 @Composable
 internal fun AssistantFollowUpBehaviorRow(
@@ -111,7 +112,7 @@ internal fun AssistantFollowUpBehaviorRow(
         leadingIcon = PersonaIcons.message,
         value = followUpBehaviorLabel(immediate),
         enabled = enabled,
-        titleLines = 2,
+        titleLines = 3,
         onClick = { choosing = true },
     )
     if (choosing && enabled) {
@@ -155,6 +156,37 @@ internal class OrchestrationNoticeSeen(context: Context) {
 
     private companion object {
         const val KEY_PREFIX = "orchestration_policy_notice."
+    }
+}
+
+/**
+ * Read-only summary card for task orchestration policy on managers that support the unified
+ * global `permission_tier` (#41305 / #41534), preserving orthogonal prompt slimming switches
+ * while guiding the user to Settings → Permissions for permission-tier edits.
+ */
+@Composable
+internal fun AssistantOrchestrationPolicyManagedCard(
+    unifiedTier: PermissionTier,
+    autonomous: Boolean,
+    enabled: Boolean,
+    onOpenPermissions: (() -> Unit)? = null,
+    slims: List<Pair<PromptSlimSwitch, Boolean>> = emptyList(),
+    onSlim: (PromptSlimSwitch, Boolean) -> Unit = { _, _ -> },
+) {
+    JCard(Modifier.testTag("assistant-orchestration-policy-managed")) {
+        JRow(
+            title = stringResource(R.string.assistant_settings_orchestration_policy),
+            value = assistantPermissionTierLabel(unifiedTier),
+            subtitle = stringResource(R.string.assistant_settings_permission_unified_managed_hint),
+            subtitleLines = 3,
+            titleLines = 2,
+            chevron = onOpenPermissions != null,
+            onClick = onOpenPermissions,
+        )
+        slims.forEach { (switch, value) ->
+            JDivider(Modifier.padding(vertical = Tokens.Space.s))
+            AssistantPromptSlimRow(switch, value, autonomous, enabled) { on -> onSlim(switch, on) }
+        }
     }
 }
 

@@ -41,6 +41,7 @@ import persona.core.contracts.api.OverviewCardSpan
 import persona.core.contracts.api.OverviewEntry
 import persona.core.contracts.api.OverviewNavigationState
 import persona.core.contracts.api.OverviewNavigationStore
+import persona.core.contracts.api.TodoSendReceiptSource
 import persona.core.designsystem.Ambience
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.GroupPosition
@@ -77,6 +78,7 @@ import persona.core.domain.tasks.OverviewActiveItem
 import persona.core.domain.tasks.OverviewGreetingBucket
 import persona.core.domain.tasks.OverviewSnapshot
 import persona.core.domain.tasks.OverviewUnreadItem
+import persona.core.domain.tasks.TodoImagesSource
 import persona.core.domain.tasks.overviewGreetingBucket
 import persona.feature.assistant.NeedsYouLine
 import persona.feature.assistant.R
@@ -85,6 +87,7 @@ import persona.feature.assistant.R
 data class OverviewActions(
     val onOpenMainChat: () -> Unit = {},
     val onOpenTodo: (String) -> Unit = {},
+    val onViewFinished: (OverviewUnreadItem.TodoFinished) -> Unit = {},
     val onOpenTodos: () -> Unit = {},
     val onOpenAgent: (SessionKey) -> Unit = {},
     val onOpenAgents: () -> Unit = {},
@@ -93,6 +96,10 @@ data class OverviewActions(
     val onOpenNeedsYouLine: (NeedsYouLine) -> Unit = {},
     val onOpenExtensionRoute: (ExtensionUiRoute) -> Unit = {},
     val onAnswerDecision: OverviewDecisionSubmitter? = null,
+    val onDeclineBlockedDecision: OverviewBlockedDecliner? = null,
+    val onOpenTerminal: ((SessionKey) -> Unit)? = null,
+    val sendReceipts: TodoSendReceiptSource? = null,
+    val todoImages: TodoImagesSource? = null,
 )
 
 /**
@@ -145,6 +152,7 @@ fun OverviewScreen(
             prefs = navState.entries,
             extensionOf = { it.extension },
             idOf = { it.id },
+            isExtensionSlot = { it.placement == "overview_card" },
         )
     }
     val runs = remember(arranged) { overviewRuns(arranged) }
@@ -488,7 +496,10 @@ private fun OverviewUnreadRow(item: OverviewUnreadItem, actions: OverviewActions
                 subtitle = stringResource(R.string.assistant_overview_unread_todo_subtitle),
                 subtitleLines = 1,
                 modifier = Modifier.testTag("overview-unread-todo-${item.todo.id}"),
-                onClick = { actions.onOpenTodo(item.todo.id) },
+                onClick = {
+                    actions.onViewFinished(item)
+                    actions.onOpenTodo(item.todo.id)
+                },
                 leading = { JIcon(PersonaIcons.done, null, tint = palette.done.dot) },
             )
         }

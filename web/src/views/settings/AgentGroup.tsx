@@ -2,7 +2,7 @@
 // is the hub's, so every browser shows the same (lib/workspace-board-setting.ts).
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
-import { showTurnedOnPage } from "../../lib/sidebar-pages";
+import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setWorkspaceBoardEnabled, useWorkspaceBoardSetting } from "../../lib/workspace-board-setting";
 import { Spinner, toast } from "../../ui/atoms";
 import { Group, Row, RowFailed, Switch } from "./SettingsParts";
@@ -19,7 +19,7 @@ export function AgentGroup() {
   // (the switch is read again; a write the hub refuses is put back and says why)
   const readonly = board.enabled !== null && !board.canWrite && !board.error;
   return (
-    <Group title={t("workspace-board.setting_group")} anchor="agent-group">
+    <Group title={t("workspace-board.setting_group")} anchor="agent-group" collapsible reveal={board.enabled === true}>
       {board.enabled === null && board.error ? (
         <RowFailed text={t("workspaceboard.setting_failed", { error: errorText(board.error) })} retry={t("workspaceboard.retry")} onRetry={() => void board.retry()} />
       ) : (

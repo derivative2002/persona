@@ -3,6 +3,9 @@ package assistantwire
 // TaskWorkspacePath is the module's manager-local route prefix.
 const TaskWorkspacePath = "/api/v1/modules/task-workspace"
 
+// TaskWorkspaceModule is the built-in module id that owns TaskWorkspacePath.
+const TaskWorkspaceModule = "task-workspace"
+
 func init() {
 	Routes = append(Routes,
 		"GET "+TaskWorkspacePath+"/board",
@@ -36,6 +39,20 @@ func init() {
 		"POST "+TaskWorkspacePath+"/triage/window",
 		"GET "+TaskWorkspacePath+"/triage/window",
 		"POST "+TaskWorkspacePath+"/triage/corrections",
+		"GET "+TaskWorkspacePath+"/okr/directions/{id}",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/cycles",
+		"PUT "+TaskWorkspacePath+"/okr/directions/{id}/controls",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/collection/authorize",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/collection/run",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/observations",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/artifacts",
+		"GET "+TaskWorkspacePath+"/okr/directions/{id}/history",
+		"GET "+TaskWorkspacePath+"/okr/directions/{id}/guidance",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/guidance",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/guidance/unmute",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/proposals",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/proposals/{proposal_id}/decide",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/cycles/{cycle_id}/rollover",
 	)
 }
 

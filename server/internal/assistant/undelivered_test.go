@@ -254,7 +254,7 @@ func TestUndeliveredFromSignedOutDeviceIsDeleteOnly(t *testing.T) {
 			}
 			assertFailed := func(service *Service) []proto.UndeliveredMessage {
 				t.Helper()
-				for _, v := range service.snapshot(ctx).Sessions {
+				for _, v := range service.snapshotWithCards(ctx).Sessions {
 					if v.SessionID == "conv1" {
 						rows := v.Undelivered
 						if len(rows) > 0 && rows[0].ID == "signed-out" && rows[0].State == proto.UndeliveredFailed &&
@@ -476,7 +476,7 @@ func TestFleetUndeliveredBroadcast(t *testing.T) {
 // A refusal for good (the manager's own, or a node's with a code) is no passing failure: conversation_send fails and
 // nothing is queued.
 func TestConversationSendRefusedForGoodIsNotQueued(t *testing.T) {
-	for _, refusal := range []error{errors.New("the picked model is gone"), &rpc.Error{Code: "launcher_missing", Message: "no launcher"}} {
+	for _, refusal := range []error{errors.New("the picked model is gone"), &rpc.Error{Code: "conversation_deleted", Message: "deleted"}} {
 		s, f := newQuietService(t)
 		f.mu.Lock()
 		f.failAssistant = refusal

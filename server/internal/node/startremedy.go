@@ -43,7 +43,7 @@ func (n *Node) keptTabFreeLocked(pane string, k keptStart) bool {
 	if !time.Now().Before(k.until) {
 		return false
 	}
-	if _, bound := n.panes[pane]; bound {
+	if n.panes.Session(pane) != "" {
 		return false
 	}
 	for _, a := range n.agents {
@@ -86,7 +86,7 @@ func (n *Node) startKeys(ctx context.Context, pane, text string, keys []string) 
 		return refusal("too_large", "start.keys types at most 32 characters and 8 keys", nil)
 	}
 	// start.keys must not type into a pane that another request claims as a fresh start while it waits.
-	unlock := n.typing.lock(workAgentPaneLockPrefix + pane)
+	unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + pane)
 	defer unlock()
 	if _, ok := n.keptStartTab(pane); !ok {
 		return errStartTabGone

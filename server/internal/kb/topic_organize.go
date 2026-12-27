@@ -233,7 +233,8 @@ func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock
 			want = kbwire.TopicBatchPending
 		}
 		switch {
-		case join == nil || join.By != writer || join.State != want:
+		case join == nil || join.By != writer || join.State != want ||
+			want == kbwire.TopicBatchApplied && join.Applier != writer: // a batch the user confirmed is the user's now
 			return done(TopicOrganizeResult{}, fmt.Errorf("%w: batch %s is not an open %s batch of this writer", ErrInvalidOrganize, o.Batch, want))
 		case len(join.Edits) >= maxBatchEdits:
 			return done(TopicOrganizeResult{}, fmt.Errorf("%w: batch %s holds %d calls already, the most a batch takes: open a new one", ErrInvalidOrganize, o.Batch, maxBatchEdits))

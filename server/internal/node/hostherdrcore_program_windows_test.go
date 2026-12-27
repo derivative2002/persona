@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -115,7 +117,7 @@ func TestHerdrCoreNativeManagedAndCodexHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := herdrCoreProgramIn(ctx).Argv; len(got) != 5 || got[3] != "-File" {
+		if got := herdrCoreProgramIn(ctx).Argv(); len(got) != 5 || got[3] != "-File" {
 			t.Fatal(got)
 		}
 	}
@@ -135,7 +137,7 @@ func TestHerdrCoreNativePowerShellFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := herdrCoreProgramIn(ctx).Argv
+	argv := herdrCoreProgramIn(ctx).Argv()
 	if argv[0] != ps || len(argv) != 5 || argv[3] != "-File" {
 		t.Fatal(argv)
 	}
@@ -146,18 +148,6 @@ func TestHerdrCoreNativePowerShellFallback(t *testing.T) {
 	t.Setenv("PERSONA_PWSH", "powershell.exe")
 	if _, err := herdrCorePowerShell(); err == nil {
 		t.Fatal("accepted Windows PowerShell 5")
-	}
-}
-
-func TestHerdrCoreNativeFinishedPrompt(t *testing.T) {
-	hc := nativeFakeHC(t)
-	h := hcHost(hc)
-	hc.setTerminals(map[string]any{"address": "t1", "state": "finished"})
-	if err := h.Prompt(context.Background(), host.PaneRef{Kind: host.HerdrCore, ID: "t1"}, "must not run"); err == nil {
-		t.Fatal("sent into exited program")
-	}
-	if len(hc.trace("terminal.send")) != 0 {
-		t.Fatal("sent after exit")
 	}
 }
 
@@ -179,28 +169,5 @@ func TestHerdrCoreNativeColdCodexDiscovery(t *testing.T) {
 	launcherCache.Unlock()
 	if loaded {
 		t.Fatal("native start loaded the shell launcher catalog")
-	}
-}
-
-func TestHerdrCoreNativeDialogKeys(t *testing.T) {
-	hc := nativeFakeHC(t)
-	h := hcHost(hc)
-	hc.setScreen("t1", "No selected")
-	hc.handle("terminal.keys", func(p map[string]any) any {
-		keys := p["keys"].([]any)
-		if len(keys) != 1 {
-			t.Errorf("batched keys: %v", keys)
-		}
-		if keys[0] == "down" {
-			hc.setScreen("t1", "Yes selected")
-		}
-		return map[string]any{}
-	})
-	if err := h.SendKeys(context.Background(), host.PaneRef{Kind: host.HerdrCore, ID: "t1"}, "down", "enter"); err != nil {
-		t.Fatal(err)
-	}
-	calls := hc.trace("terminal.keys")
-	if len(calls) != 2 || !strings.Contains(calls[0], `"down"`) || !strings.Contains(calls[1], `"enter"`) {
-		t.Fatal(calls)
 	}
 }

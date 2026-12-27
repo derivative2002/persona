@@ -73,6 +73,28 @@ export type RequestHomeRef = Pick<
   "machine_id" | "session_id" | "folded_under" | "folded_under_machine_id" | "folded_as" | "folded_side"
 >;
 
+/** Unambiguous map key for a session tuple: keeps machine and session boundaries even when either contains `/`. */
+export const sessionKey = (mid: string, sid: string) => JSON.stringify([mid, sid]);
+
+/** Row/focus key for a session: the ordinary `prefix:machine/session` spelling stays, while an id containing `/`
+ *  switches to the tuple key so two distinct workers never share a row key. */
+export const sessionRowKey = (mid: string, sid: string, prefix = "s:") =>
+  `${prefix}${mid.includes("/") || sid.includes("/") ? sessionKey(mid, sid) : `${mid}/${sid}`}`;
+
+/** Parses a `sessionRowKey` back into `[machine_id, session_id]` for ordinary and slash-containing ids alike. */
+export function parseSessionRowKey(key: string, prefix = "s:"): [string, string] | undefined {
+  if (!key.startsWith(prefix)) return;
+  const raw = key.slice(prefix.length);
+  if (raw[0] === "[") {
+    try {
+      const p = JSON.parse(raw);
+      if (typeof p?.[0] === "string" && typeof p[1] === "string") return [p[0], p[1]];
+    } catch { /* fall through */ }
+  }
+  const i = raw.indexOf("/");
+  return i < 0 ? undefined : [raw.slice(0, i), raw.slice(i + 1)];
+}
+
 /** The machine of the session a request is counted under: its parent's machine for a cross-machine folded child, else its own. */
 export function requestHomeMachine(ix: RequestHomeRef): string {
   const under = foldsUnder(ix);
@@ -85,9 +107,29 @@ export function requestHome(ix: Pick<Interaction, "session_id" | "folded_under" 
   return foldsUnder(ix) || ix.session_id;
 }
 
+/** Unambiguous key for the session a request's card belongs to (its folded parent when it has one). */
+export const homeSessionKey = (ix: RequestHomeRef) => sessionKey(requestHomeMachine(ix), requestHome(ix));
+
 /** How many of a session's folded children are working. */
 export function runningChildren(s: Session): number {
   return s.children?.working ?? 0;
+}
+
+const AGY_EMBEDDED_UUID_RE = /@([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const AGY_STANDALONE_UUID_RE = /^(?:agy2?|desktop-agy)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function isAgySession(s: Pick<Session, "agent">): boolean {
+  return s.agent === "agy" || s.agent === "agy2" || s.agent === "antigravity-desktop";
+}
+
+function subagentDedupeKey(mid: string, sid: string, agyParent: boolean): string {
+  if (agyParent) {
+    const embedded = AGY_EMBEDDED_UUID_RE.exec(sid);
+    if (embedded) return rowKey(mid, `agy-conv:${embedded[1].toLowerCase()}`);
+    const standalone = AGY_STANDALONE_UUID_RE.exec(sid);
+    if (standalone) return rowKey(mid, `agy-conv:${standalone[1].toLowerCase()}`);
+  }
+  return rowKey(mid, sid);
 }
 
 /** Unified parent-row subagent rollup (DESIGN_SYSTEM, Principle 4):
@@ -106,10 +148,13 @@ export function childRollup(s: Session | undefined, childrenRows?: readonly Sess
   if (childNeeds > 0) return { kind: "needs_you", count: childNeeds };
 
   const childWorking = Math.max(0, (c?.working ?? 0) - (side?.working ?? 0));
+  const agyParent = isAgySession(s);
+  // Paseo and Antigravity mirror folded child sessions into embedded subagents / running_subagents; avoid double-counting.
+  const overlaps = s.source_kind === "runtime" || s.agent === "paseo" || agyParent;
   const embeddedIds = new Set<string>();
   if (s.subagents?.length) {
     for (const a of s.subagents) {
-      if (a.running) embeddedIds.add(rowKey(s.machine_id, a.session_id || `${s.session_id}@${a.id}`));
+      if (a.running) embeddedIds.add(subagentDedupeKey(s.machine_id, a.session_id || `${s.session_id}@${a.id}`, agyParent));
     }
   }
   if (childrenRows) {
@@ -118,19 +163,17 @@ export function childRollup(s: Session | undefined, childrenRows?: readonly Sess
       if (child.folded_as === "side") continue;
       const st = activityOf(child);
       if (st === "working" || Boolean(child.background_working)) {
-        runningIds.add(rowKey(child.machine_id, child.session_id));
+        runningIds.add(subagentDedupeKey(child.machine_id, child.session_id, agyParent && child.machine_id === s.machine_id));
       }
     }
-    const running = Math.max(runningIds.size, embeddedIds.size + childWorking);
+    const running = overlaps ? Math.max(runningIds.size, childWorking) : Math.max(runningIds.size, embeddedIds.size + childWorking);
     return running > 0 ? { kind: "running", count: running } : null;
   }
   if (s.subagents) {
-    const running = embeddedIds.size + childWorking;
+    const running = overlaps ? Math.max(embeddedIds.size, childWorking) : embeddedIds.size + childWorking;
     return running > 0 ? { kind: "running", count: running } : null;
   }
   const summaryRunning = typeof s.waiting === "boolean" ? (s.running_subagents ?? 0) : 0;
-  // Paseo runtime summaries mirror child sessions into background[kind=agent] -> running_subagents; avoid double-counting them.
-  const overlaps = s.source_kind === "runtime" || s.agent === "paseo";
   const running = overlaps ? Math.max(summaryRunning, childWorking) : summaryRunning + childWorking;
   return running > 0 ? { kind: "running", count: running } : null;
 }

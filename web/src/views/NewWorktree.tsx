@@ -1,11 +1,14 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../lib/api";
+import { useComposition } from "../lib/ime";
 import { defaultManager, useKnownDefault } from "../lib/manager-choice";
 import { openNewAgent } from "../lib/new-agent";
 import { getState, useStore } from "../lib/store";
 import type { Machine } from "../lib/types";
-import { useWorkspaceCatalog, workspaceTarget, type HostWorkspace, type WorkspaceCatalogSnapshot } from "../lib/workspace-catalog";
+import { useWorkspaceCatalog, type HostWorkspace, type WorkspaceCatalogSnapshot } from "../lib/workspace-catalog";
+import { workspaceTarget } from "../lib/workspace-catalog-more";
+import { groupedProjectLabel, orderedProjects } from "../lib/workspace-projects";
 import type { WorkspaceTarget } from "../lib/workspace-target";
 import { createdWorkspace, creationSession, repositoryDraft, samePlacement, sourceKey, unsupportedWorktreeParent,
   type CreationDraft, type CreationSnapshot, type RepositoryDraft } from "../lib/worktree-creation";
@@ -72,7 +75,7 @@ function NewWorktreeLoader(props: NewWorktreeProps) {
   const current = loaded?.request === request ? loaded : undefined;
   return current?.session ? <NewWorktreeOwner {...props} session={current.session} /> :
     <Dialog open title={t("worktree.dialog_title")} onClose={onClose} footer={<Button onClick={onClose}>{t("common.cancel")}</Button>}>
-      {current?.error ? <p role="alert" className="text-sm text-red">{current.error}</p> : <p role="status" className="flex gap-2 text-sm text-ink-3"><Spinner />{WORKTREE_COPY.reading}</p>}
+      {current?.error ? <p role="alert" className="text-meta text-red">{current.error}</p> : <p role="status" className="flex gap-2 text-meta text-ink-3"><Spinner />{WORKTREE_COPY.reading}</p>}
     </Dialog>;
 }
 
@@ -303,9 +306,13 @@ function Composer({
   const availableMachines = machines.filter((m) => choices.some((c) => c.target.machineId === m.id));
   const hosts = [...new Set(choices.filter((c) => c.target.machineId === source.mid).map((c) => c.target.host))];
   const sameHost = choices.filter((c) => c.target.machineId === source.mid && c.target.host === (source.host || ""));
-  const projects = [...new Map(sameHost.map((c) => [projectOf(c.row), c.row])).entries()];
-  const parents: WorkspaceTarget[] = catalogRows.filter((w) => w.machine_id === source.mid && w.source === source.host
-    && (!isFolder(w.workspace_kind) || has("folder_parent"))).map((w) => workspaceTarget(w, catalog.owner, catalog.manager));
+  const projects = orderedProjects([...new Map(sameHost.map((c) => [projectOf(c.row), c.row])).entries()], ([, w]) => w);
+  const projectLabels = groupedChoiceLabels(projects.map(([, w]) => w), "project");
+  const parentRows = catalogRows.filter((w) => w.machine_id === source.mid && w.source === source.host
+    && (!isFolder(w.workspace_kind) || has("folder_parent")));
+  const parentLabels = groupedChoiceLabels(parentRows, "parent");
+  const parents: WorkspaceTarget[] = orderedProjects(parentRows, (w) => w)
+    .map((w) => workspaceTarget(w, catalog.owner, catalog.manager));
   if (draft.parent && !parents.some((p) => p.workspaceId === draft.parent?.workspaceId && samePlacement(source, p)) && samePlacement(source, draft.parent)) parents.unshift(draft.parent);
   const parentMismatch = draft.parent && !samePlacement(source, draft.parent);
   const folderParent = draft.parent && catalogRows.some((w) => w.machine_id === draft.parent!.machineId && w.source === draft.parent!.host && w.source_id === draft.parent!.workspaceId && isFolder(w.workspace_kind));
@@ -389,14 +396,14 @@ function Composer({
         <Button tone="primary" busy={sending} disabled={!validOwner || offline || (!info && !intent) || Boolean(read.error && !intent) || Boolean(parentMismatch || unsupportedParent)} onClick={submit}>
           {t(locked ? "worktree-composer.check_result" : "worktree-composer.create")}</Button>}
     </>}>
-    {!validOwner ? <Notice error>{t("worktree.owner_changed")}</Notice> : intent?.created && actual ? <div className="flex flex-col gap-3 text-sm">
+    {!validOwner ? <Notice error>{t("worktree.owner_changed")}</Notice> : intent?.created && actual ? <div className="flex flex-col gap-3 text-meta">
       <p className="font-medium text-ink">{actual.label}</p>
       <p className="break-all font-mono text-ink-2">{intent.created.path}</p>
       <p className="break-all text-ink-2">{intent.created.branch}</p>
       <p className="text-ink-3">{t("worktree-composer.created_help")}</p>
       {!agentOnly && <Button disabled={launched.current} onClick={startAgent}>{t("worktree-composer.start_agent")}</Button>}
       <Button tone="quiet" onClick={() => { if (!captureScope(source)) return; notified.current = ""; launched.current = false; session.fresh(); }}>{t("worktree-composer.create_another")}</Button>
-    </div> : <form className="flex flex-col gap-3 text-sm text-ink-2" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+    </div> : <form className="flex flex-col gap-3 text-meta text-ink-2" onSubmit={(e) => { e.preventDefault(); submit(); }}>
       <fieldset disabled={locked || !validOwner} className="flex min-w-0 flex-col gap-3">
         <div className="grid grid-cols-2 gap-3">
           <Select label={t("worktree-composer.machine")} value={source.mid} onChange={(v) => { const choice = choices.find((c) => c.target.machineId === v); if (choice) selectSource(choice.target); }}>
@@ -408,7 +415,7 @@ function Composer({
           </Select>
         </div>
         <Select label={t("worktree-composer.project")} value={project} onChange={(v) => { const choice = sameHost.find((c) => projectOf(c.row) === v); if (choice) selectSource(choice.target); }}>
-          {projects.map(([id, row]) => <option key={id} value={id}>{row.project_name || row.title || row.cwd}</option>)}
+          {projects.map(([id, row]) => <option key={id} value={id}>{projectLabels.get(row.source_id) || row.project_name || row.title || row.cwd}</option>)}
         </Select>
         <Select label={t("worktree-composer.git_source")} value={key} onChange={(v) => { const choice = sameHost.find((c) => sourceKey(toSource(c.target)) === v); if (choice) selectSource(choice.target); }}>
           {sameHost.filter((c) => projectOf(c.row) === project).map((c) => <option key={sourceKey(toSource(c.target))} value={sourceKey(toSource(c.target))}>{c.row.title || c.row.branch || c.row.cwd}</option>)}
@@ -489,9 +496,28 @@ function Composer({
       hint={t("worktree-composer.parent_help")} onChange={(v) => session.update({ parent: v === "none" ? null : v === "source" ? undefined : parents.find((p) => `parent:${p.workspaceId}` === v) })}>
       <option value="source">{t("worktree-composer.source_parent")}</option><option value="none">{t("worktree-composer.no_parent")}</option>
       {parentMismatch && <option value={`parent:${draft.parent!.workspaceId}`}>{draft.parent!.label || draft.parent!.cwd}</option>}
-      {parents.map((p) => <option key={p.workspaceId} value={`parent:${p.workspaceId}`}>{p.label || p.cwd}</option>)}
+      {parents.map((p) => <option key={p.workspaceId} value={`parent:${p.workspaceId}`}>{parentLabels.get(p.workspaceId) || p.label || p.cwd}</option>)}
     </Select>;
   }
+}
+
+/** Both selects are scoped to one computer and host. Only duplicate breadcrumbs need the directory for clarity. */
+function groupedChoiceLabels(rows: HostWorkspace[], kind: "project" | "parent") {
+  const labels = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const w of rows) {
+    const project = groupedProjectLabel(w);
+    if (!project) continue;
+    const label = kind === "project" ? project : `${project} › ${w.title || w.branch || w.cwd}`;
+    labels.set(w.source_id, label);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  for (const w of rows) {
+    const label = labels.get(w.source_id);
+    const path = kind === "project" ? w.project_path || w.cwd : w.cwd;
+    if (label && path && (counts.get(label) ?? 0) > 1) labels.set(w.source_id, `${label} · ${path}`);
+  }
+  return labels;
 }
 
 const isFolder = (kind?: string) => kind === "folder" || kind === "folder-workspace";
@@ -502,7 +528,7 @@ const sameTargetIdentity = (a: WorktreeTarget, b: WorktreeTarget): boolean =>
   && a.owner === b.owner && a.manager === b.manager;
 const freezeTarget = (target: WorktreeTarget): WorktreeTarget => Object.freeze({ ...target });
 const control = "min-h-9 w-full min-w-0 rounded-control bg-field px-3 py-2 text-sm text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]";
-function Notice({ error, children }: { error?: boolean; children: ReactNode }) { return <p role={error ? "alert" : "status"} className={cx("break-words text-sm", error ? "text-red" : "text-ink-3")}>{children}</p>; }
+function Notice({ error, children }: { error?: boolean; children: ReactNode }) { return <p role={error ? "alert" : "status"} className={cx("break-words text-meta", error ? "text-red" : "text-ink-3")}>{children}</p>; }
 function Select({ label, value, onChange, children, hint }: { label: string; value: string; onChange: (value: string) => void; children: ReactNode; hint?: string }) {
   const id = useId();
   return <div className="min-w-0"><label className="mb-1 block text-xs font-medium text-ink-2" htmlFor={id}>{label}</label>
@@ -512,8 +538,14 @@ function Select({ label, value, onChange, children, hint }: { label: string; val
 }
 function Input({ label, value, onChange, placeholder, hint, multiline, onEnter }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; hint?: string; multiline?: boolean; onEnter?: () => void }) {
   const id = useId();
-  const props = { id, className: control, value, placeholder, "aria-describedby": hint ? `${id}-hint` : undefined,
-    autoComplete: "off", spellCheck: false, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter" && onEnter) { e.preventDefault(); onEnter(); } } };
+  const ime = useComposition();
+  const props = { ...ime.handlers, onBlur: ime.onBlur, id, className: control, value, placeholder, "aria-describedby": hint ? `${id}-hint` : undefined,
+    autoComplete: "off", spellCheck: false, onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.key !== "Enter" || multiline) return;
+      const accepting = ime.busy(e.nativeEvent);
+      if (accepting || onEnter) e.preventDefault(); // Enter in a field also submits the form around it
+      if (!accepting) onEnter?.();
+    } };
   return <div className="min-w-0"><label className="mb-1 block text-xs font-medium text-ink-2" htmlFor={id}>{label}</label>
     {multiline ? <textarea {...props} rows={3} onChange={(e) => onChange(e.target.value)} /> : <input {...props} autoCapitalize="off" onChange={(e) => onChange(e.target.value)} />}
     {hint && <p id={`${id}-hint`} className="mt-1 text-xs text-ink-3">{hint}</p>}

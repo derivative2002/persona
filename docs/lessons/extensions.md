@@ -1,8 +1,177 @@
 # Lessons: extension settings lifecycle
 
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
+- Tool text and client views have separate privacy boundaries (#42467). Check the
+  serialized `no_cache` field and the generic fallback on every view with private
+  labels. Test both an explicit request and the same call on a text-only host.
+  For a capped effort page, generate more projects than bars and compare the
+  result to the original tasks. A grouped project must never become a false zero.
+
+- Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
+  Reject unknown fields and duplicate model and span pairs before selecting reminders.
+  Verify the original bytes survive a failed check and a corrected file works on the next read.
+
+- An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
+  Compare their actual local start dates and end times before taking differences.
+  Test a year with week 53, the same local cutoff across a clock change and a
+  replacement between index reads. Do not match task identities by title alone.
+
+- A new flashcard answered exactly at midnight consumes the next day's
+  allowance (#42613). Stop forecast sessions before that grade. Compare
+  generated traces against the real review queue, including short learning
+  steps, skipped local times, rest days and a nearly finished day.
+
+- A household preview copied through JSON loses the typed relation slices
+  until `Base.Check` restores them (#42513). Check the copy before simulating
+  a write. Test the same approval against a reopened store. A pending purchase
+  can reduce the shopping gap without increasing the stock available to cook.
+
+- An omitted model selects the global budget (#42229). Check tool arguments against the advertised
+  field names before decoding into a struct. A typo or a null value can otherwise look like omission.
+  Test the saved limits after a rejected call and a corrected retry in the same session.
+
+- A rolling ranking can name the wrong leader this month (#43020). Put a large usage record just
+  before the first day in the reporting time zone and a different model on the first day.
+  Check both rankings and keep the requested dates separate from what actually synced.
+
+- A saved trip can make an old preview's proposed date equal to the current departure
+  (#42281). Show the stale-preview message before treating it as a new request for
+  the same day. Test a redraw and a second save from the same old page state, and
+  check the write guard again from a separate storage handle.
+
+- A canceled booking can reverse a group balance after a reimbursement (#42547).
+  Preserve the actual receipt when excluding the canceled price. Test recovery,
+  voiding a receipt, and two writers submitting the same preview. Divide refunds
+  by magnitude and negate the result so rounding reverses the original charge.
+
+- A group-wide equal split with an omitted participant list changes meaning when
+  someone joins (#42638). Pin earlier participants before expanding a roster and
+  recheck canceled plans too. Test a renamed schema after deleting the last group.
+  Editable field labels are unsuitable for identifying a previous installation.
+
+- Deriving a plan also copies compatible fields (#42377). A copied calendar link
+  makes the next update ambiguous. Keep the duplicate as an independent plan,
+  then test that an import still finds only the original booking. Validate the
+  reverse label in every field language. It has a shorter limit than a field name.
+
+- Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
+  can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
+
+- A successful first sync does not guarantee continuous coverage (#41996). Token Usage records when
+  the last successful read started for each computer. The hub's 24-hour series includes a partial
+  ten-minute step, so allow for that step when deciding whether to request the week again.
+
+- Check compact token counts against the shared fixtures and a real budget ratio (#41765).
+  Trimming zeros from a formatted number turned 10K out of 100K into 1K out of 1K while the
+  percentage still said 10%. Let the formatter omit unused decimal places.
+
+- Atomic replacement keeps JSON readable but can still lose a budget edit (#40966). The assistant and
+  the running extension open separate handles. Lock a stable file before reading, keep the lock through
+  the rename, and record sent alerts in the same operation that selects them. Test with separate handles.
+
+- A successful budget deletion request can match nothing (#40771). Have the store report whether it
+  removed a budget while holding its lock. Check both the text and structured tool responses on a retry
+  so the assistant can tell the user whether anything changed.
+
+- Test consecutive pulls against the same alert history (#40747). Token Usage warns when a model exceeds
+  five times its hourly average. Alerting at exactly five times consumes the daily reminder, so the next
+  pull stays silent even if usage has since crossed the threshold.
+
+- GitHub settings display a snapshot of Inbox mutes (#32388). Sending it back with an unrelated CI change
+  can erase another device’s edits. Keep the writes separate. Applying a mute files open messages, so rolling
+  back a connector preference cannot undo an early Inbox write.
+
+- When a standard built-in keeps its module's connector address, count all catalog entries for that
+  resource ID (#32188). Checking only entries with a module lifecycle misses a second extension card
+  that can show the program as running while the account is signed out.
+
+- When moving a connector into a standard built-in (#31852), replay the chosen account and preferences
+  before its first poll. Drain the old watcher before starting the replacement. Restoring the legacy
+  connector in that interval starts a second producer with access to the same sealed checkpoint.
+
+- Test upgrades with the old market manifest (#32363). Giving the new manifest an old version number
+  misses the case where the registry accepts an installation but the runtime refuses its connector.
+  After a settings write, reopen the same store without the built-in and check the package and its grants.
+
+- A Messages ROWID belongs to one Mac (#31852). Bind a legacy cursor to its original Mac before the
+  first selection change, even if syncing has yet to start. Keep each Mac's position in the same
+  checkpoint as the archived page. Test a switch with an outstanding read and an admitted commit.
+
+- The connector host caches status (#31852). When a selected computer reconnects, a successful
+  check inside the program can still leave the host showing it offline. Notify the host and wake
+  the existing watcher, including when the newest conversation has stayed the same.
+
+- A disabled alias in the saved modules row may fence a retired producer (#31852). Filter those entries
+  before expanding parent switches. Filtering afterwards also drops a real disable inherited from the
+  parent, such as turning off the knowledge pages and their history importer together.
+
+- A signed package can supply a settings switch without inheriting a built-in installation (#31852).
+  Verify its declared contributions and market before projecting or writing the switch. Keep archive access
+  tied to the original installation, and check for a local rollback target even after a verified handoff.
+
+- A single call to an HTTP client can send a POST twice on a 307 or 308 redirect (#31852).
+  For an approved comment or review, count requests at the receiving server and reject redirects
+  even on the same origin. Keep signed log downloads working through GET redirects.
+
+- After a GitHub connector handback, the same slot can hold a different login at the same epoch (#31852).
+  Compare the saved sign-in on reload, retire conflicting epochs, and check the selected computer and
+  host again after a token request returns. Test a revoked login separately from restoring business data.
+
+- A trimmed build can succeed while a manager import still brings in the GitHub extension (#31852).
+  Check the command dependency graph with `go list -deps` under both `persona_without_github` and `persona_core_only`.
+
+- A reserved skill name can outlive its built-in command (#31852). Keep the name reserved for verified
+  packages even on trimmed nodes. Include the available built-ins in the Agent plugin version so a different
+  build never reuses a directory that still contains a script it cannot run.
+
+- An official package can leave a disabled built-in in its slot after uninstall (#31852). A retained space can
+  also keep its ID through restore and a second retirement. Match the retirement generation in the deletion
+  transaction and check the retained settings row before moving files. A compatible reinstall consumes that
+  row and adopts the directories even while the old business space remains detached.
+
+- A computer acknowledges a lease renewal even when the program has already stopped (#31852). Drop the
+  expiry notification and the next status reply in tests. Check that a later round recovers the program
+  and that a reply delayed across a withdrawal cannot restore the grant. Older computers report revision
+  zero even after the owner removes a computer or deletes a required secret.
+
+- During built-in migration, a disabled module ID can be a fence for an old producer (#31852). Capture prior
+  manager settings with the first migration receipt, before another program writes a fence or removes an opt-in.
+  Test each order and restart between commits. Sorting alone can make the wrong default reproducible.
+
+- A module approval covers the settings row and every projected installation (#31852). A manager mutex cannot
+  join separate commits. Check even unchanged installation revisions in the same transaction and notify runtimes
+  only after the whole batch is visible. Fail the second database write in a test as well as the second enable
+  check. Only the former proves that a successful first write rolls back.
+
+- A module PUT returns the whole switch view after committing one choice (#31852). A broken installation
+  elsewhere can make that successful write look like a failure. Test the HTTP receipt and the next startup
+  with an enabled installation whose legacy producer is marked disabled. Keep the marker in storage and
+  omit the installation from both choice lists while its identity is in doubt.
+
+- A managed key can pass a write/read test and still fail after host key rotation (#31301). Preserve the same
+  authenticated installation, name and space when checking backups and resealing both active and retained rows.
+  Test an explicit restore after rotation, not just the live installation.
+
+- A retired Web page grant does not tell you whether the owner disabled the page (#31301). Package replacement
+  retires grants too. Keep the decision outside the activation row, test pruning before reopening, and check an
+  old confirmation against the new grant even when the same bytes return.
+
+- A usable marketplace is not proof of a signed installation (#31301). Test removing the last trusted key with
+  both a staged preview and an installed package: the catalog can become unsigned, but neither package may
+  inherit that status. Test stricter page confirmation through installation too: an exact digest comparison
+  after download can accidentally block an upgrade the marketplace correctly classified as safe.
+
 - A protected drawing must reach cache eviction even when a draft or a pushed page prevents saving (#31301).
   Check both page indexes and watch writes, not just the final storage contents. A later cacheable redraw must
   not inherit loaded diff lines from a protected drawing.
+
+- A routine's installation and its delivery receipt have different lifetimes (#30994). Check the installation
+  again before accepting a plan, not when delivering a snapshot it already produced. A switch between dispatch
+  and completion must neither lose the card nor give a retry a second receipt for the same UTC occurrence.
 
 - A provider's meeting switch is a view of Recording settings, not an extension preference (#30994). Keep it out of
   configuration, credential checks and program initialization. Test a stale settings save and a different provider
@@ -63,13 +232,9 @@
 
 - A built-in manager running as its own service or in a separate network namespace must not derive extension Hub access from a shared `hub.json` copy's `listen` (#27964). Only the Hub child is direct; every other deployment sets `extmgr.Options.HubRemote` and uses the manager-scoped relay, whose target is `Options.HubURL`. `hubURL()` is the single source for `PERSONA_HUB_URL`, initialize and the sandbox egress `HubAddr`; never add a `127.0.0.1:18660` fallback for a manager. The Hub's proof and `extensions.authorize` path treats `assistant` like any other manager, so test the real relay request and its proof for that id.
 
-- Record the previous sealed page when producing Web bundle review lineage (#24161). A privileged first install
+- Record the previous sealed page when producing Web bundle upgrade lineage (#24161). A privileged first install
   adds all its actions, and an upgrade that only adds files has no previous file digests. Test both cases through
-  the installed package's review snapshot.
-
-- A model-only Web bundle review pick must clear inherited effort through the API call (#24146). The catalog clears
-  the previous model's selection, but the connection resolver can restore its configured effort. Assert the model
-  and effort in the outgoing provider request. A provider catalog can also report a level its review protocol cannot encode.
+  the installed package's sealed snapshot.
 
 - Set up fake computers before connector startup, since the first connection check reads the computer map. For
   extension restart tests that need an official market, persist a signed fixture catalog through the market API.
@@ -85,6 +250,10 @@
 
 - A registry reload can recover basic display metadata from a manifest that failed strict parsing (#18424).
   Validate setup links as the guide itself is decoded so that the recovery path can only project validated guides.
+
+- Installed page declarations outlive admission budgets (#31301). Keep their structure and permissions readable;
+  reject an over-budget page before reading its files, not the extension or its other pages. Test a registry restart
+  and re-enable using the same package that a fresh preview refuses.
 
 - Copying a local package directory erases a file's hard-link count (#22675). Check the opened source file before staging and check page links again when a preview commits, even if its content fingerprint would match. Keep the verified bytes with the page snapshot so edits to the package cannot change what later review reads.
 
@@ -114,6 +283,11 @@
 - A polled bind response replaces the client's entire prompt (#12688). Keep actionable setup diagnostics in the manager's credential-bound state rather than a request-local string. Persist only the safe outcome needed for localization; regenerate the hint and console URL for every pair poll without retrying remote configuration. Clear the outcome on pairing or credential replacement, and discard results from older credentials saves, including a save of the same app and secret. Carry the actual commit receipt out of the locked save instead of looking up the current sealed value afterward: another save can finish during post-save hooks. Check the pairing lifecycle too, since owner can change from empty to paired and back while configuration is pending. Roll back rejected writes before acknowledging them; when clearing setup guidance as part of an owner commit, restore it if that write fails so the redemption transaction can restore its owner and code.
 
 - Cua Driver (0.38) keeps one current snapshot per window, shared by every session (#7560). A `get_window_state` of a window, from any session label, replaces that window's snapshot, so element tokens another session read from it go stale. Never re-read a window an Agent or the assistant is acting in just to check something; `protectedapps` traces a token by reading only System Settings' windows. Older snapshot ids still answer `since`, from any session: a read of window W with `since: <id>` says `other_window` when the id is another window's, which is how a token is traced to its window without the call's pid (a token carries its own; Cua Driver ignores a `pid` given beside it).
+- A Cua Driver session name belongs to the connection that used it, not to the caller (#38687). Each `cua-driver mcp`
+  child is a connection, so reaping an idle child strands its names: in 0.38.0 no later child may `start_session` them
+  while the daemon runs, and a retry under the same name never works. Give the label a fresh name
+  (`docs/extensions/computer-use.md`, "Session"). A test with one shared set of ended names passes with the bug: model
+  who owns each name.
 - The hub's session list is a bounded view of a computer, not its inventory (#10941). A node lists a quiet Claude Code chat only for a week, among its 80 newest and once its transcript holds 2 KB, so a rule that lets an extension act only on listed rows takes away chats it legitimately owns, on a busy computer within two days; a stopped Agent takes no message, so for a resume nothing else brings it back. Decide such a rule where the evidence is: the hub refuses what its list says (a row in the health space) and hands an unlisted id, marked, to a node that announces the check, which knows the transcript, record and directories. Make the node's refusal byte-identical to the hub's own 404 so the extension cannot tell a health chat from no chat, set the mark after every fill so the caller cannot drop it, and keep the hub's refusal for nodes that do not announce the check: an older node starts a new conversation under any id it is given. The node's own evidence is bounded too: an engine runtime (Paseo) runs an Agent under the id Persona named it by, with no transcript under that id and nothing in the node's files once the engine stops listing it, so keep the node's record of every start the check must later recognize, and answer what does not depend on the id (the engine is away) before refusing the id. Trust only evidence no later write moves: a resume writes a terminal record anew with the folder it names, so a record says where a chat started only when nothing but the start writes it (an engine runtime's), and that mark must reach the hub's copy or a node restart loses it. Decide the id-dependent answer after every check that holds for any id, or a request those checks refuse tells the ids apart.
 
 - A display profile can outlive its connection and inherit the built-in Assistant's defaults (#17699). Bind an
@@ -122,31 +296,45 @@
 
 ## Custom Web page authorization
 
-- A package can return to an earlier digest after rollback or reinstall. Fence review completions by activation and
-  grants by receipt and revision. A confirmation carries the grant that opened it, including across revocation and
+- A successful action can outlive its page lease (#31301). Keep pending clipboard values under the same lock
+  as revocation, erase them even when no request is active, and check the complete instance on consumption.
+  Do not fall back to a temporary text area if a protected clipboard write fails. Ordinary page action
+  decoders must reject process-only copy results rather than forward the original bytes.
+- A sandboxed frame can still navigate itself. Its own `connect-src` does not cover that navigation. On Web,
+  put the guest `srcdoc` inside a second opaque document with `frame-src 'none'` so the embedding policy blocks
+  the request. Verified Electron already blocks the navigation and refuses nested sandbox launches. Bind the
+  private bridge port to the actual guest window, not just the `null` origin shared by opaque frames.
+- Check the size of a page before encoding and the size of its response after encoding. Go's JSON encoder can turn
+  a single `<` into six bytes. Relative imports and `url()` belong to the file that refers to them; resolve them
+  against the seal before the stylesheet loses its directory in the sandbox. Never copy an arbitrary URL into the frame.
+- A package can return to an earlier digest after rollback or reinstall. Bind each grant to its activation and
+  revision. A confirmation carries the grant that opened it, including across revocation and
   reauthorization of the same digest. Persist package lineage with the registry transaction so a disconnected manager
   can prove that a restored digest is a new activation. Keep the revision of each page whose sealed contents and
   backend binding are unchanged.
 - Resolve the live owner credential at the Hub and carry a one-use proof bound to the exact page decision across
   the manager relay. A personal Hub uses the `hub:` subject namespace. Serialize its page transactions with the
   first subject insertion so admissions and leases captured before enrollment fail once enrollment commits.
-- Send the Hub status's opaque revision and digest with every decision. The receipt stays bound to its page
-  activation when owner revocation advances the revision. A client can still show the verified report after revoke.
-- Bind an explicit reviewer choice to the same one-use proof (#23259). Require the manager to echo it before
-  creating the job so an older manager cannot start the automatic reviewer for that request. An in-manager API
-  review has an empty machine ID in the ledger. A node receipt still has to match its original machine binding.
-- Check isolated CLI setup against the model request as well as the command line (#23259). Codex model metadata
-  can enable patching, clocks and delegation independently of feature flags. Antigravity's init event lists its
-  process inventory. Check the selected agent and permission mode there and reject tool and subagent steps in the turn.
+- Send the Hub status's opaque revision and digest with every decision. Retiring a runtime grant on upgrade is
+  different from disabling a page. Persist the owner's revocation separately so even a signed official page stays
+  off until explicitly enabled. Revocations imported from old grants have no consent digest or provenance. Treat
+  a missing match as false and read the revocation separately: a SQL `NULL` cannot scan into a Go `bool` (#31301).
 - Keep a custom page's declarative alias on the declarative renderer and action route. Dispatch its privileged
-  actions only with the running instance's exact grant. A frame's browser-trusted click can authorize one
-  synchronous worker callback. Startup, hover, timers and promise continuations cannot borrow it.
+  actions only with the running instance's exact grant. A browser-trusted click can authorize one call during
+  event dispatch. Startup, hover and timers cannot borrow it.
 - Use the manager's full discovery list to resolve a pushed Web bundle by extension and page ID. The sidebar
   projection only has `nav_page` places. Handle the push in both Web renderers so a custom subpage opens with the
-  review and authorization gate.
+  same authorization gate.
 - A local surface directory can be a link even if every file under it is regular (#23336). Check the package root and
   the declared directory's components before discovery. Open files without following links when reading the payload
   because a development folder can change between discovery and opening.
+
+## Draining a Messages reader
+
+When changing Macs or providers, close admission and join outstanding node reads before stopping the
+connector process. Stopping it first cancels its RPC contexts and can make the switch finish while a read
+is still pending. `TestIMessageInFlightSwitchPostgres` holds a real request at the synthetic Mac and
+checks the retired reply against the archive fence.
 
 ## Settings recovery and connector identity
 
@@ -163,6 +351,10 @@
 - Manual Lark pairing has two settings writes: committing the owner/code, then enriching the contact name (#12703). Publish success audits, greetings and assistant notifications only after the owner/code write succeeds; on failure restore the pending code and allow a fresh message with the same text immediately. If only the name write fails, restore that name while retaining the durable owner. Use the real bot event path with independently failing writes to test both contracts.
 
 ## Message intake and recalls
+
+- GitHub can return 304 for page one while a later notification page still needs a retry (#31852).
+  After a failed page or unfinished detail reads, fetch the list unconditionally. Keep the stamps of
+  committed threads so the retry only fetches missing details. Test with an unchanged Last-Modified value.
 
 - Register pending owner messages before waiting on their inbound predecessor (#12644). A handed-message history cannot recognize a recall of a message still waiting in that queue. Bind both pending cancellation and handed recall evidence to the bot identity, owner, chat and message; serialize the cancellation-to-handoff transition under the same lock, and keep pending records until their handlers finish rather than evicting them with bounded history. Deduplicate pending references and reserve their queue position in one short lock even after the recent-id ring evicts them; release only the reservation owned by that handler and refresh the existing bounded recent history on completion. Bind the production connection callback to its source generation, and check that source and any supplied envelope App ID under the admission/recall lock; same-app credential refreshes retain stable pending references. After local cancellation, retain its exact source in bounded recent history with a canceled state, distinct from a handoff: the assistant recall wire carries only an id, so losing that source makes a wrong DM look unknown. Ownership evidence does not grant receive permission: reapply the current topic and mention policy after the wait. Reproduce the window with real inbound events and a fake assistant blocked inside the first handoff, then use a normal next message as the completion barrier.
 
@@ -208,13 +400,22 @@ already rang. Do not infer ownership of an old call without a receipt from a mat
   owner's alone, refuse it where the card's class is known, in the manager, for every route that reaches the same answer
   (`resolve`, `/choose` forwarded as a resolve, `/reanswer`), and keep the "no" (decline, dismiss) open so the extension can still
   stop work. Check the answer's shape by what it would do, not by one flag: a deny that also carries field values, keys or an
-  "Always" is not only a deny (`answerOnlyDeclines` in `server/internal/assistant/owner_only_cards.go`). Say it on the install
+  "Always" is not only a deny (`ownercard.AnswerOnlyDeclines`, `server/internal/assistant/ownercard`). Say it on the install
   page too: consent covers the scope's wording, so a scope that cannot do something must say so.
 - Checking the card being answered is not enough: look for what the answer leaves behind and who else holds the scope. An
   "Always allow in this session" on an ordinary card becomes a standing grant that later allows the conversation's owner-only
   cards of the same tool with no owner involved, so a non-owner's `always` is taken as a one-time allow. And every principal
   that can hold the scope (an extension's token and a scoped device credential both hold `agents.control`) goes through the
   same rule; key it on "not the owner", not on one role.
+
+## Credential action names
+
+- `connectorwire.SensitiveWriteName` reads camelCase words (`createApiToken` is create, api, token): hand it the name as
+  it came, never a lowercased or otherwise normalized copy. If the usual split finds no match, the credential check
+  also tries boundaries like the one before `Token` in `createOAuth2Token`. Other callers use the usual
+  `ActionWords` split, which keeps `2FA` together. Test every exit with the same table,
+  `server/internal/connectorwire/testdata/credential_names.json` (snake_case, camelCase, MCP-namespaced names), in the
+  form that exit is given the name.
 
 ## Machine sections that apply to a subset of computers
 
@@ -227,3 +428,12 @@ as extension and manager so switching computers starts a new render, including a
 The FreeRDP library in Guacamole 1.6.0 compares the SHA-256 fingerprint against colon-separated hex bytes.
 Normalize the pin when reading the operator configuration. A successful WebSocket handshake precedes RDP
 certificate validation. Verify that a wrong pin fails and that the correct pin delivers a desktop frame.
+
+## GitHub program handoff
+
+- Keep the Inbox cursor batch in the encrypted connector checkpoint. Publish only after a successful save.
+  On restart, merge and prune obsolete cursors before comparing the result to the stored batch.
+  A replay of the same messages should require no write.
+- A GitHub secondary limit can arrive as HTTP 403 with only a message in the response body.
+  Classify the response locally, keep the thread eligible for retry and pass the retry delay through
+  the snapshot error. Never forward the upstream message, which may echo credentials.

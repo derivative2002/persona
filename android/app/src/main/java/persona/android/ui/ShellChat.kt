@@ -39,7 +39,7 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         object : ChatActions by delegate {
             private fun confirmed(session: persona.core.contracts.Session, action: ChatAction, result: ChatActionResult): ChatActionResult {
                 // Closed or deleted: the chat and its routes go (AppNavigator.sessionClosed).
-                if ((action == ChatAction.Close || action == ChatAction.Delete) && result == ChatActionResult.Done) {
+                if ((action == ChatAction.Close || action == ChatAction.Delete) && result.isDone) {
                     closed = true
                     onClosed(session.key)
                 }
@@ -57,11 +57,14 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         return
     }
     val sessions by session.sessions.sessions.collectAsStateWithLifecycle()
+    val agentsWiringState by session.agentsWiring.state.collectAsStateWithLifecycle()
+    val archives = agentsWiringState.archives
     val routingConnection = wiring?.connection ?: session.connection
     val routingState by routingConnection.state.collectAsStateWithLifecycle()
     val routingFeatures = routingConnection.lastHello?.features.orEmpty()
     val home = rememberChildSessionHome(SessionKey(route.machineId, route.sessionId), sessions, actions,
-        routingFeatures, routingState == ConnectionState.Online, side = route.side, directSubagent = route.subagentDetail)
+        routingFeatures, routingState == ConnectionState.Online, side = route.side, directSubagent = route.subagentDetail,
+        archives = archives)
     // A link to a side session (#7944: a notification, Needs you, a search hit) opens its parent, then the side over it,
     // once: Back from the side comes to the parent.
     val landedSide = remember(home, sessions, routingFeatures) { home.shownSide(sessions, routingFeatures) }
@@ -75,6 +78,7 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     }
     val key = home.key
     val metadata = (sessions + home.rows).firstOrNull { it.key == key }
+    val historyOnly = metadata?.unlisted == true
     val managerChoice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val managerId = metadata?.manager ?: managerChoice.shown
     val assistantManagement = remember(wiring?.assistantManagement, managerId) {
@@ -87,7 +91,8 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     // The hub's leader conversations drive the chat's background-round fold (#6595), scoped to this manager.
     val assistantSnapshot by session.assistant.assistant.collectAsStateWithLifecycle()
     val machines by session.sessions.machines.collectAsStateWithLifecycle()
-    val collaborationRoles = wiring?.scope?.let { it.path == session.identity && it.hubId == managerChoice.hubId } == true &&
+    val sameAssistantHub = wiring?.scope?.let { it.path == session.identity && it.hubId == managerChoice.hubId } == true
+    val collaborationRoles = sameAssistantHub &&
         assistantSnapshot.collaborationRolesForChat(
             key, metadata?.manager, machines.firstOrNull { it.id == key.machineId }?.manager, managerId,
         )
@@ -98,8 +103,26 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         metadata?.assistant == true ||
         key == assistantSnapshot.mainSession ||
         assistantSnapshot.conversations.any { it.key == key }
+    val untitledDirection = androidx.compose.ui.res.stringResource(persona.feature.chat.R.string.chat_mention_direction_untitled)
+    val directionMentions = remember(
+        assistant, sameAssistantHub, assistantSnapshot, key, metadata?.manager, metadata?.space,
+        machines, managerId, sessions, home.rows, untitledDirection,
+    ) {
+        if (!assistant || !sameAssistantHub || !metadata?.space.isNullOrBlank()) {
+            emptyList()
+        } else {
+            assistantSnapshot.directionMentionsForChat(
+                chat = key,
+                sessionManager = metadata?.manager,
+                machineManager = machines.firstOrNull { it.id == key.machineId }?.manager,
+                requestManager = managerId,
+                liveSessions = sessions + home.rows,
+                untitled = untitledDirection,
+            )
+        }
+    }
     val preferHerdrTabName = !assistant && persona.core.contracts.GroupKeys.namespaceOf(route.machineId) in agentPreferences.herdrTabNameHubs
-    val editor = rememberChatDraftEditor(wiring, key)
+    val editor = rememberChatDraftEditor(wiring.takeUnless { historyOnly }, key)
     val storedComposer by (editor?.composer ?: remember { MutableStateFlow<ChatComposerState?>(null) }).collectAsStateWithLifecycle()
     val draftError by (editor?.error ?: remember { MutableStateFlow<Int?>(null) }).collectAsStateWithLifecycle()
     val composer = storedComposer ?: rememberChatComposerState()
@@ -125,7 +148,20 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     var terminalOpen by rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
     // Resume in Terminal (#5565): the cover resumes the stopped Agent as it comes up.
     var resumeOnOpen by rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
-    val resumer = remember(session) { SessionTerminalResumer({ session.sessions.sessions.value }, { session.agentsWiring.state.value.creation }, { session.sessions.machines.value }) }
+    val latestWorktrees by rememberUpdatedState(wiring?.worktrees)
+    val stoppedResumeCoordinator = remember(session) {
+        persona.core.domain.sort.StoppedAgentResumeCoordinator(
+            creation = { latestWorktrees?.invoke() ?: session.agentsWiring.state.value.creation },
+        )
+    }
+    val resumer = remember(session, stoppedResumeCoordinator) {
+        SessionTerminalResumer(
+            { session.sessions.sessions.value },
+            { latestWorktrees?.invoke() ?: session.agentsWiring.state.value.creation },
+            { session.sessions.machines.value },
+            coordinator = stoppedResumeCoordinator,
+        )
+    }
     var insertionFocused by remember { mutableStateOf(false) }
     var git by remember { mutableStateOf<persona.core.contracts.api.SessionGitStatus?>(null) }
     val cwd = metadata?.cwd.orEmpty()
@@ -143,10 +179,41 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     fun closeFiles() { pane = null; openedFileMachine = null; openedPath = null; openedLine = null }
     if (editor != null && storedComposer == null) return
     val hostAbilities by session.hostAbilities.collectAsStateWithLifecycle()
+    val translationSettings = wiring?.translationSettings
+    val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
     // ultracode's quota line (#582) reads this chat's hub
+    val ambientArtifactsHost = persona.feature.chat.LocalArtifactsChatHost.current
+    val currentWiring = wiring
+    val chatArtifactsHost = remember(currentWiring?.artifacts, currentWiring?.artifactsHubOrigins, currentWiring?.scope?.path, ambientArtifactsHost, navigator) {
+        val api = currentWiring?.artifacts
+        val groupScopePath = currentWiring?.scope?.path.orEmpty()
+        when {
+            api != null -> {
+                val sameHub = ambientArtifactsHost != null &&
+                    (ambientArtifactsHost.hubScopePath.isBlank() || ambientArtifactsHost.hubScopePath == groupScopePath)
+                val groupOrigins = currentWiring.artifactsHubOrigins
+                persona.feature.chat.ArtifactsChatHost(
+                    api = api,
+                    hubOrigin = if (sameHub) ambientArtifactsHost.hubOrigin else "",
+                    hubOrigins = {
+                        buildSet {
+                            addAll(groupOrigins())
+                            if (sameHub) addAll(ambientArtifactsHost.currentHubOrigins())
+                        }
+                    },
+                    hubScopePath = groupScopePath,
+                    publishingOrigin = if (sameHub) ambientArtifactsHost.publishingOrigin else "",
+                    onOpenPublishedPages = { navigator.navigate(PublishedPagesRoute) },
+                    onOpenExternalUrl = ambientArtifactsHost?.onOpenExternalUrl,
+                )
+            }
+            else -> ambientArtifactsHost
+        }
+    }
     androidx.compose.runtime.CompositionLocalProvider(
         persona.feature.chat.LocalUsageRead provides wiring?.usage,
         persona.feature.chat.LocalHostAbilities provides hostAbilities,
+        persona.feature.chat.LocalArtifactsChatHost provides chatArtifactsHost,
         persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
         persona.feature.chat.LocalSavedPromptDraftOwner provides metadata?.let {
             persona.feature.chat.savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)
@@ -155,16 +222,17 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         Box(Modifier.fillMaxSize()) {
             // Keep the composer and conversation mounted while browsing the session directory.
             ChatScreen(key, session.chats, session.sender, session.interactions, session.sessions, { if (!closed) navigator.back() },
-                onTerminal = if (terminal != null && !assistant) ({ focus.clearFocus(); resumeOnOpen = false; terminalOpen = true }) else null,
-                onResumeInTerminal = if (terminal != null && !assistant) ({ focus.clearFocus(); resumeOnOpen = true; terminalOpen = true }) else null,
+                onTerminal = if (terminal != null && !assistant && !historyOnly) ({ focus.clearFocus(); resumeOnOpen = false; terminalOpen = true }) else null,
+                onResumeInTerminal = if (terminal != null && !assistant && !historyOnly) ({ focus.clearFocus(); resumeOnOpen = true; terminalOpen = true }) else null,
                 chrome = ChatChromeBindings(
                     onFiles = if (filesAvailable) ({ open(FilesPane.Files) }) else null,
                     onGit = if (filesAvailable && git?.isRepo == true) ({ open(FilesPane.Git) }) else null,
                     gitLabel = "Git${git?.files?.size?.takeIf { it > 0 }?.let { " · $it" }.orEmpty()}",
-                    actions = actions, connection = wiring?.connection ?: session.connection, requestId = requestId, covered = pane != null || terminalOpen,
+                    actions = actions.takeUnless { historyOnly }, connection = wiring?.connection ?: session.connection, requestId = requestId, covered = pane != null || terminalOpen,
                     childSessionId = home.childSessionId.takeIf { landedSide == null },
                     lookupRows = home.rows,
                     worktrees = wiring?.worktrees,
+                    stoppedResume = stoppedResumeCoordinator.takeIf { session.demo == null },
                     assistantManagement = assistantManagement,
                     collaborationRolesEnabled = collaborationRoles,
                     execution = executionConfig,
@@ -190,6 +258,7 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                     onOpenAssistant = { navigator.navigate(persona.feature.chat.conversationRoute(it, assistant = true)) },
                     onConnectionDetails = { navigator.navigate(SettingsPageRoute(SettingsPage.Diagnostics)) },
                     files = session.files, hubScope = wiring?.scope?.path ?: session.identity, ports = wiring?.ports,
+                    reactions = wiring?.reactions,
                     onOpenPath = if (canOpenFilePath) ({ path, line -> open(FilesPane.Files, path, line) }) else null,
                     onOpenMachineFile = if (canOpenMachineFile) ({ machineId, path ->
                         val resolved = persona.core.contracts.GroupKeys.machine(machineId, persona.core.contracts.GroupKeys.namespaceOf(key.machineId))
@@ -215,30 +284,113 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                                 SettingsPageRoute(SettingsPage.StandingAuthorizations)
                         })
                     },
-                    preferHerdrTabName = preferHerdrTabName),
+                    preferHerdrTabName = preferHerdrTabName,
+                    translation = wiring?.translation,
+                    skillCatalog = wiring?.skillCatalog,
+                    swarmBoard = wiring?.swarmBoard,
+                    directionMentions = directionMentions,
+                    replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
+                    onReplyTranslationModeChange = translationSettings?.let { settings ->
+                        { mode -> settings.update { it.copy(replyMode = mode) } }
+                    },
+                    archives = archives,
+                    terminalPanes = session.panes.takeIf { !historyOnly && session.demo == null },
+                    onOpenHomeTerminal = if (session.demo == null) ({ mid, tid ->
+                        navigator.navigate(HomeTerminalRoute(machineId = mid, terminal = tid))
+                    }) else null,
+                    // Ask in the owning direction chat (#33365): carry the decision quote into that conversation's
+                    // composer without sending, then open it; the card itself stays pending.
+                    onAskDecisionInChat = { targetSid, quote ->
+                        val targetMachine = assistantSnapshot.conversations.firstOrNull { it.sessionId == targetSid }?.machineId
+                            ?.takeIf { it.isNotBlank() }
+                            ?: sessions.firstOrNull { it.sessionId == targetSid }?.machineId?.takeIf { it.isNotBlank() }
+                            ?: assistantSnapshot.mainSession?.machineId?.takeIf { it.isNotBlank() }
+                            ?: key.machineId
+                        val target = SessionKey(targetMachine, targetSid)
+                        AssistDraftBus.publish(
+                            id = "ask-direction:$targetSid:${java.util.UUID.randomUUID()}",
+                            text = quote,
+                        )
+                        AssistDraftBus.claim(AssistDraftTarget.Session(target))
+                        navigator.navigate(conversationRoute(target, assistant = true))
+                    }),
                 renderStyle = if (assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
-                composerState = composer, composerService = wiring?.composer,
+                historyReadOnly = historyOnly,
+                composerState = composer, composerService = wiring?.composer.takeUnless { historyOnly },
                 onDraftChanged = editor?.let { it::changed },
-                statusBindings = ChatStatusBindings(recovery = wiring?.recovery, draftSaveError = draftError?.let { androidx.compose.ui.res.stringResource(it) }),
+                statusBindings = ChatStatusBindings(recovery = wiring?.recovery.takeUnless { historyOnly }, draftSaveError = draftError?.let { androidx.compose.ui.res.stringResource(it) }),
                 onContextCleared = { navigator.navigate(ChatRoute(it.machineId, it.sessionId)) })
             if (pane != null && (filesAvailable || ((canOpenFilePath || (openedFileMachine != null && canOpenMachineFile)) && openedPath != null))) {
                 BackHandler { closeFiles() }
                 val targetMachine = openedFileMachine ?: key.machineId
                 val targetCwd = if (openedFileMachine != null && openedFileMachine != key.machineId) "" else cwd.ifBlank { "~" }
+                val targetMachineObj = machines.firstOrNull { it.id == targetMachine }
+                val targetWorkspaceId = if (targetMachine == key.machineId) metadata?.workspaceId?.takeIf(String::isNotBlank) else null
+                val openTerminalHere = openTerminalHereAction(
+                    panes = session.panes,
+                    machineId = targetMachine,
+                    machine = targetMachineObj,
+                    workspaceId = targetWorkspaceId,
+                    onNavigate = { terminalRoute -> navigator.navigate(terminalRoute) },
+                )
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
-                    SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = key.sessionId), targetCwd, requireNotNull(session.files), ::closeFiles, { path ->
-                        composer.value = insertFilePath(composer.value, path, insertionFocused)
-                        closeFiles()
-                        composer.focusRequest++
-                    }, initialPane = pane!!, initialPath = openedPath, initialLine = openedLine,
-                        connection = connectionState)
+                    SessionFilesScreen(
+                        session = route.copy(machineId = targetMachine, sessionId = key.sessionId),
+                        cwd = targetCwd,
+                        api = requireNotNull(session.files),
+                        onBackToChat = ::closeFiles,
+                        onInsertPath = { path ->
+                            composer.value = insertFilePath(composer.value, path, insertionFocused)
+                            closeFiles()
+                            composer.focusRequest++
+                        },
+                        onInsertReviewText = { reviewText ->
+                            composer.value = insertReviewText(composer.value, reviewText)
+                            editor?.changed(composer.draft)
+                            closeFiles()
+                            composer.focusRequest++
+                        },
+                        initialPane = pane!!,
+                        initialPath = openedPath,
+                        initialLine = openedLine,
+                        connection = connectionState,
+                        home = targetMachineObj?.home,
+                        machineOs = targetMachineObj?.os,
+                        onOpenTerminalHere = openTerminalHere,
+                    )
                 }
             }
-            if (terminal != null && !assistant) CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
+            if (terminal != null && !assistant && !historyOnly) CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
                 persona.feature.terminal.TerminalCover(
                     key, terminalOpen, { terminalOpen = false; resumeOnOpen = false }, terminal, resumer, resumeOnOpen = resumeOnOpen)
             }
         }
+    }
+}
+
+/**
+ * Builds the Open Terminal Here launcher for [machineId] (#5832), returning null when the hub lacks `pane_cwd`,
+ * the device is read-only, or the computer is offline / has no terminal engine enabled. Preserves any multi-hub
+ * namespace suffix on [machineId] when opening [TerminalRoute].
+ */
+internal fun openTerminalHereAction(
+    panes: TerminalPanes?,
+    machineId: String,
+    machine: persona.core.contracts.Machine?,
+    workspaceId: String?,
+    onNavigate: (TerminalRoute) -> Unit,
+): (suspend (folder: String) -> Unit)? {
+    if (panes == null || machineId.isBlank()) return null
+    if (!panes.opensInFolder(machineId) || !panes.canWrite(machineId)) return null
+    if (machine != null && (!machine.online || machine.engineHosts?.isEmpty() == true)) return null
+    return { folder ->
+        val opened = panes.openInFolder(machineId, folder, workspaceId)
+        val terminal = opened.terminal.trim()
+        if (terminal.isEmpty()) {
+            throw persona.core.hub.HubFailure(persona.core.hub.HubError.Protocol, retryable = false)
+        }
+        val termKey = TerminalAddress.key(machineId, terminal)
+        onNavigate(TerminalRoute(termKey.machineId, termKey.sessionId))
     }
 }
 

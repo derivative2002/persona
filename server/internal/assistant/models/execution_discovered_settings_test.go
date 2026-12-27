@@ -19,7 +19,7 @@ type discoveredSettingsHost struct {
 	*reviewPlanHost
 }
 
-func (h *discoveredSettingsHost) SavedLauncher(context.Context) (string, bool) { return "", false }
+func (h *discoveredSettingsHost) SavedLauncher(context.Context) (string, bool) { return "", true }
 func (h *discoveredSettingsHost) SameMachine(a, b string) bool                 { return a == b }
 func (h *discoveredSettingsHost) Canonical(m string) string                    { return m }
 func (h *discoveredSettingsHost) DeviceLayer() DeviceLayer                     { return nil }
@@ -104,13 +104,17 @@ func TestDiscoveredOptInSettingGetAndPrepareApply(t *testing.T) {
 	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		card := prop.CardText(lang)
-		for _, want := range []string{"Workstation A (box-a)", "Custom Wrapper (custom-wrap)", "~/bin/custom-wrap", "https://api.example.test"} {
+		if strings.Contains(card, "box-a") {
+			t.Errorf("lang=%s card shows the raw computer ID: %q", lang, card)
+		}
+		for _, want := range []string{"Workstation A", "Custom Wrapper (custom-wrap)", "~/bin/custom-wrap", "https://api.example.test"} {
 			if !strings.Contains(card, want) {
 				t.Errorf("lang=%s card %q missing %q", lang, card, want)
 			}
 		}
 	}
-	if !strings.Contains(prop.PreviewBefore(), "enabled: false") || !strings.Contains(prop.PreviewAfter(), "enabled: true") {
+	if !strings.Contains(prop.PreviewBefore(), "enabled: false") || !strings.Contains(prop.PreviewAfter(), "enabled: true") ||
+		!strings.Contains(prop.PreviewBefore(), "machine: box-a\n") || !strings.Contains(prop.PreviewAfter(), "machine: box-a\n") {
 		t.Fatalf("unexpected before/after preview:\nbefore=%s\nafter=%s", prop.PreviewBefore(), prop.PreviewAfter())
 	}
 	// Before Apply, launcher must remain disallowed.

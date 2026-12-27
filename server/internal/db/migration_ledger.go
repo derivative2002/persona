@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -39,12 +40,6 @@ type CompatibilityPolicy struct {
 	RequiredMigrations []string
 }
 
-// CurrentCompatibility declares the generations supported by this build, independently of its upgrade registry.
-func CurrentCompatibility(track MigrationTrack) CompatibilityPolicy {
-	baseline := GenerationRange{BaselineGeneration, BaselineGeneration}
-	return CompatibilityPolicy{Track: track, Read: baseline, Write: baseline}
-}
-
 // SupportsWritesAt checks both generation windows. Ledger classification also checks required milestones.
 func (p CompatibilityPolicy) SupportsWritesAt(generation int64) bool {
 	return p.Read.includes(generation) && p.Write.includes(generation)
@@ -78,6 +73,9 @@ type MigrationReceipt struct {
 const upgradePrefix = "upgrade:"
 const freshInstallReceiptID = "fresh-install"
 
+// IsFreshInstallReceipt identifies the synthetic baseline recorded by older fresh installs.
+func (r MigrationReceipt) IsFreshInstallReceipt() bool { return r.UnitID == freshInstallReceiptID }
+
 // MigrationLedger is a read snapshot of the database's ordinary migration records and controlled receipts.
 type MigrationLedger struct {
 	records      schemaRecords
@@ -85,6 +83,7 @@ type MigrationLedger struct {
 	hasPart      bool
 	hasRelations bool
 	schema       string
+	todos        todosTables
 }
 
 // ReadMigrationLedger inspects an attached database using one repeatable-read, read-only transaction. The catalog
@@ -117,6 +116,7 @@ func readMigrationLedger(ctx context.Context, tx pgx.Tx) (MigrationLedger, error
 type migrationLayout struct {
 	schema                               string
 	exists, hasPart, hasRelations, split bool
+	todos                                todosTables
 }
 
 func (l migrationLayout) relation() string {
@@ -172,12 +172,13 @@ func readMigrationLayout(ctx context.Context, q interface {
 				AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = ledger.oid AND attname = 'part' AND attnum > 0 AND NOT attisdropped)
 				AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = ledger.oid AND attname = 'version' AND atttypid = 'bigint'::pg_catalog.regtype)
 				AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conrelid = ledger.oid AND conname = 'schema_migrations_pkey')
-				AND EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace = n.oid AND relname = 'schema_migrations_version_part'), false)
+				AND EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace = n.oid AND relname = 'schema_migrations_version_part'), false),
+			`+todosTablesSQL+`
 		FROM (SELECT pg_catalog.to_regclass('schema_migrations') AS oid) resolved
 		LEFT JOIN pg_catalog.pg_class ledger ON ledger.oid = resolved.oid
 		JOIN pg_catalog.pg_namespace n ON n.oid = coalesce(ledger.relnamespace,
 			(SELECT oid FROM configured ORDER BY position LIMIT 1))`).
-		Scan(&layout.schema, &deniedSchema, &multiple, &layout.exists, &layout.hasPart, &rowSecurity, &layout.hasRelations, &layout.split)
+		Scan(&layout.schema, &deniedSchema, &multiple, &layout.exists, &layout.hasPart, &rowSecurity, &layout.hasRelations, &layout.split, &layout.todos.code)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return migrationLayout{}, errors.New("migration ledger: no target schema in search_path")
 	}
@@ -205,7 +206,7 @@ func (l migrationLayout) read(ctx context.Context, q schemaQuerier) (MigrationLe
 			return MigrationLedger{}, err
 		}
 	}
-	ledger.hasRelations, ledger.schema = l.hasRelations, l.schema
+	ledger.hasRelations, ledger.schema, ledger.todos = l.hasRelations, l.schema, l.todos
 	return ledger, nil
 }
 
@@ -266,6 +267,15 @@ func (l MigrationLedger) RequireBaseline(tracks ...MigrationTrack) error {
 		}
 	}
 	return nil
+}
+
+// Receipts returns an independent copy in generation order, including any conflicting records.
+func (l MigrationLedger) Receipts(track MigrationTrack) []MigrationReceipt {
+	receipts := slices.Clone(l.receipts[track])
+	slices.SortFunc(receipts, func(a, b MigrationReceipt) int {
+		return cmp.Compare(a.Generation, b.Generation)
+	})
+	return receipts
 }
 
 // Receipt finds a unit's durable commit record in this snapshot.
@@ -380,7 +390,7 @@ func (l MigrationLedger) Classify(p CompatibilityPolicy) (Compatibility, error) 
 
 // RequireMigrationCompatibility probes a standby's database without applying migrations.
 func RequireMigrationCompatibility(ctx context.Context, url string, policy CompatibilityPolicy) error {
-	d, err := Attach(ctx, url, HubSet)
+	d, err := Attach(ctx, url, HubSet, WithMaxConns(1))
 	if err != nil {
 		return err
 	}
@@ -416,7 +426,14 @@ func RequireExistingManagerCompatibility(ctx context.Context, url string, shared
 				return err
 			}
 		}
-		return ledger.RequireWritableAt(CurrentCompatibility(track), ledger.Generation(track))
+		policy := CurrentCompatibility(track)
+		if healthAuthorityClaimed(ledger) {
+			policy = HealthAuthorityCompatibility(policy)
+		}
+		if err := ledger.RequireWritableAt(policy, ledger.Generation(track)); err != nil {
+			return err
+		}
+		return ledger.RequireKnownManagerLayout(MigrationSteps(track))
 	})
 }
 
@@ -528,4 +545,52 @@ func (s MigrationCompatibilitySnapshot) classifyAt(p CompatibilityPolicy, gen in
 		result.Status = CompatibilityStatus{"compatible"}
 	}
 	return result, nil
+}
+
+// ValidateMigrationSteps checks the complete execution catalog against the
+// same ordinary migrations used to establish a fresh database.
+func ValidateMigrationSteps(track MigrationTrack, steps []ControlledMigration) error {
+	return validateMigrationSteps(track, steps)
+}
+
+// Check the catalog against the same embedded ordinary SQL files as Open.
+// Ad hoc migrations (including drill units) need no catalog cutoff.
+func validateMigrationSteps(track MigrationTrack, steps []ControlledMigration) error {
+	if track != HubMigrationTrack() && track != ManagerMigrationTrack() {
+		return fmt.Errorf("unknown migration track %q", track)
+	}
+	if len(steps) == 0 {
+		return nil
+	}
+	plan, err := planMigrations(migrations, []string{track.part})
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	want := int64(BaselineGeneration)
+	var cutoff int64
+	for i, step := range steps {
+		if err := step.Validate(); err != nil {
+			return fmt.Errorf("%s step %d: %w", track, i, err)
+		}
+		if step.Track != track {
+			return fmt.Errorf("%s belongs to track %s, want %s", step.ID, step.Track, track)
+		}
+		if seen[step.ID] {
+			return fmt.Errorf("duplicate %s step %q", track, step.ID)
+		}
+		seen[step.ID] = true
+		if start := step.lowestStart(); start != want {
+			return fmt.Errorf("%s starts at generation %d, want %d", step.ID, start, want)
+		}
+		want = step.TargetGeneration()
+		if step.CutoffVersion < cutoff {
+			return fmt.Errorf("%s cutoff decreased from %d to %d", step.ID, cutoff, step.CutoffVersion)
+		}
+		cutoff = step.CutoffVersion
+		if cutoff <= 0 || !slices.ContainsFunc(plan[track.part], func(f migrationFile) bool { return f.version == cutoff }) {
+			return fmt.Errorf("%s cutoff %d is not an ordinary %s migration", step.ID, cutoff, track)
+		}
+	}
+	return nil
 }

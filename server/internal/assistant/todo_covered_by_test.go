@@ -6,8 +6,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 func enableCoveredByTask(t *testing.T, s *Service) {
@@ -23,11 +21,9 @@ func seedCoveringTask(t *testing.T, s *Service, title string) Todo {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	if cur := s.todos.todos[target.ID]; cur != nil {
-		cur.Agents = append(cur.Agents, TodoAgent{MachineID: "box", SessionID: "cover-agent-1"})
+	if err := s.linkTodoAgent(context.Background(), target.ID, "box", "cover-agent-1", "", "", ""); err != nil { // stored too: a database rechecks it
+		t.Fatal(err)
 	}
-	s.todos.mu.Unlock()
 	return todoNow(s, target.ID)
 }
 
@@ -139,14 +135,17 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	}
 	target := seedCoveringTask(t, s, "Landing work")
 	enableCoveredByTask(t, s)
-	if err := s.persistCoveredBy(ctx, source.ID, target.ID); err != nil {
-		t.Fatal(err)
-	}
+	s.todos.mu.Lock()
+	s.todos.todos[source.ID].CoveredBy = target.ID
+	s.todos.mu.Unlock()
 	// Completing the covering task fires the terminal hook.
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)
 	if !ok || g.Kind != sigCoveredByDone {
 		t.Fatalf("expected covered_by_done wake, ok=%v g=%+v", ok, g)
+	}
+	if todoNow(s, source.ID).DoneAt != nil {
+		t.Fatal("coverage lookback closed its source")
 	}
 	if g.To != "conv1" {
 		t.Fatalf("look-back recipient = %q, want conv1", g.To)
@@ -156,7 +155,7 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	if n := countPendingCoveredBy(s, source.ID); n != 1 {
 		t.Fatalf("expected exactly one wake after re-evaluation, got %d", n)
 	}
-	// Digest entry renders the three-language look-back text with both titles.
+	// Digest entry renders the look-back text with both titles.
 	e, ok, retry := s.coveredByDoneDigestEntry(ctx, g, "https://hub.example")
 	if !ok || retry {
 		t.Fatalf("digest entry ok=%v retry=%v", ok, retry)
@@ -164,18 +163,6 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	for _, want := range []string{source.Title, target.Title, target.ID} {
 		if !strings.Contains(e.CoveredByDone, want) {
 			t.Fatalf("look-back text missing %q:\n%s", want, e.CoveredByDone)
-		}
-	}
-}
-
-func TestCoveredByDoneWakeLanguages(t *testing.T) {
-	for _, locale := range []string{"zh-Hans", "en", "ja"} {
-		text := prompts.RenderCoveredByDoneWake(prompts.CoveredByDoneWake{
-			Language: answerLanguage(locale), SourceID: "todo_src", SourceTitle: "Investigation",
-			TargetID: "todo_tgt", TargetTitle: "Landing", Outcome: "done",
-		})
-		if text == "" || !strings.Contains(text, "todo_tgt") {
-			t.Fatalf("%s render empty or missing target: %q", locale, text)
 		}
 	}
 }

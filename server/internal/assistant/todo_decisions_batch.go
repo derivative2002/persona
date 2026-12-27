@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -58,8 +58,7 @@ type batchDecisionResponse struct {
 func (s *Service) todoDecisionsBatchRoute() {
 	s.handle("GET /api/v1/todos/decisions/groups", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		res := s.pendingDecisionGroups(ctx, r.Header.Get(RoleHeader) == roleExtension)
@@ -74,8 +73,7 @@ func (s *Service) todoDecisionsBatchRoute() {
 		if ownerFindingDropRequest(r) {
 			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 		}
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		var in batchDecisionRequest
@@ -109,7 +107,7 @@ func validateBatchDecisionItems(raw []batchDecisionItem) ([]batchDecisionItem, e
 			return nil, fmt.Errorf("items[%d]: duplicate todo_id %q", i, todoID)
 		}
 		seen[todoID] = true
-		if err := validateBatchDecisionReply(it); err != nil {
+		if err := decisionformat.CheckReply(it.Option, it.Reply, decisionTextMax); err != nil {
 			return nil, fmt.Errorf("items[%d]: %w", i, err)
 		}
 		out = append(out, it)
@@ -124,18 +122,6 @@ func cleanBatchDecisionItem(it batchDecisionItem) batchDecisionItem {
 	it.ExpectedAskID = strings.TrimSpace(it.ExpectedAskID)
 	it.ExpectedAskedAt = strings.TrimSpace(it.ExpectedAskedAt)
 	return it
-}
-
-func validateBatchDecisionReply(it batchDecisionItem) error {
-	switch {
-	case it.Option == "" && it.Reply == "":
-		return errors.New("option or reply must be specified")
-	case it.Option != "" && it.Reply != "":
-		return errors.New("specify either option or reply, not both")
-	case utf8.RuneCountInString(it.Reply) > decisionTextMax:
-		return fmt.Errorf("reply is longer than %d characters", decisionTextMax)
-	}
-	return nil
 }
 
 // errBatchDecisionIneligible is returned by a batchDecisionGuard when an item is not allowed
@@ -197,22 +183,19 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	if t.DoneAt != nil {
 		return db.ErrTodoCompleted
 	}
-	round, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
+	ask, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
 	if err != nil {
 		return err
 	}
+	if hasFindingDropOption(ask.Options) {
+		return errBatchDecisionIneligible
+	}
 	if guard != nil {
-		ask, err := s.askRound(ctx, id, round)
-		if err != nil {
-			return err
-		}
-		if ask == nil {
-			return errAskStale
-		}
 		if err := guard(ctx, t, ask, item); err != nil {
 			return err
 		}
 	}
+	round := ask.AskedAt.UTC().Format(timeKeyLayout)
 	var result acceptResult
 	if item.Option != "" {
 		// Batch approval does not individually inspect each follow-up message preview; fail closed.
@@ -342,7 +325,7 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 		rows := blockersByTodo[pending[i].todo.ID]
 		slices.SortFunc(rows, func(a, b db.TodoBlockerRow) int {
 			return cmp.Or(
-				strings.Compare(normalizeDecisionCauseRef(a.TargetRef), normalizeDecisionCauseRef(b.TargetRef)),
+				strings.Compare(decisionformat.CauseRef(a.TargetRef), decisionformat.CauseRef(b.TargetRef)),
 				strings.Compare(a.ID, b.ID),
 			)
 		})
@@ -358,7 +341,7 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 	for _, p := range pending {
 		seenRef := map[string]bool{}
 		for _, b := range p.blockers {
-			ref := normalizeDecisionCauseRef(b.TargetRef)
+			ref := decisionformat.CauseRef(b.TargetRef)
 			if ref == "" || seenRef[ref] {
 				continue
 			}
@@ -368,7 +351,7 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 				blockerKind[ref] = strings.TrimSpace(b.Kind)
 			}
 		}
-		if pr := normalizeDecisionCauseRef(p.todo.PRURL); pr != "" {
+		if pr := decisionformat.CauseRef(p.todo.PRURL); pr != "" {
 			prCounts[pr]++
 		}
 		if parent := strings.TrimSpace(p.todo.PartOf); parent != "" {
@@ -398,7 +381,7 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 		// 1. Shared active persistent blocker target_ref (2+ pending decisions sharing same ref).
 		bestRef, bestCount := "", 0
 		for _, b := range p.blockers {
-			ref := normalizeDecisionCauseRef(b.TargetRef)
+			ref := decisionformat.CauseRef(b.TargetRef)
 			if c := blockerCounts[ref]; c >= 2 {
 				if c > bestCount || (c == bestCount && (bestRef == "" || ref < bestRef)) {
 					bestRef, bestCount = ref, c
@@ -411,7 +394,7 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 				label = k + ": " + bestRef
 			}
 			url := ""
-			if isHTTPURL(bestRef) {
+			if decisionformat.IsWebLink(bestRef) {
 				url = bestRef
 			}
 			addToGroup("blocker:"+bestRef, assistantwire.TodoDecisionCauseKindSharedBlocker, label, url, p.todo.ID)
@@ -419,9 +402,9 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 		}
 
 		// 2. Shared PRURL.
-		if pr := normalizeDecisionCauseRef(p.todo.PRURL); pr != "" && prCounts[pr] >= 2 {
+		if pr := decisionformat.CauseRef(p.todo.PRURL); pr != "" && prCounts[pr] >= 2 {
 			url := ""
-			if isHTTPURL(pr) {
+			if decisionformat.IsWebLink(pr) {
 				url = pr
 			}
 			addToGroup("pr:"+pr, assistantwire.TodoDecisionCauseKindSharedPr, pr, url, p.todo.ID)
@@ -448,11 +431,11 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 		if label == "" {
 			label = p.todo.ID
 		}
-		url := normalizeDecisionCauseRef(p.todo.PRURL)
+		url := decisionformat.CauseRef(p.todo.PRURL)
 		if url == "" {
-			url = normalizeDecisionCauseRef(p.ask.Link)
+			url = decisionformat.CauseRef(p.ask.Link)
 		}
-		if !isHTTPURL(url) {
+		if !decisionformat.IsWebLink(url) {
 			url = ""
 		}
 		addToGroup("todo:"+p.todo.ID, assistantwire.TodoDecisionCauseKindSingleton, label, url, p.todo.ID)
@@ -476,38 +459,12 @@ func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDe
 	}
 }
 
-func normalizeDecisionCauseRef(raw string) string {
-	s := strings.TrimSpace(raw)
-	if isHTTPURL(s) {
-		s = strings.TrimRight(s, "/")
-	}
-	return s
-}
-
-func isHTTPURL(s string) bool {
-	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
-}
-
 func decisionFallbackKey(p pendingDecisionEntry) (string, string) {
-	scope := strings.TrimSpace(p.todo.DirectionID)
-	if scope == "" {
-		scope = strings.TrimSpace(p.todo.Project)
-	}
-	if scope == "" {
-		return "", ""
-	}
-	reason := cmp.Or(strings.TrimSpace(p.ask.Question), strings.TrimSpace(p.ask.Verdict))
-	if reason == "" && p.todo.Supervision != nil {
-		for i := len(p.todo.Supervision.Reviews) - 1; i >= 0; i-- {
-			if r := strings.TrimSpace(p.todo.Supervision.Reviews[i].Reason); r != "" {
-				reason = r
-				break
-			}
+	reasons := []string{p.ask.Question, p.ask.Verdict}
+	if v := p.todo.Supervision; v != nil {
+		for _, r := range slices.Backward(v.Reviews) {
+			reasons = append(reasons, r.Reason)
 		}
 	}
-	norm := strings.ToLower(strings.Join(strings.Fields(reason), " "))
-	if norm == "" {
-		return "", ""
-	}
-	return scope + "|" + norm, reason
+	return decisionformat.CauseKey([]string{p.todo.DirectionID, p.todo.Project}, reasons)
 }

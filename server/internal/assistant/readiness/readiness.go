@@ -12,15 +12,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The main conversation's readiness (docs/assistant/onboarding.md 4.4, 5.1): whether it can answer now and, when not, the first
@@ -76,10 +78,11 @@ const (
 
 // Step codes the readiness has beyond proto's (docs/assistant/onboarding.md 4.6).
 const (
-	CodeNodeUnreachable = "node_unreachable"
-	codeNodeOutdated    = "node_outdated"
-	codeModelUnverified = "model_unverified"
-	codeNeverTried      = "never_tried"
+	CodeNodeUnreachable  = "node_unreachable"
+	CodeNodeReconnecting = devicewire.CodeNodeReconnecting
+	codeNodeOutdated     = "node_outdated"
+	codeModelUnverified  = "model_unverified"
+	codeNeverTried       = "never_tried"
 )
 
 // Readiness is GET /api/v1/assistant/readiness's answer.
@@ -275,25 +278,21 @@ func (c *Component) RecordNow(ctx context.Context) Record {
 // StartRefused: a start on machine with launcher was refused with err (nil: it went). A coded refusal that says
 // Claude Code or the launcher is missing is remembered for the claude step; a start that went clears it.
 func (c *Component) StartRefused(ctx context.Context, machine, launcher string, err error) {
-	var re *rpc.Error
-	coded := errors.As(err, &re) && (re.Code == proto.CodeClaudeMissing || re.Code == proto.CodeLauncherMissing)
-	if err != nil && !coded {
-		return
-	}
-	if coded && re.Code == proto.CodeLauncherMissing {
-		c.host.Models().InvalidateLauncherListCache(machine)
-	}
-	cur := c.RecordNow(ctx).Start
-	if err == nil && (cur == nil || cur.Machine != machine || cur.Launcher != launcher) {
+	var start *readinessStart
+	if err != nil {
+		code := missingCode(startfailure.Classify(startfailure.Observe(err, nil, "")), true)
+		if code == "" {
+			return
+		}
+		if code == proto.CodeLauncherMissing {
+			c.host.Models().InvalidateLauncherListCache(machine)
+		}
+		start = &readinessStart{Machine: machine, Launcher: launcher, Code: code, At: time.Now().UTC()}
+	} else if cur := c.RecordNow(ctx).Start; cur == nil || cur.Machine != machine || cur.Launcher != launcher {
 		return // nothing to clear: no write on every start
 	}
-	if uerr := c.Update(ctx, func(r *Record) {
-		r.Start = nil
-		if coded {
-			r.Start = &readinessStart{Machine: machine, Launcher: launcher, Code: re.Code, Detail: re.Message, At: time.Now().UTC()}
-		}
-	}); uerr != nil {
-		c.host.Logf("assistant: readiness: %v", uerr)
+	if err := c.Update(ctx, func(r *Record) { r.Start = start }); err != nil {
+		c.host.Logf("assistant: readiness: %v", err)
 	}
 }
 
@@ -310,15 +309,19 @@ func (c *Component) clearStart(ctx context.Context, st readinessStart) {
 
 // ---- the routes ----
 
-func (c *Component) Routes() {
-	c.host.Handle("GET /api/v1/assistant/readiness", func(w http.ResponseWriter, r *http.Request) {
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the readiness routes through r. Production supplies the kernel-backed route port; component
+// tests supply their fake Host.
+func (c *Component) RoutesOn(r platform.Routes) {
+	r.Handle("GET /api/v1/assistant/readiness", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("probe")
 		// A probe spends tokens: only a full device starts one (the hub relays this route for full devices alone).
 		probe := (q == "1" || q == "true") && requestrole.Full(r)
 		// The hub can apply a connection report before the local callback clears the cache.
 		apierr.WriteJSON(w, c.Assess(r.Context(), probe, WaitGet))
 	})
-	c.host.Handle("POST /api/v1/assistant/readiness/dismiss", func(w http.ResponseWriter, r *http.Request) {
+	r.Handle("POST /api/v1/assistant/readiness/dismiss", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Dismissed *bool `json:"dismissed"`
 		}
@@ -377,7 +380,11 @@ func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) 
 		computer = c.readinessStep(lang, StepComputer, StepTodo, proto.CodeNoMachine, "", launcher, "add_computer")
 	case !d.Online && !d.Reachable:
 		computer = c.readinessStep(lang, StepComputer, StepProblem, CodeNodeUnreachable, d.Name, launcher, "wake_computer")
+	case !d.Online: // reachable but not online (e.g. reconnecting or handing over): never misreport launcher_missing
+		computer = c.readinessStep(lang, StepComputer, StepChecking, CodeNodeReconnecting, d.Name, launcher, "")
 	case d.Version != "" && !d.ModelConfiguration: // a node from before Model configuration cannot run the main conversation's model
+		computer = c.readinessStep(lang, StepComputer, StepProblem, codeNodeOutdated, d.Name, launcher, "")
+	case models.LocalNodeRefused(c.host.Models().LauncherScopeErr(ctx, d.ID, launcher)): // too old for a local launcher
 		computer = c.readinessStep(lang, StepComputer, StepProblem, codeNodeOutdated, d.Name, launcher, "")
 	}
 	if has {
@@ -400,10 +407,16 @@ func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) 
 			out.Probe = c.readinessProbe(ctx, d.ID, conversation)
 		}
 		deadline := time.Now().Add(wait) // the node's two answers are waited for together, not one after the other
+		rpcCtx := ctx
+		if wait > 0 {
+			var cancel context.CancelFunc
+			rpcCtx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		rec := c.RecordNow(ctx)
 		main, hasMain := c.host.MainSession(ctx, d.ID, conversation)
 		auth, _ := c.claudeAuthStatus(ctx, authTarget, time.Until(deadline))
-		model, modelOK := c.readinessModel(ctx, lang, d, launcher, turn, rec, main, hasMain, auth)
+		model, modelOK := c.readinessModel(ctx, rpcCtx, lang, d, launcher, turn, rec, main, hasMain, auth)
 		first := c.readinessFirst(ctx, lang, d, rec, replaced, main, hasMain)
 		// One button for the try: the first message's step offers it, and every client shows the try's spinner and
 		// answer there, so an unverified model step that would offer the same leaves it to that step (#6317). Once the
@@ -411,7 +424,7 @@ func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) 
 		if model.Action != nil && model.Action.ID == "test_assistant" && first.Action != nil && first.Action.ID == "test_assistant" {
 			model.Action = nil
 		}
-		out.Steps = append(out.Steps, c.readinessClaude(ctx, lang, d, turn, rec, modelOK, time.Until(deadline)), model, first)
+		out.Steps = append(out.Steps, c.readinessClaude(ctx, rpcCtx, lang, d, turn, rec, modelOK, time.Until(deadline)), model, first)
 	}
 
 	out.Mode = ReadinessFull
@@ -473,9 +486,13 @@ func Blocks(st ReadinessStep) bool {
 		return st.Code != proto.TurnErrorRateLimited && st.Code != proto.TurnErrorModelFallbackUnavailable &&
 			st.Code != proto.TurnErrorToolSearchUnsupported && // the node already loads every tool there: a retry works
 			st.Code != proto.TurnErrorImagesTooLarge && // conversation pictures are over the limit, not a model-setup issue
+			st.Code != proto.TurnErrorContextStalled &&
+			st.Code != proto.TurnErrorForegroundUnconfirmed && // unconfirmed result, not a model-setup issue (#39600)
+			st.Code != proto.TurnErrorMediaBudgetExceeded && // conversation inline media exceeded the runtime limit, not a model-setup issue
 			st.Code != proto.TurnErrorContextTooLong && // the conversation is over the context limit; compact in the chat, not setup
 			st.Code != proto.TurnErrorUpstreamUnavailable && // temporary upstream outage: never lock the composer (#13372)
-			st.Code != proto.TurnErrorCapacityUnavailable // temporary capacity shortage: never lock the composer (#26409)
+			st.Code != proto.TurnErrorCapacityUnavailable && // temporary capacity shortage: never lock the composer (#26409)
+			st.Code != CodeNodeReconnecting // transient reconnect: never hold readiness in setup mode or induce connect_model
 	}
 	return false
 }
@@ -511,7 +528,7 @@ func answeredWell(sess proto.Session) bool {
 // of whether the key works: no evidence, but an unknown step says what it runs on. The conversation's last turn counts
 // on launcher, and on Main chat's launcher it ran on before a pick moved it to launcher: that failure stands, as one on
 // the pick's own launcher does, until a newer pass of what the next turn runs.
-func (c *Component) readinessModel(ctx context.Context, lang i18n.Lang, d assistantwire.Device, mainLauncher, launcher string, rec Record,
+func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, d assistantwire.Device, mainLauncher, launcher string, rec Record,
 	main proto.Session, hasMain bool, auth claudeAuth) (ReadinessStep, bool) {
 	var ev []readinessEvidence
 	binding, fingerprint := c.readinessModelScope(ctx, launcher)
@@ -552,7 +569,22 @@ func (c *Component) readinessModel(ctx context.Context, lang i18n.Lang, d assist
 		case time.Since(h.CheckedAt) >= models.HealthStale:
 		case h.State == models.HealthOK:
 			ev = append(ev, readinessEvidence{at: h.CheckedAt, ok: true})
-		case MissingCode(h.Error) == "": // a start that found no claude is the claude step's
+		case h.Source == models.HealthSourceStart:
+			// A start's words may contradict its code. Use the recorded class,
+			// including when this manager did not understand a newer refusal.
+			var code string
+			switch h.Kind {
+			case models.ErrKindAuth:
+				code = proto.TurnErrorAuthFailed
+			case models.ErrKindModelRoute:
+				code = proto.TurnErrorModelRoute
+			case models.ErrKindUpstream:
+				code = proto.TurnErrorUpstreamUnavailable
+			}
+			if code != "" {
+				ev = append(ev, readinessEvidence{at: h.CheckedAt, code: code})
+			}
+		case MissingCode(h.Error) == "": // a check that found no claude is the claude step's
 			ev = append(ev, readinessEvidence{at: h.CheckedAt, text: h.Error})
 		}
 	}
@@ -588,9 +620,11 @@ func (c *Component) readinessModel(ctx context.Context, lang i18n.Lang, d assist
 	}
 	if newest != nil {
 		code := newest.code
-		if code == proto.TurnErrorRuntimeStepDesync || code == proto.TurnErrorUpstreamInvalidArgument {
-			// The runtime cancelled its own tool steps (#18239), or the service refused one request with its bare 400:
-			// nothing about the model's setup. A 400's words say nothing more about it either.
+		if code == proto.TurnErrorRuntimeStepDesync || code == proto.TurnErrorUpstreamInvalidArgument ||
+			code == proto.TurnErrorForegroundUnconfirmed {
+			// The runtime cancelled its own tool steps (#18239), the service refused one request with its bare 400, or
+			// the Antigravity foreground deadline left the result unconfirmed (#39600): nothing about the model's
+			// setup. A 400's words say nothing more about it either.
 			code = ""
 		}
 		if code == "" && newest.code != proto.TurnErrorUpstreamInvalidArgument {
@@ -611,6 +645,8 @@ func (c *Component) readinessModel(ctx context.Context, lang i18n.Lang, d assist
 				action = "test_assistant" // nothing to set up: try again (toolSearchWords)
 			case proto.TurnErrorImagesTooLarge:
 				action = "" // conversation pictures are over the limit; compact in the chat, not a model-settings action
+			case proto.TurnErrorMediaBudgetExceeded, proto.TurnErrorContextStalled:
+				action = "" // Recover in the chat.
 			case proto.TurnErrorContextTooLong:
 				action = "" // the conversation is over the context limit; compact or start a new chat, not a model-settings action
 			case proto.TurnErrorUpstreamUnavailable, proto.TurnErrorCapacityUnavailable:
@@ -640,7 +676,7 @@ func (c *Component) readinessModel(ctx context.Context, lang i18n.Lang, d assist
 				// Their sign-in state is not probed — the list is the offer. The Claude desktop app's launcher runs no
 				// main chat, but an Agent started with it runs in the app on the app's own sign-in, which the CLI does
 				// not share (#9366): the words say so.
-				others, desktop := c.signedOutOptions(ctx, d.ID, launcher)
+				others, desktop := c.signedOutOptions(rpcCtx, d.ID, launcher)
 				if others > 0 {
 					st.AltActions = append(st.AltActions, ReadinessAction{ID: "main_chat_model"})
 				}
@@ -664,7 +700,7 @@ func (c *Component) readinessModel(ctx context.Context, lang i18n.Lang, d assist
 
 // readinessClaude is the claude step: the launcher is there (a runtime's or Codex's is skipped), Claude Code is
 // installed (the node's self-check). The model having answered says it is there whatever the check found.
-func (c *Component) readinessClaude(ctx context.Context, lang i18n.Lang, d assistantwire.Device, launcher string, rec Record,
+func (c *Component) readinessClaude(ctx, rpcCtx context.Context, lang i18n.Lang, d assistantwire.Device, launcher string, rec Record,
 	modelOK bool, wait time.Duration) ReadinessStep {
 	problem := func(code, action string) ReadinessStep {
 		st := c.readinessStep(lang, StepClaude, StepProblem, code, d.Name, launcher, action)
@@ -672,6 +708,11 @@ func (c *Component) readinessClaude(ctx context.Context, lang i18n.Lang, d assis
 		if code == proto.CodeClaudeMissing {
 			st.AltActions = []ReadinessAction{{ID: "connect_model"}}
 		}
+		return st
+	}
+	reconnecting := func() ReadinessStep {
+		st := c.readinessStep(lang, StepClaude, StepChecking, CodeNodeReconnecting, d.Name, launcher, "")
+		st.Machine = d.ID
 		return st
 	}
 	if st := rec.Start; st != nil && st.Machine == d.ID && st.Launcher == launcher && !modelOK {
@@ -682,7 +723,10 @@ func (c *Component) readinessClaude(ctx context.Context, lang i18n.Lang, d assis
 			seen, done := c.claudeVersion(ctx, d.ID, wait, st.At)
 			gone = done && seen.version != "" && !seen.at.Before(st.At)
 		} else {
-			_, found := c.readinessLauncher(ctx, d.ID, launcher)
+			_, found := c.readinessLauncher(rpcCtx, d.ID, launcher)
+			if found == launcherReconnecting {
+				return reconnecting()
+			}
 			gone = found == launcherThere
 		}
 		if !gone {
@@ -696,7 +740,15 @@ func (c *Component) readinessClaude(ctx context.Context, lang i18n.Lang, d assis
 	}
 	plain := launcher == "" || launcher == "claude"
 	if h, ok := c.host.Models().LauncherUnusable(ctx, d.ID, launcher); ok && !modelOK && h.Kind != models.ErrKindNotInTerminal {
-		switch MissingCode(h.Error) { // the launcher's health record: its start or check found no such command
+		// Starts record missing Claude separately. The selected launcher's
+		// absence is confirmed by its own refusal above or the inventory below.
+		var missing string
+		if h.MissingFails > 0 {
+			missing = proto.CodeClaudeMissing
+		} else if h.Source != models.HealthSourceStart {
+			missing = MissingCode(h.Error)
+		}
+		switch missing {
 		case proto.CodeClaudeMissing:
 			// One miss, from a node that found Claude Code on this connection, can be a check caught in Claude Code's
 			// npm self-update (the case below): the node's self-check decides. A second miss in a row stands. Only
@@ -706,11 +758,18 @@ func (c *Component) readinessClaude(ctx context.Context, lang i18n.Lang, d assis
 			}
 			return problem(proto.CodeClaudeMissing, "install_claude")
 		case proto.CodeLauncherMissing:
+			if !plain {
+				if _, found := c.readinessLauncher(rpcCtx, d.ID, launcher); found == launcherReconnecting {
+					return reconnecting()
+				}
+			}
 			return problem(proto.CodeLauncherMissing, "connect_model")
 		}
 	}
 	if !plain {
-		switch agent, found := c.readinessLauncher(ctx, d.ID, launcher); {
+		switch agent, found := c.readinessLauncher(rpcCtx, d.ID, launcher); {
+		case found == launcherReconnecting:
+			return reconnecting()
 		case found == launcherGone && !modelOK:
 			return problem(proto.CodeLauncherMissing, "connect_model")
 		case found == launcherThere && agent != "" && agent != "claude":
@@ -755,7 +814,8 @@ func (c *Component) readinessFirst(ctx context.Context, lang i18n.Lang, d assist
 	if hasMain && main.TurnErrorCode != "" {
 		action := "test_assistant"
 		if main.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable || main.TurnErrorCode == proto.TurnErrorImagesTooLarge ||
-			main.TurnErrorCode == proto.TurnErrorContextTooLong {
+			main.TurnErrorCode == proto.TurnErrorMediaBudgetExceeded || main.TurnErrorCode == proto.TurnErrorContextStalled ||
+			main.TurnErrorCode == proto.TurnErrorContextTooLong || main.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed {
 			action = ""
 		}
 		return c.toolSearchWords(lang, d, c.readinessStep(lang, StepFirstMessage, StepProblem, main.TurnErrorCode, d.Name, "", action))
@@ -909,6 +969,7 @@ const (
 	launcherUnknownHere = iota // the list could not be read
 	launcherThere
 	launcherGone
+	launcherReconnecting // node offline, reconnecting, or transport 502/closed/timeout during lookup
 )
 
 // signedOutOptions is what machine offers when launcher's Claude Code CLI is signed out: others counts its other
@@ -958,22 +1019,38 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 	// A managed launcher runs Claude Code through personad launch, and so does a direct API provider speaking Messages
 	// (its gateway, #2455); other direct API protocols cannot start Claude.
 	if i := slices.IndexFunc(c.host.Models().StoredLaunchers(ctx), func(l models.StoredLauncher) bool {
-		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API))
+		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API)) && c.host.Models().RegisteredOn(l, machine)
 	}); i >= 0 {
 		if c.host.Models().ScopeReason(c.host.Models().StoredLaunchers(ctx)[i], machine) != "" {
 			return "", launcherGone // out of this computer's device scope (models_launchers_scope.go): it does not run here
 		}
 		return "", launcherThere
 	}
+	if d, has := c.host.Device(ctx, machine); has && !d.Online {
+		return "", launcherReconnecting
+	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, err := c.host.Models().MachineLaunchers(cctx, machine)
+	list, _, known, err := c.host.Models().MachineLaunchersOn(cctx, machine, "")
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// The caller's short readiness wait budget (e.g. Quick's WaitWarm) expired
+			// before a healthy node answered: keep unknown instead of falsely claiming reconnect.
+			return "", launcherUnknownHere
+		}
+		if models.IsLauncherQueryReconnecting(err) {
+			return "", launcherReconnecting
+		}
 		return "", launcherUnknownHere
 	}
 	i := slices.IndexFunc(list, func(l proto.Launcher) bool { return l.Name == launcher })
 	if i < 0 {
-		if _, known := c.host.Models().StoredLaunchersKnown(ctx); !known {
+		if !known {
+			// The node did not return an authoritative launcher catalog (e.g. an empty or
+			// partial reply during reconnect); never report hub-synthesized entries as deletion.
+			return "", launcherReconnecting
+		}
+		if _, storedKnown := c.host.Models().StoredLaunchersKnown(ctx); !storedKnown {
 			// machineLaunchers adds the managed providers from that same read: with the read failed the list only has
 			// what the node found in its shell, and a missing name says nothing about a configured launcher. Refusing
 			// the message as launcher_missing here would tell the user their provider was deleted when it was not.
@@ -1173,13 +1250,23 @@ var doctorVersion = lazyre.New(`^\s*v?(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)`)
 
 // MissingCode is the start refusal's code a launcher error reads as (Claude Code or the command missing), "" else.
 func MissingCode(text string) string {
-	t := strings.ToLower(text)
-	switch {
-	case strings.Contains(t, "command not found: claude") || strings.Contains(t, "claude: command not found") ||
-		strings.Contains(t, "claude not found"):
-		return proto.CodeClaudeMissing
-	case strings.Contains(t, "command not found"):
-		return proto.CodeLauncherMissing
-	}
-	return ""
+	return missingCode(startfailure.Classify(startfailure.Observe(nil, nil, text)), false)
+}
+
+// Only a coded refusal can set the durable prerequisite. A check may also
+// report a missing command in words. A terminal-only miss affects neither.
+func missingCode(f startfailure.Fact, requireCode bool) (code string) {
+	f.Accept(func(k startfailure.Kind, _ startfailure.Scope, _ startfailure.Persistence,
+		e startfailure.EvidenceLevel, _ startfailure.Command, _ startfailure.CommandProblem) {
+		if requireCode && e != startfailure.EvidenceStructured() {
+			return
+		}
+		switch k {
+		case startfailure.KindClaudeMissing():
+			code = proto.CodeClaudeMissing
+		case startfailure.KindLauncherMissing():
+			code = proto.CodeLauncherMissing
+		}
+	})
+	return code
 }

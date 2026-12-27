@@ -71,6 +71,7 @@ internal fun settingsHomeGroupOf(page: SettingsPage): SettingsHomeGroup = when (
     SettingsPage.ModelConfig,
     SettingsPage.Providers,
     SettingsPage.AgentSettings,
+    SettingsPage.Templates,
     SettingsPage.ClaudeCode,
     SettingsPage.Codex,
     SettingsPage.Agy,
@@ -91,6 +92,7 @@ internal fun settingsHomeGroupOf(page: SettingsPage): SettingsHomeGroup = when (
     SettingsPage.Diagnostics,
     SettingsPage.Hubs,
     SettingsPage.HubUpdate,
+    SettingsPage.SharingLinks,
     SettingsPage.Storage,
     SettingsPage.Labs,
     -> SettingsHomeGroup.System
@@ -118,6 +120,7 @@ internal val agentChildPages = setOf(
     SettingsPage.ClaudeCode,
     SettingsPage.Codex,
     SettingsPage.Agy,
+    SettingsPage.Templates,
 )
 
 internal val advancedChildPages = setOf(

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -78,6 +79,50 @@ func TestMentionItemValidate(t *testing.T) {
 	it.Kind = KindVoice
 	if err := it.Validate(); err == nil {
 		t.Fatal("a voice contribution was accepted as a channel plugin")
+	}
+}
+
+func TestDeclarativeMentionMetadataValidate(t *testing.T) {
+	it := Item{
+		ID:             "chatmention",
+		Name:           "Chat Mention /agent",
+		Kind:           KindMention,
+		OwnerReply:     true,
+		DefaultPurpose: "lark.agent",
+		SendTools:      []string{"chatmention_send"},
+		Capabilities:   Capabilities{Format: FormatMarkdown, ReplyOnly: true, Threads: true},
+	}
+	if err := it.Validate(); err != nil {
+		t.Fatalf("valid declarative mention channel rejected: %v", err)
+	}
+	badPurpose := it
+	badPurpose.DefaultPurpose = "unknown.purpose"
+	if err := badPurpose.Validate(); err == nil {
+		t.Fatal("unknown default_purpose accepted")
+	}
+	badTool := it
+	badTool.SendTools = []string{"  "}
+	if err := badTool.Validate(); err == nil {
+		t.Fatal("blank send_tools entry accepted")
+	}
+	tooMany := it
+	tooMany.SendTools = []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+	if err := tooMany.Validate(); err == nil {
+		t.Fatal("more than 8 send_tools accepted")
+	}
+	v := View{ID: "chatmention", OwnerReply: true, DefaultPurpose: "lark.agent"}
+	if !v.IsOwnerReply() || v.EffectiveDefaultPurpose() != "lark.agent" {
+		t.Fatalf("declarative view helpers failed: ownerReply=%v purpose=%q", v.IsOwnerReply(), v.EffectiveDefaultPurpose())
+	}
+	legacy := View{ID: "larkx"}
+	if !legacy.IsOwnerReply() || legacy.EffectiveDefaultPurpose() != "lark.agent" {
+		t.Fatalf("legacy larkx compatibility broken: ownerReply=%v purpose=%q", legacy.IsOwnerReply(), legacy.EffectiveDefaultPurpose())
+	}
+	if got := NormalizedModelOverride(&wire.ChannelModelOverride{Launcher: " claude ", Model: " opus ", Effort: " high "}); got == nil || got.Launcher != "claude" || got.Model != "opus" || got.Effort != "high" {
+		t.Fatalf("NormalizedModelOverride = %#v", got)
+	}
+	if got := NormalizedModelOverride(&wire.ChannelModelOverride{Model: "   "}); got != nil {
+		t.Fatalf("empty NormalizedModelOverride = %#v, want nil", got)
 	}
 }
 
@@ -403,6 +448,15 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 		{"shared thread", true, Message{Thread: "root"}, Message{Thread: "root"}, true},
 		{"different threads", true, Message{Thread: "first"}, Message{Thread: "second"}, false},
 		{"shared structured topic", true, Message{ChatID: "chat", TopicID: "topic"}, Message{ChatID: "chat", TopicID: "topic"}, true},
+		{"same structured group top-level without thread", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup}, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup}, true},
+		{"same structured group top-level with per-message legacy thread", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-2"}, true},
+		{"different structured groups top-level", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g2", ChatKind: ChatKindGroup, Thread: "oc_g2:message-2"}, false},
+		{"same structured direct top-level without thread", true, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect}, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect}, true},
+		{"same structured direct top-level with per-message legacy thread", true, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect, Thread: "oc_dm1:message-1"}, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect, Thread: "oc_dm1:message-2"}, true},
+		{"different structured directs top-level", true, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect, Thread: "oc_dm1:message-1"}, Message{ChatID: "oc_dm2", ChatKind: ChatKindDirect, Thread: "oc_dm2:message-2"}, false},
+		{"structured group top-level vs topic", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g1", ChatKind: ChatKindTopic, TopicID: "omt_1", Thread: "oc_g1:omt_1"}, false},
+		{"structured group top-level vs custom thread", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "cmd:shared:oc_g1:first"}, false},
+		{"same chat id across group and direct", true, Message{ChatID: "oc_1", ChatKind: ChatKindGroup}, Message{ChatID: "oc_1", ChatKind: ChatKindDirect}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := View{Kind: KindIM, Capabilities: Capabilities{Threads: tc.threads}}
@@ -416,6 +470,16 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 				t.Fatalf("reply destinations %v and %v, want shared = %v", first.Ext, second.Ext, tc.shared)
 			}
 		})
+	}
+}
+
+func TestNoAnswerExplanationIsNotSuccess(t *testing.T) {
+	for _, answer := range []string{"", "No response requested."} {
+		res := Result{Answer: answer}
+		res.MarkNoAnswer(i18n.ZhHans)
+		if res.End != EndError || res.Answer == answer || !strings.Contains(res.Answer, answer) {
+			t.Fatalf("no answer %q: %+v", answer, res)
+		}
 	}
 }
 
@@ -444,6 +508,96 @@ func TestAnswerIsTheLastWords(t *testing.T) {
 	}
 	if got := Answer(items[:3]); len(got) != 1 || got[0].Text != "先看看" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// A turn that ended with nothing to say sends a channel nothing, also when the Agent wrote a line on the way.
+func TestAnswerOfAQuietTurn(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Check the inbox."},
+		{Role: "assistant", Kind: proto.KindText, Text: "Three new mails, reading them."},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+		{Role: "assistant", Kind: proto.KindText, Text: "Nothing to report.", CodexHeartbeatQuiet: true},
+	}
+	if got := Answer(items); len(got) != 0 {
+		t.Fatalf("answer %+v, want none", got)
+	}
+	items[3].CodexHeartbeatQuiet = false
+	if got := Answer(items); len(got) != 1 || got[0].Text != "Nothing to report." {
+		t.Fatalf("the same words as an answer: %+v", got)
+	}
+}
+
+// The node projects a whole-reply sentinel ("No response requested.") as folded thinking for both background and
+// work-bearing foreground rounds. Answer must still take that sentinel as the terminal answer so channel recovery
+// recognizes the placeholder and explains it instead of dropping the turn as wordless. Ordinary thoughts stay out.
+func TestAnswerTakesANodeFoldedPlaceholder(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Do the check.", ClientMsgID: "feishu-1"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "closed"},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindThinking || got[0].Text != "No response requested." {
+		t.Fatalf("folded placeholder answer = %+v", got)
+	}
+	if !Placeholder(got[0].Text) {
+		t.Fatal("the folded answer must still classify as a placeholder")
+	}
+
+	ordinary := []proto.Item{
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+		{Role: "user", Kind: proto.KindToolResult},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "Checking the logs."},
+	}
+	if got := Answer(ordinary); len(got) != 0 {
+		t.Fatalf("ordinary thinking must not be an answer: %+v", got)
+	}
+}
+
+// A retained substantive report before a tool call plus a terminal folded sentinel must answer with the
+// report only: the sentinel stays classification-only and must not be appended as runtime words (which would
+// join onto the report, fail Placeholder on the whole string and leak "No response requested.").
+func TestAnswerDoesNotAppendFoldedSentinelToRetainedReport(t *testing.T) {
+	report := "进展报告：\n\n" + strings.Repeat("第一项已经完成并验证，第二项还在等工具返回。", 4)
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "feishu-2", Text: "继续"},
+		{Role: "assistant", Kind: proto.KindText, Text: report},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu1"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "ok"},
+		{Role: "assistant", Kind: proto.KindThinking, FullSize: 0, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindText || got[0].Text != report {
+		t.Fatalf("Answer = %+v, want only the retained report", got)
+	}
+	joined := strings.Join(func() []string {
+		out := make([]string, 0, len(got))
+		for _, it := range got {
+			out = append(out, TrimAnswer(it.Text))
+		}
+		return out
+	}(), "\n\n")
+	if Placeholder(joined) {
+		t.Fatalf("the report answer must not classify as a placeholder: %q", joined)
+	}
+	if strings.Contains(joined, "No response requested") {
+		t.Fatalf("sentinel leaked into the substantive answer: %q", joined)
+	}
+
+	// A short passing line before the call is filtered by AnswerParts, leaving only the sentinel: that bare
+	// placeholder must still be returned so recovery and the placeholder explanation keep working.
+	passing := []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "feishu-3", Text: "继续"},
+		{Role: "assistant", Kind: proto.KindText, Text: "我先看一下。"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu2"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu2", Text: "ok"},
+		{Role: "assistant", Kind: proto.KindThinking, FullSize: 0, Text: "No response requested."},
+	}
+	gotPassing := Answer(passing)
+	if len(gotPassing) != 1 || gotPassing[0].Kind != proto.KindThinking || !Placeholder(gotPassing[0].Text) {
+		t.Fatalf("short passing line + sentinel must leave the sentinel answer: %+v", gotPassing)
 	}
 }
 
@@ -575,6 +729,25 @@ func TestSplitKeepsCodeBlocksWhole(t *testing.T) {
 	}
 	if got := Split("短", 0); len(got) != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestCanSubmitPermissionFields(t *testing.T) {
+	ix := proto.Interaction{Kind: proto.IxPermission, Fields: []proto.Field{{Key: "project", Label: "Project"}}}
+	if !CanSubmitPermissionFields(Feishu, ix) || CanSubmitPermissionFields("other", ix) {
+		t.Fatal("ordinary fields should be available only on the supported channel")
+	}
+	ix.Private = true
+	if CanSubmitPermissionFields(Feishu, ix) {
+		t.Fatal("private interaction allowed")
+	}
+	ix.Private = false
+	for _, field := range []proto.Field{{Key: "value", Secret: true}, {Key: "password"}, {Key: "value", Label: "API key"}} {
+		mixed := ix
+		mixed.Fields = append(ix.Fields, field)
+		if CanSubmitPermissionFields(Feishu, mixed) {
+			t.Errorf("credential field allowed: %+v", field)
+		}
 	}
 }
 

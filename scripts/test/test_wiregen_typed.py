@@ -132,8 +132,30 @@ class Model(unittest.TestCase):
             defs = GEN.load(Path(tmp), ["s.schema.json"])
         self.assertTrue(defs["A"].strict and defs["B"].strict)
 
+    def test_x_go_name_renames_only_the_go_field(self):
+        # A property whose Go name the wire-types ratchet counts as weak (an "error" text reads as a bare error) keeps
+        # its JSON name and takes another Go name; the other languages are as without it.
+        renamed = {"X": {"type": "object", "required": ["error"], "properties": {
+            "error": {"type": "string", "x-go-name": "Message"}, "code": {"type": "string"}}}}
+        plain = {"X": {"type": "object", "required": ["error"], "properties": {
+            "error": {"type": "string"}, "code": {"type": "string"}}}}
+        go = generate("go", definitions(renamed))
+        self.assertRegex(go, r'\n\tMessage +string +`json:"error"`')
+        self.assertNotRegex(go, r'\tError +string')
+        for language in ("ts", "arkts", "swift", "kotlin", "rust"):
+            with self.subTest(language):
+                self.assertEqual(generate(language, definitions(renamed)), generate(language, definitions(plain)))
+
     def test_misuse_is_refused_not_guessed(self):
         cases = {
+            "x-go-name is an exported Go identifier": {
+                "X": {"type": "object", "properties": {"error": {"type": "string", "x-go-name": "message"}}}},
+            "and not with x-go-field": {
+                "X": {"type": "object", "properties": {"error": {"type": "string", "x-go-name": "Message",
+                                                                 "x-go-field": "Err"}}}},
+            "is another field's Go name": {
+                "X": {"type": "object", "properties": {"error": {"type": "string", "x-go-name": "Message"},
+                                                       "message": {"type": "string"}}}},
             "repeats its name": {"X": {"type": "string", "x-id": "Y"}},
             "x-id goes on a string": {"X": {"type": "integer", "x-id": "X"}},
             "takes the reason": {"X": {"x-opaque": " "}},
@@ -310,6 +332,23 @@ class Languages(unittest.TestCase):
                 self.assertNotIn("Replace =", ts)
         self.assertIn('export type SessionID = string & { readonly __brand: "SessionID" };', generate("ts"))
         self.assertIn("export type SessionID = string;", generate("arkts"))  # ArkTS has no intersection types
+
+    def test_a_name_that_shadows_a_built_in_type_is_refused(self):
+        # The output declares every definition at the top of one module and writes maps as Record<string, …>: a definition
+        # Record made all of them "Type 'Record' is not generic" (#39577).
+        struct = {"type": "object", "properties": {"key": {"type": "string"}}}
+        for flavor, name in (("ts", "Record"), ("arkts", "Record"), ("arkts", "Object")):
+            with self.subTest(flavor=flavor, name=name), \
+                    self.assertRaisesRegex(GEN.SchemaError, f"^{name}: .* shadow .*built-in {name}\\b"):
+                generate(flavor, definitions({name: struct}))
+        # An ID imported from a shared file takes the name in the module just the same.
+        shared = definitions({"Record": {"type": "string", "x-id": "Record"}})
+        shared["Record"].external = "ids.schema.json"
+        with self.assertRaisesRegex(GEN.SchemaError, "built-in Record"):
+            GEN.gen_ts(shared, modules={"ids.schema.json": "./ids"})
+        for name in ("StorageRecord", "RecordLookup"):
+            with self.subTest(name=name):
+                self.assertIn(f"export interface {name} {{", generate("ts", definitions({name: struct})))
 
     def test_swift(self):
         swift = generate("swift")

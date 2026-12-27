@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const (
@@ -20,6 +22,10 @@ const (
 	managerKeyPath  = "runtime/managers/assistant/secret.key"
 	hubKeyPath      = "runtime/secret.key"
 )
+
+// ManifestFileName is the paired backup manifest written inside every controlled backup snapshot. Other packages
+// reference it to point an offline recovery checklist at the verified dump/program inventory.
+const ManifestFileName = manifestPath
 
 // Support describes whether an operation can run on this installation without
 // exposing configuration, database URLs, executable paths or raw errors.
@@ -54,7 +60,7 @@ type DatabaseIdentity struct {
 	// SealedValues are the manager's sealed secrets, read only when no
 	// sealing_key record names its key: verification then proves the bundled
 	// key opens them. Never serialized.
-	SealedValues []string `json:"-"`
+	SealedValues []db.SealedValue `json:"-"`
 }
 
 // FileEntry authenticates one payload member. Payload is regular and

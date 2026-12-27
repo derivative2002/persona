@@ -2,26 +2,10 @@
 // idempotent clientId, marked read on open; re-pulled when the hub broadcasts {"type":"agents"}.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentAvatar, type AvatarSession } from "./AgentAvatar";
-import {
-  blockView,
-  fetchMessages,
-  personalAgentDraftKey,
-  fetchAgentOutbox,
-  arrangeSessions,
-  togglePin,
-  updateAgentPrefs,
-  useAgentPrefs,
-  markRead,
-  mergeMessages,
-  onAgentsChanged,
-  pendingOutgoing,
-  providerLabel,
-  sendMessage,
-  setLocalRead,
-  useAgentList,
-  type AgentMessage,
-  type Outgoing,
-} from "../../lib/agents";
+import { arrangeSessions, togglePin, updateAgentPrefs, useAgentPrefs, providerLabel, useAgentList, type AgentMessage, type Outgoing } from "../../lib/agents";
+import { pendingOutgoing } from "../../lib/agent-outgoing";
+import { fetchMessages, pageRows, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead, type PageRow } from "../../lib/agent-more";
+import { agentRoute, takeDraftAlong } from "../../lib/agent-bot";
 import {
   applyPersonalOutbox,
   discardPersonalOutgoing,
@@ -35,22 +19,29 @@ import { ApiError, errorText } from "../../lib/api";
 import { ago, clock, uuid } from "../../lib/format";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
-import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
+import { isImagePath } from "../../lib/files";
+import { FileGlyph } from "../session/files/file-glyph";
 import { Markdown } from "../../ui/Markdown";
 import { Empty } from "../session/files/parts";
 import { SearchField } from "../../ui/SearchField";
 import { formatDate, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
-import { fetchHiddenSessions, personalHideDeps, personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
+import { personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
+import { fetchHiddenSessions, personalHideDeps } from "../../lib/agent-more";
 import { SESSIONS_LIST_FEATURE } from "../../lib/session-list";
-import { useStore } from "../../lib/store";
+import { hubHas, useStore } from "../../lib/store";
+import { remoteImageURL, REMOTE_IMAGES_FEATURE } from "../../lib/reply-images";
+import { SignedImg } from "../../ui/SignedImg";
+import { ExternalImage } from "../../ui/ExternalImage";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { PagedSessionList } from "./PagedSessionList";
 import { useAccountGroups } from "./account-groups";
 import { SESSION_LIST_METRICS, SESSION_LIST_STYLE } from "../../ui/list-metrics";
+import { BotRow } from "./BotRow";
+import { type OpenedWork, useOpenedWork, WorkLine } from "./WorkLine";
 import { projectAgentsDirectory } from "./agents-directory-placements";
 
 export function AgentsView({ id, onToggleSidebar }: { id?: string; onToggleSidebar: () => void }) {
@@ -68,7 +59,7 @@ export function AgentConversation({ id }: { id: string }) {
 function Header({ title, sub, avatar, onToggleSidebar }: { title: string; sub?: string; avatar?: AvatarSession; onToggleSidebar: () => void }) {
   return (
     <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
-      {/* ui-placement-ok: host-protected sidebar toggle */}
+      {/* host-protected sidebar toggle */}
       <IconButton icon="sidebar" label={t("agents-agentsview.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
       {avatar && <AgentAvatar s={avatar} size={28} />}
       <div className="min-w-0 flex-1">
@@ -82,6 +73,11 @@ function Header({ title, sub, avatar, onToggleSidebar }: { title: string; sub?: 
 const personalIdentity = (s: AgentSession) => s.id;
 function AgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const bounded = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
+  const { sessions } = useAgentList();
+  // words left on the page of a bot that has a chat by now are in that chat's box when its row opens it
+  useEffect(() => {
+    for (const s of sessions) takeDraftAlong(s.id, agentRoute(s));
+  }, [sessions]);
   return bounded ? <BoundedAgentList onToggleSidebar={onToggleSidebar} /> : <LegacyAgentList onToggleSidebar={onToggleSidebar} />;
 }
 
@@ -94,11 +90,13 @@ function BoundedAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) 
     <div className="min-h-0 flex-1 overflow-y-auto"><div className={SESSION_LIST_STYLE.personalPage}>
       {loaded && !error && sessions.length > 0 && <SourceNotice hints={hints} />}
       <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} providerOptions={accounts.providerOptions} renderRow={(s) => <div className={SESSION_LIST_STYLE.personalRow}>
-        <a href={href({ name: "agents", id: s.id })} onClick={(e) => onLinkClick(e, { name: "agents", id: s.id })} className="flex min-w-0 flex-1 items-center gap-2">
-          <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} /><span className={SESSION_LIST_STYLE.personalTitle}>{s.title || t("lib-format.untitled_session")}</span>
-          {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
+        <a href={href(agentRoute(s))} onClick={(e) => onLinkClick(e, agentRoute(s))} className="flex min-w-0 flex-1 items-center gap-2">
+          {s.bot ? <BotRow s={s} /> : <>
+            <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} /><span className={SESSION_LIST_STYLE.personalTitle}>{s.title || t("lib-format.untitled_session")}</span>
+            {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
+          </>}
         </a>
-        {/* ui-placement-ok: host-protected personal agent pin toggle */}
+        {/* host-protected personal agent pin toggle */}
         <button type="button" aria-label={t(prefs.pins.includes(s.id) ? "agents-agentsview.unpin" : "agents-agentsview.pin")} onClick={() => updateAgentPrefs((x) => togglePin(x, s.id))} className={SESSION_LIST_STYLE.pinButton}><Icon name="pin" size={SESSION_LIST_METRICS.icon} /></button>
       </div>} />
       {loaded && !error && !sessions.length && hints.map((h) => <p key={h} className="mb-1 px-2 text-[13px] text-ink-3">{h}</p>)}
@@ -140,7 +138,7 @@ export function RemovedAgents() {
   if (!list.length) return null;
   return (
     <section className="mt-2 mb-4">
-      {/* ui-placement-ok: folds removed personal agents in place */}
+      {/* folds removed personal agents in place */}
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="mb-1.5 flex items-center gap-1.5 whitespace-nowrap rounded-[6px] px-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink-2">
         <Icon name="archive" size={13} />
         {t("lib-agents.removed_count", { count: list.length })}
@@ -151,9 +149,9 @@ export function RemovedAgents() {
           <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
             {list.map((s) => (
               <div key={s.id} className={SESSION_LIST_STYLE.personalRow}>
-                <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
+                <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} ring="surface" />
                 <span className="min-w-0 flex-1 truncate text-[13px] text-ink-2">{s.title || t("lib-format.untitled_session")}</span>
-                {/* ui-placement-ok: host-protected restore for removed personal agent */}
+                {/* host-protected restore for removed personal agent */}
                 <Button tone="quiet" onClick={() => void restoreAgentSession(s, personalHideDeps).then((ok) => ok && setList((x) => x.filter((y) => y.id !== s.id)))}>{t("agents-agentsview.restore")}</Button>
               </div>
             ))}
@@ -194,12 +192,14 @@ function LegacyAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <span className="tabular-nums">{g.sessions.length}</span>
               </h2>
               {g.sessions.map((s) => (
-                <a key={s.id} href={href({ name: "agents", id: s.id })} onClick={(e) => onLinkClick(e, { name: "agents", id: s.id })} className={SESSION_LIST_STYLE.personalRow}>
-                  <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
-                  <span className={cx("min-w-0 flex-1 truncate text-[13px]", s.unreadCount ? "font-medium text-ink" : "text-ink-2")}>{s.title || t("lib-format.untitled_session")}</span>
-                  {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
-                  <span className="shrink-0 text-[11px] text-ink-3">{s.rankTimeMs ? ago(new Date(s.rankTimeMs).toISOString()) : ""}</span>
-                  {/* ui-placement-ok: host-protected personal agent pin toggle */}
+                <a key={s.id} href={href(agentRoute(s))} onClick={(e) => onLinkClick(e, agentRoute(s))} className={SESSION_LIST_STYLE.personalRow}>
+                  {s.bot ? <BotRow s={s} ring="surface" /> : <>
+                    <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
+                    <span className={cx("min-w-0 flex-1 truncate text-[13px]", s.unreadCount ? "font-medium text-ink" : "text-ink-2")}>{s.title || t("lib-format.untitled_session")}</span>
+                    {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
+                    <span className="shrink-0 text-[11px] text-ink-3">{s.rankTimeMs ? ago(new Date(s.rankTimeMs).toISOString()) : ""}</span>
+                  </>}
+                  {/* host-protected personal agent pin toggle */}
                   <button
                     type="button"
                     title={prefs.pins.includes(s.id) ? t("agents-agentsview.unpin") : t("agents-agentsview.pin")}
@@ -248,6 +248,18 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
     setOutState(saved);
     return saved;
   }, [outgoingStore]);
+  // A bot whose chat the hub names: this page gives way to that chat, in place, so Back leads where the reader came from
+  // (#41197). Not once they have typed here, and not over a message of theirs that has not gone out: this page has it.
+  const [typed, setTyped] = useState(false);
+  const to = session && !embedded && !typed && out.every((o) => o.status === "sent") ? agentRoute(session) : undefined;
+  const chatMid = to?.name === "session" ? to.mid : "";
+  const chatSid = to?.name === "session" ? to.sid : "";
+  useEffect(() => {
+    if (!chatMid) return;
+    const chat = { name: "session", mid: chatMid, sid: chatSid } as const;
+    takeDraftAlong(id, chat);
+    navigate(chat, true);
+  }, [id, chatMid, chatSid]);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const keepFromBottom = useRef<number | null>(null);
@@ -287,11 +299,12 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
   );
 
   useEffect(() => {
+    if (chatMid) return; // the chat reads its own messages
     void loadLatest(true);
     return onAgentsChanged((ids) => {
       if (!ids.length || ids.includes(id)) void loadLatest(false);
     });
-  }, [id, loadLatest]);
+  }, [id, loadLatest, chatMid]);
 
   const loadOlder = async () => {
     if (!cursor || older) return;
@@ -311,6 +324,9 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
   };
 
   const shown = pendingOutgoing(out, messages ?? []);
+  const rows = useMemo(() => pageRows(messages ?? []), [messages]);
+  // opened at the end of the page, a turn's work stays under the pointer: the next message does not scroll it away
+  const opened = useOpenedWork(() => { stick.current = false; });
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -345,6 +361,7 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
   };
 
   const canSend = session?.canSend ?? false;
+  if (chatMid) return <Loading />;
   if (missing && !session) return <MissingAgent onToggleSidebar={onToggleSidebar} embedded={embedded} />;
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -360,14 +377,14 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
         <div className="mx-auto flex max-w-[760px] flex-col gap-3 px-5 py-6 sm:px-8">
           {hasMore && (
             <div className="flex justify-center">
-              {/* ui-placement-ok: host-protected transcript pagination */}
+              {/* host-protected transcript pagination */}
               <Button tone="quiet" busy={older} onClick={() => void loadOlder()}>{t("agents-agentsview.load_older")}</Button>
             </div>
           )}
           {!messages && !error && <Loading />}
           {error && <p className="text-[13px] text-red">{error}</p>}
-          {messages && !messages.length && !shown.length && <p className="text-center text-[13px] text-ink-3">{t("agents-agentsview.no_messages")}</p>}
-          {messages?.map((m) => <MessageRow key={m.externalId} m={m} />)}
+          {messages && !rows.length && !shown.length && <p className="text-center text-[13px] text-ink-3">{t("agents-agentsview.no_messages")}</p>}
+          {rows.map(({ m, parts }) => <MessageRow key={m.externalId} m={m} parts={parts} opened={opened} />)}
           {shown.map((o) => (
             <div key={o.clientId} className="flex flex-col items-end gap-1">
               <div className={cx("max-w-[85%] rounded-[14px] bg-accent-tint px-3 py-2 text-[13.5px] break-words whitespace-pre-wrap text-ink", o.status === "failed" && "ring-1 ring-red")}>{o.text}</div>
@@ -377,11 +394,11 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
                 {o.status === "failed" && (
                   <>
                     <span className="text-red">{o.error || t("agents-agentsview.send_failed")}</span>
-                    {/* ui-placement-ok: host-protected failed message retry */}
+                    {/* host-protected failed message retry */}
                     <button type="button" onClick={() => void deliver(o)} className="flex items-center gap-1 text-accent hover:underline">
                       <Icon name="retry" size={11} /> {t("agents-agentsview.retry")}
                     </button>
-                    {/* ui-placement-ok: host-protected failed message discard */}
+                    {/* host-protected failed message discard */}
                     <button type="button" onClick={() => commitOut(discardPersonalOutgoing(outgoingStore, outRef.current, o.clientId), false)} className="hover:text-ink-2">{t("agents-agentsview.discard")}</button>
                   </>
                 )}
@@ -390,7 +407,7 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
           ))}
         </div>
       </div>
-      <AgentComposer id={id} disabled={!canSend} reason={session ? t("agents-agentsview.cannot_send") : t("agents-agentsview.loading")} onSend={(text) => { const at = Date.now(); void deliver({ clientId: uuid(), text, at, updatedAt: at, status: "sending" }); }} />
+      <AgentComposer id={id} onTyped={() => setTyped(true)} disabled={!canSend} reason={session ? t("agents-agentsview.cannot_send") : t("agents-agentsview.loading")} onSend={(text) => { const at = Date.now(); void deliver({ clientId: uuid(), text, at, updatedAt: at, status: "sending" }); }} />
     </div>
   );
 }
@@ -410,7 +427,7 @@ function MissingAgent({ onToggleSidebar, embedded }: { onToggleSidebar: () => vo
           title={t("not-found.agent_title")}
           detail={t("not-found.agent_detail")}
           action={embedded ? undefined : (
-            /* ui-placement-ok: host-protected return link from missing conversation */
+            /* host-protected return link from missing conversation */
             <Button tone="secondary" icon="arrowLeft" onClick={() => navigate({ name: "agents" })}>{t("not-found.agent_back")}</Button>
           )}
         />
@@ -419,12 +436,11 @@ function MissingAgent({ onToggleSidebar, embedded }: { onToggleSidebar: () => vo
   );
 }
 
-function MessageRow({ m }: { m: AgentMessage }) {
+function MessageRow({ m, parts, opened }: PageRow & { opened: OpenedWork }) {
   const mine = m.role === "user";
   return (
     <div className={cx("flex flex-col gap-1", mine ? "items-end" : "items-start")}>
-      {m.blocks.map((b, i) => {
-        const v = blockView(b);
+      {parts.map((v, i) => {
         if (v.kind === "text")
           return mine ? (
             <div key={i} className="max-w-[85%] rounded-[14px] bg-accent-tint px-3 py-2 text-[13.5px] break-words whitespace-pre-wrap text-ink">{v.text}</div>
@@ -437,26 +453,69 @@ function MessageRow({ m }: { m: AgentMessage }) {
               <span className="text-[15px] leading-none">{v.emoji}</span> {t("agents-agentsview.reacted")}
             </span>
           );
-        if (v.kind === "tool")
-          return (
-            <DisclosureSection key={i} className="max-w-full rounded-control bg-inset px-2.5 py-1 text-[12px] text-ink-2 shadow-hairline"
-              headerClassName="flex min-w-0 items-center gap-1.5 select-none" chevronSize={11} header={<><Icon name="tool" size={11} /> {v.name}</>}>
-              {v.detail ? <pre className="mt-1 max-h-60 overflow-auto text-[11px] whitespace-pre-wrap text-ink-3">{v.detail}</pre> : <p className="mt-1 text-[11px] text-ink-3">{t("agents-agentsview.no_detail")}</p>}
-            </DisclosureSection>
-          );
-        return (
-          <pre key={i} className="max-w-full overflow-auto rounded-control bg-inset px-2.5 py-1.5 text-[11px] whitespace-pre-wrap text-ink-3 shadow-hairline">{v.json}</pre>
-        );
+        // as far from the words of its own message as from the messages around it
+        if (v.kind === "tool") return <WorkLine key={i} steps={v.steps} opened={opened} className={cx(i > 0 && "mt-2", i < parts.length - 1 && "mb-2")} />;
+        if (v.kind === "attachment") return <AttachmentBlock key={i} name={v.name} image={v.image} url={v.url} />;
+        return null;
       })}
-      <span className="text-[10.5px] text-ink-3" title={formatDate(m.createTimeMs, { dateStyle: "medium", timeStyle: "short" })}>
-        {m.role !== "user" && m.role !== "assistant" ? `${m.role} · ` : ""}
-        {clock(new Date(m.createTimeMs).toISOString())}
-      </span>
+      {parts.some((v) => v.kind !== "tool") && (
+        <span className="text-[10.5px] text-ink-3" title={formatDate(m.createTimeMs, { dateStyle: "medium", timeStyle: "short" })}>
+          {m.role !== "user" && m.role !== "assistant" ? `${m.role} · ` : ""}
+          {clock(new Date(m.createTimeMs).toISOString())}
+        </span>
+      )}
     </div>
   );
 }
 
-export function AgentComposer({ id, disabled, reason, onSend }: { id: string; disabled: boolean; reason: string; onSend: (text: string) => void }) {
+/** An attachment block (#31778). An image with a safe https:// address loads through the hub's remote image route
+ *  (docs/protocol/protocol.md "Remote images (#9473)": the picture's host sees the hub, never the reader, and only
+ *  checked picture types come back), lazily and bounded, and opens its original in a new tab without a referrer.
+ *  A hub without that route asks first through the shared consent gate (ui/ExternalImage.tsx), as any picture from
+ *  elsewhere does. Anything else, or a picture that fails, is a chip with its file name only, never the block's JSON or
+ *  a path on the source's computer. */
+function AttachmentBlock({ name, image, url }: { name: string; image: boolean; url: string | null }) {
+  const through = useStore((s) => hubHas(s.features, REMOTE_IMAGES_FEATURE));
+  const [failed, setFailed] = useState(false);
+  const label = name || t("agents-agentsview.attachment");
+  if (image && url && !through)
+    return (
+      <span className="block max-w-[min(100%,360px)]">
+        <ExternalImage src={url} alt={label} loading="lazy" decoding="async" className="block max-h-[320px] w-auto max-w-full rounded-control object-contain" />
+      </span>
+    );
+  if (image && url && !failed)
+    return (
+      <a href={url} target="_blank" rel="noopener noreferrer" className="block max-w-[min(100%,360px)] overflow-hidden rounded-control shadow-hairline" title={t("agents-agentsview.open_image", { name: label })}>
+        <SignedImg
+          src={remoteImageURL(url, ATTACHMENT_IMAGE_SIZE)}
+          alt={label}
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className="block max-h-[320px] w-auto max-w-full bg-inset object-contain"
+        />
+      </a>
+    );
+  const chipClass = "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-control bg-inset px-2.5 py-1 text-label text-ink-2 shadow-hairline";
+  const chip = (
+    <>
+      <FileGlyph name={image && !isImagePath(name) ? "picture.png" : name} size={12} className="shrink-0" />
+      <span className="min-w-0 truncate">{label}</span>
+    </>
+  );
+  return url ? (
+    <a href={url} target="_blank" rel="noopener noreferrer" className={cx(chipClass, "hover:text-ink")} title={label}>{chip}</a>
+  ) : (
+    <span className={chipClass} title={label}>{chip}</span>
+  );
+}
+
+/** The long side an attachment picture is fetched at: twice its largest drawn box, for sharp high-density screens. */
+const ATTACHMENT_IMAGE_SIZE = 720;
+
+export function AgentComposer({ id, disabled, reason, onSend, onTyped }: { id: string; disabled: boolean; reason: string; onSend: (text: string) => void; onTyped?: () => void }) {
   const draftKey = personalAgentDraftKey(id);
   const [text, setText] = useState(() => storedPageDraft(draftKey));
   useEffect(() => {
@@ -476,7 +535,10 @@ export function AgentComposer({ id, disabled, reason, onSend }: { id: string; di
         <textarea
           value={text}
           disabled={disabled}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            onTyped?.();
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !composing(e.nativeEvent)) {
               e.preventDefault();
@@ -487,7 +549,7 @@ export function AgentComposer({ id, disabled, reason, onSend }: { id: string; di
           placeholder={disabled ? reason : t("agents-agentsview.composer_placeholder")}
           className="min-h-8 flex-1 resize-none bg-transparent px-1.5 py-1 text-[13.5px] text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed"
         />
-        {/* ui-placement-ok: host-protected message send button */}
+        {/* host-protected message send button */}
         <IconButton icon="up" label={t("agents-agentsview.send")} disabled={disabled || !text.trim()} onClick={submit} />
       </div>
     </div>

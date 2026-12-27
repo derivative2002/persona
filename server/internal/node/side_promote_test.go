@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 )
 
 func TestSidePromotionPreservesConversation(t *testing.T) {
@@ -50,7 +52,7 @@ func TestAsidePromotionRefusesRunningRuntimeTurn(t *testing.T) {
 	n.state.put(id, sessionState{Cwd: "/work", Launcher: "agy", Origin: originAside, OriginKnown: true, RuntimeAssistant: true, SideOf: "main"})
 	// The companion still holds the turn on its connection while its last list said idle.
 	n.runtimes.mu.Lock()
-	n.runtimes.agyWork = map[string]*agyCompanionTurn{agyTestID: {inFlight: 1}}
+	n.runtimes.agyWork = map[string]*agy.WorkTurn{agyTestID: {InFlight: 1}}
 	n.runtimes.mu.Unlock()
 	if _, err := n.promoteSide(context.Background(), id, true); rpcCode(err) != "conversation_busy" {
 		t.Fatalf("a running Antigravity turn was promoted: %v", err)
@@ -77,11 +79,11 @@ func TestAsidePromotionRefusesBusyAndWrongKind(t *testing.T) {
 	if _, err := n.promoteSide(t.Context(), id, false); rpcCode(err) != "side_unsupported" {
 		t.Fatalf("Agent route accepted an Assistant side: %v", err)
 	}
-	n.procs[id] = &assistantProc{id: id, busy: true}
+	n.processes.Register(id, "", &assistantProc{id: id, busy: true})
 	if _, err := n.promoteSide(t.Context(), id, true); rpcCode(err) != "conversation_busy" {
 		t.Fatalf("busy promotion: %v", err)
 	}
-	delete(n.procs, id)
+	n.processes.Forget(id, "", n.processes.Session(id))
 	st, _ := n.state.get(id)
 	if st.Origin != originAside || st.SideOf != parent {
 		t.Fatalf("refusal changed origin/link: %+v", st)

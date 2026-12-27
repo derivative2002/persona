@@ -1,14 +1,83 @@
 package supervisequeue
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+const ReadonlyStopKey = "readonly-stop:"
+
+// Worker reports and decision notes share the same rate limits.
+const (
+	WorkerReportLimit  = 10
+	WorkerReportWindow = 10 * time.Minute
+)
+
+func CriteriaWords(list []string) string {
+	if len(list) == 0 {
+		return "not set (judge by what the task is for; set it with task_scope)"
+	}
+	return strconv.Quote(strings.Join(list, "; "))
+}
+
+func JoinReportDetail(previous, next string) string {
+	if previous == "" || previous == next {
+		return next
+	}
+	return textfmt.ClipMiddle(previous+"\n—\n"+next, 3000)
+}
+
+func ReportFeedID(receiptKey string) string {
+	return fmt.Sprintf("feed_report_%x", sha256.Sum256([]byte(receiptKey)))
+}
+
+func ReadonlyStopText(lang i18n.Lang, input assistantwire.ReadonlyStopDetails) string {
+	details := assistantwire.NewReadonlyStopDetails(string(input.Tool), string(input.Reason))
+	tool := string(details.Tool)
+	if details.Tool == assistantwire.ReadonlyStopToolUnknown {
+		tool = i18n.T(lang, "node-dispatch-readonly.unknown_tool")
+	}
+	reason := i18n.T(lang, "node-dispatch-readonly.category_"+string(details.Reason))
+	return i18n.T(lang, "node-dispatch-readonly.supervisor_alert", i18n.Args{"tool": tool, "reason": reason})
+}
+
+// DigestDue selects the first deliverable signal from a batch.
+type DigestDue struct{ next time.Time }
+
+func (d *DigestDue) Add(at, notBefore, cooldown, batchUntil time.Time, immediate bool) {
+	if notBefore.After(at) {
+		at = notBefore
+	}
+	if !immediate {
+		if cooldown.After(at) {
+			at = cooldown
+		}
+		if batchUntil.After(at) {
+			at = batchUntil
+		}
+	}
+	if d.next.IsZero() || at.Before(d.next) {
+		d.next = at
+	}
+}
+
+func (d DigestDue) Wait(now time.Time) (time.Duration, bool) {
+	if d.next.IsZero() {
+		return 0, false
+	}
+	return max(0, d.next.Sub(now)), true
+}
 
 // FoldReportTime keeps the latest occurrence time when multiple reports share a queue slot.
 // The original key supplies the time for older entries without a saved occurrence time.
@@ -170,6 +239,10 @@ func FormatReportArgsError(err error) error {
 	if err == nil {
 		return nil
 	}
+	var timeErr *time.ParseError
+	if errors.As(err, &timeErr) {
+		return fmt.Errorf(`arguments: invalid JSON timestamp (%v); use RFC 3339 format such as "2026-01-01T00:00:00Z" or omit the field; example: %s`, err, reportWaitExample)
+	}
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
 		field := strings.TrimSpace(typeErr.Field)
@@ -181,12 +254,22 @@ func FormatReportArgsError(err error) error {
 			return fmt.Errorf(`arguments: field "wait_state.wait_target" expects a JSON object {"ref":"...","kind":"chat"} (got %s); example: %s`, got, reportWaitExample)
 		case "wait_state":
 			return fmt.Errorf(`arguments: field "wait_state" expects a JSON object (got %s); schema: "waiting_on":"user|external|dependency|date" (choose one), "wait_target":{"ref":"..."}, "reason":"..."; example: %s`, got, reportWaitExample)
-		case "wait_state.waiting_on", "wait_state.wait_target.kind", "wait_state.wait_target.ref", "wait_state.reason":
+		case "wait_state.waiting_on", "wait_state.wait_target.kind", "wait_state.wait_target.ref", "wait_state.wait_target.summary", "wait_state.reason", "wait_state.until":
 			return fmt.Errorf(`arguments: field %q expects a string (got %s); example: %s`, field, got, reportWaitExample)
 		case "criteria":
 			return fmt.Errorf(`arguments: field "criteria" expects a JSON array of objects [{"number":1,"state":"met","evidence":"..."}] (got %s)`, got)
+		case "criteria.number":
+			return fmt.Errorf(`arguments: field "criteria.number" expects a 1-based integer (got %s); example: [{"number":1,"state":"met","evidence":"..."}]`, got)
+		case "criteria.state", "criteria.evidence":
+			return fmt.Errorf(`arguments: field %q expects a string (got %s); example: [{"number":1,"state":"met","evidence":"..."}]`, field, got)
+		case "criteria.artifacts":
+			return fmt.Errorf(`arguments: field "criteria.artifacts" expects a JSON array of objects [{"kind":"file","path":"/path/to/file"}] (got %s)`, got)
 		case "findings":
 			return fmt.Errorf(`arguments: field "findings" expects a JSON array of objects [{"id":"...","summary":"...","next":"...","source":"..."}] (got %s)`, got)
+		case "watch", "watch.condition":
+			return fmt.Errorf(`arguments: field %q expects a JSON object (got %s); watch requires {"condition":{"machine":"...","command":"...","trigger":"exit_code|changed|match|match_any|match_regex"},"until":"...","target":"...","wake":"..."}`, field, got)
+		case "handoff_receipt":
+			return fmt.Errorf(`arguments: field "handoff_receipt" expects a JSON object {"todo_id":"...","id":"...","check":"..."} (got %s)`, got)
 		case "kind":
 			return fmt.Errorf(`arguments: field "kind" expects a string: progress, question, blocked or done (got %s); example: %s`, got, reportMinimalExample)
 		case "phase":
@@ -195,7 +278,7 @@ func FormatReportArgsError(err error) error {
 			return fmt.Errorf(`arguments: field %q expects an integer (got %s)`, field, got)
 		case "urgent":
 			return fmt.Errorf(`arguments: field "urgent" expects a boolean (got %s)`, got)
-		case "text", "delivery_pr":
+		case "text", "delivery_pr", "quiet_until", "head", "artifact_ref", "verdict":
 			return fmt.Errorf(`arguments: field %q expects a string (got %s); example: %s`, field, got, reportMinimalExample)
 		default:
 			if field != "" {

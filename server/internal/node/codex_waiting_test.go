@@ -1,8 +1,9 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,76 +23,6 @@ import (
 // waiting row once Codex's input box is up, the first message from the app goes in as one paste and the row becomes
 // the thread it began, and a thread is attached only by what the pane's own Codex says (its process, herdr, the
 // message sent, the message on its screen alone), never by directory.
-
-// Screens of Codex 0.153.4 in a fresh herdr tab (2026-11-12), the directory replaced.
-const (
-	cxUpdateOffer = "\n  ✨ Update available! 0.153.4 -> 0.167.1\n\n  Release notes: https://github.com/openai/codex/releases/latest\n\n" +
-		"› 1. Update now (runs `sh -c 'curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh'`)\n" +
-		"  2. Skip\n  3. Skip until next version\n\n  Press enter to continue\n"
-	cxTrust0153 = "  Welcome to Codex, OpenAI's command-line coding agent\n\n> You are in /tmp/proj\n\n" +
-		"  Do you trust the contents of this directory? Working with untrusted contents comes with higher risk of prompt injection. Trusting the directory allows\n" +
-		"  project-local config, hooks, and exec policies to load.\n\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue\n"
-	cxLoading = "╭──────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.153.4)           │\n│                                      │\n" +
-		"│ model:     loading   /model to change │\n│ directory: /tmp/proj                 │\n╰──────────────────────────────────────╯\n\n\n" +
-		"› Ask Codex to do anything\n\n  ? for shortcuts\n"
-	cxMCP = "│ model:     gpt-6 xhigh   /model to change │\n│ directory: /tmp/proj                     │\n" +
-		"╰──────────────────────────────────────────╯\n\n• Starting MCP servers (1/3): codex_apps (0s • esc to interrupt)\n\n" +
-		"› Ask Codex to do anything\n\n  gpt-6 xhigh · /tmp/proj\n"
-	cxReady = "│ model:     gpt-6 xhigh   /model to change │\n│ directory: /tmp/proj                     │\n" +
-		"╰──────────────────────────────────────────╯\n\n› Ask Codex to do anything\n\n  gpt-6 xhigh · /tmp/proj\n"
-)
-
-// codexWaitHerdr is codexStartHerdr whose new tab shows Codex's update offer once the launcher runs, then (after Escape)
-// its box with the model loading, then ready a few reads later. The pane lists as a Codex herdr says works (it starts
-// its MCP servers), with no session id.
-func codexWaitHerdr(t *testing.T) (*Node, *fakeHerdr, string, *[]string) {
-	t.Helper()
-	withCodexWaits(t)
-	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
-	n, f, cwd, cmds := codexStartHerdr(t, time.Hour)
-	var mu sync.Mutex
-	reads := -1
-	f.setScreen("w1:p2", "")
-	f.after(func(c herdrCall) {
-		if str(c.Params["pane_id"]) != "w1:p2" {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		switch {
-		case c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start"):
-			f.setScreen("w1:p2", cxUpdateOffer)
-		case c.Method == "pane.send_keys" && slices.Equal(keysOf(c), []string{"escape"}):
-			f.setScreen("w1:p2", cxLoading)
-			reads = 0
-		case c.Method == "pane.read" && reads >= 0:
-			if reads++; reads == 3 {
-				f.setScreen("w1:p2", cxReady)
-			}
-		}
-	})
-	return n, f, cwd, cmds
-}
-
-func withCodexWaits(t *testing.T) {
-	t.Helper()
-	oldTick, oldBox, oldFirst, oldGone, oldStartPoll, oldPause := codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone, codexStartPoll, codexDialogPause
-	codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone = time.Hour, 5*time.Second, 5*time.Second, 2
-	codexStartPoll, codexDialogPause = 20*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() {
-		codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone = oldTick, oldBox, oldFirst, oldGone
-		codexStartPoll, codexDialogPause = oldStartPoll, oldPause
-	})
-}
-
-func startWaiting(t *testing.T, n *Node) proto.Session {
-	t.Helper()
-	res, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return decodeSessions(t, []any{res["session"]})[0]
-}
 
 func TestCodexBlankStartWithMachineRules(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
@@ -154,8 +86,17 @@ func TestCodexFirstMessageFromTheApp(t *testing.T) {
 	n, f, cwd, _ := codexWaitHerdr(t)
 	home := filepath.Dir(cwd)
 	s := startWaiting(t, n)
+	held := sessionState{DispatchReadonly: true, EnforceReadonlyRuntime: "r1", BoundaryConstraints: &proto.BoundaryConstraints{NoGitPushMerge: true}, RemoteAgent: true}
+	n.state.put(startThread, held) // the thread's record is there first: becoming the row's keeps what it restricts
 	var mu sync.Mutex
 	var pasted string
+	var saved sessionState
+	n.state.persist = func(id string, v sessionState) {
+		if mu.Lock(); id == startThread {
+			saved = v
+		}
+		mu.Unlock()
+	}
 	f.after(func(c herdrCall) {
 		if str(c.Params["pane_id"]) != "w1:p2" {
 			return
@@ -191,6 +132,13 @@ func TestCodexFirstMessageFromTheApp(t *testing.T) {
 	if !ok || st.Launcher != "codex" || st.Cwd != cwd || st.Pane != "w1:p2" {
 		t.Errorf("thread's record %+v", st)
 	}
+	mu.Lock()
+	for _, v := range []sessionState{st, saved} {
+		if !v.DispatchReadonly || v.EnforceReadonlyRuntime != "r1" || !v.BoundaryConstraints.Equal(held.BoundaryConstraints) || !v.RemoteAgent {
+			t.Errorf("the thread's record lost a restriction of %+v: stored %+v, sent %+v", held, st, saved)
+		}
+	}
+	mu.Unlock()
 	for _, x := range listSessions(t, n) {
 		if x.PaneID == "w1:p2" && (x.SessionID != startThread || x.AwaitingFirstMessage) {
 			t.Errorf("listed %+v", x)
@@ -278,16 +226,23 @@ func TestCodexFirstMessageWaitsForTheBox(t *testing.T) {
 	}
 }
 
+// codexWaitNode is a node with a fake herdr, one Codex home and no Codex process to scan, and a project directory.
+func codexWaitNode(t *testing.T) (n *Node, f *fakeHerdr, home, cwd string) {
+	t.Helper()
+	n, f, home = herdrNode(t)
+	withCodexWaits(t)
+	n.codices = newCodexRegistry()
+	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
+	n.codices.checked, n.codices.scan = nil, func() []codexProcess { return nil }
+	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
+	return n, f, home, mkdir(t, filepath.Join(home, "proj"))
+}
+
 // Two Codex panes waiting in one directory each get their own thread: the one whose own codex process holds a
 // rollout gets that; the other gets the one new thread left when its first message shows on its screen alone. An
 // app-server a pane started (it carries that pane's HERDR_PANE_ID) holding a thread says nothing about the pane.
 func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
-	n, f, home := herdrNode(t)
-	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	cwd := mkdir(t, filepath.Join(home, "proj"))
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
+	n, f, home, cwd := codexWaitNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, ""),
 		agentOf("codex", "", proto.StatusIdle, "w1:p3", "w1:t3", "w1", cwd, ""),
@@ -296,14 +251,13 @@ func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, began, "")
 	n.openCodexWait(context.Background(), "w1:p3", cwd, "codex", "", modelExecution{}, began, "")
 	w2, w3 := n.codexWaitOf("w1:p2"), n.codexWaitOf("w1:p3")
-	if w2 == nil || w3 == nil || w2.id == w3.id {
+	if w2 == nil || w3 == nil || w2.ID() == w3.ID() {
 		t.Fatal("no rows")
 	}
 	const threadA, threadB = "01a19a00-0000-7000-8000-00000000000a", "01a19a00-0000-7000-8000-00000000000b"
 	pathA := writeWaitRollout(t, home, cwd, threadA, time.Now().Add(-5*time.Second), "make the tests pass")
 	pathB := writeWaitRollout(t, home, cwd, threadB, time.Now().Add(-4*time.Second), "write the docs")
 	tui, daemon := holdOpenPID(t, pathB), holdOpenPID(t, pathA)
-	n.codices.checked = nil
 	n.codices.scan = func() []codexProcess {
 		return []codexProcess{
 			{pid: tui, home: filepath.Join(home, ".codex"), pane: "w1:p3"},
@@ -313,20 +267,20 @@ func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
 	// Nothing on p2's screen yet: B goes to p3 (its process), A to nobody.
 	f.setScreen("w1:p2", cxReady)
 	f.setScreen("w1:p3", cxReady)
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w2, w3}, true)
-	if got := n.codexAttachedThread(w3.id); got != threadB {
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w2, w3}, true)
+	if got := n.codexAttachedThread(w3.ID()); got != threadB {
 		t.Fatalf("p3 has %q", got)
 	}
 	if again := n.codexWaitOf("w1:p3"); again != nil { // the pane is the thread's now: no row made again from its record
-		t.Fatalf("p3 waits again as %s", again.id)
+		t.Fatalf("p3 waits again as %s", again.ID())
 	}
-	if n.codexWaitByID(w2.id) == nil {
+	if n.codexWaitByID(w2.ID()) == nil {
 		t.Fatal("p2 took a thread its screen does not show")
 	}
 	// A's first message on p2's screen, and on no other waiting pane's: p2 takes it.
 	f.setScreen("w1:p2", "› make the tests pass\n\n• Working (3s • esc to interrupt)\n\n› Ask Codex to do anything\n")
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w2}, true)
-	if got := n.codexAttachedThread(w2.id); got != threadA {
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w2}, true)
+	if got := n.codexAttachedThread(w2.ID()); got != threadA {
 		t.Fatalf("p2 has %q", got)
 	}
 	byPane := map[string]string{}
@@ -382,7 +336,7 @@ func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 			if got := held.byPane[tt.pane]; len(got) != 1 || got[0].id != id || got[0].home != codexHome || got[0].path != path {
 				t.Errorf("pane rollouts = %+v, want %s at %s", got, id, path)
 			}
-			w := &codexWait{pane: tt.pane, cwd: cwd, began: began}
+			w := panes.NewWait("", tt.pane, cwd, began, false, "")
 			if got, why := n.codexWaitThread(w, held); got != id {
 				t.Errorf("waiting thread = %q (%s), want %q", got, why, id)
 			}
@@ -392,11 +346,11 @@ func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 
 			// With no direct rollout entry, a host-named thread still belongs to its own pane.
 			named := codexHeld{owner: held.owner, ok: held.ok}
-			w.herdr = id
+			w.NoteThreads(id, "")
 			if got, why := n.codexWaitThread(w, named); got != id {
 				t.Errorf("named thread = %q (%s), want %q", got, why, id)
 			}
-			w.pane = "another-pane"
+			w = panes.NewWait("", "another-pane", cwd, began, false, "")
 			if got, _ := n.codexWaitThread(w, held); got != "" {
 				t.Errorf("another pane took thread %q", got)
 			}
@@ -409,18 +363,11 @@ func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 
 // Rule 4 is strict: two new threads in the directory, or a first message shown on two waiting panes, attach none.
 func TestCodexWaitingRowsAmbiguousScreens(t *testing.T) {
-	n, f, home := herdrNode(t)
-	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	cwd := mkdir(t, filepath.Join(home, "proj"))
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
+	n, f, home, cwd := codexWaitNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, ""),
 		agentOf("codex", "", proto.StatusIdle, "w1:p3", "w1:t3", "w1", cwd, ""),
 	}, nil))
-	n.codices.checked = nil
-	n.codices.scan = func() []codexProcess { return nil }
 	began := time.Now().Add(-time.Minute)
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, began, "")
 	n.openCodexWait(context.Background(), "w1:p3", cwd, "codex", "", modelExecution{}, began, "")
@@ -429,87 +376,74 @@ func TestCodexWaitingRowsAmbiguousScreens(t *testing.T) {
 	shown := "› same words\n\n› Ask Codex to do anything\n"
 	f.setScreen("w1:p2", shown)
 	f.setScreen("w1:p3", shown)
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w2, w3}, true)
-	if n.codexWaitByID(w2.id) == nil || n.codexWaitByID(w3.id) == nil {
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w2, w3}, true)
+	if n.codexWaitByID(w2.ID()) == nil || n.codexWaitByID(w3.ID()) == nil {
 		t.Fatal("attached a message two panes show")
 	}
 	f.setScreen("w1:p3", cxReady)
 	writeWaitRollout(t, home, cwd, "01a19a00-0000-7000-8000-00000000000b", time.Now().Add(-5*time.Second), "other words")
 	clearRolloutCache(home)
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w2, w3}, true)
-	if n.codexWaitByID(w2.id) == nil {
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w2, w3}, true)
+	if n.codexWaitByID(w2.ID()) == nil {
 		t.Fatal("attached one of two new threads")
 	}
 }
 
 // After a restart the row is known again from the pane's binding (the hub gives it back) and its record.
 func TestCodexWaitingRowAfterARestart(t *testing.T) {
-	n, f, home := herdrNode(t)
-	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	cwd := mkdir(t, filepath.Join(home, "proj"))
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
+	n, f, _, cwd := codexWaitNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusDone, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
-	n.codices.checked = nil
-	n.codices.scan = func() []codexProcess { return nil }
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), "")
-	id := n.codexWaitOf("w1:p2").id
+	old := n.codexWaitOf("w1:p2")
 	n.mu.Lock()
-	n.codexWaiting = nil // what a new process has: the binding and the record only
+	n.panes = boundPanes(n.state.panes()) // what a new process has: the binding and the record only
 	n.mu.Unlock()
 	list := listSessions(t, n)
 	found := false
 	for _, x := range list {
 		if x.PaneID == "w1:p2" {
-			found = x.SessionID == id && x.AwaitingFirstMessage && x.Status == proto.StatusIdle
+			found = x.SessionID == old.ID() && x.AwaitingFirstMessage && x.Status == proto.StatusIdle
 		}
 	}
-	if !found || n.codexWaitByID(id) == nil {
+	again := n.codexWaitByID(old.ID())
+	if !found || again == nil || again == old {
 		t.Fatalf("not known again: %+v", list)
+	}
+	if n.attachCodexWait(t.Context(), old, startThread, "a look begun before") || n.codexWaitByID(old.ID()) != again || boundTo(n, "w1:p2") != old.ID() {
+		t.Fatal("a row that is gone took a thread for the one that has its id now")
 	}
 }
 
 // The row goes once its pane runs no codex (the user quit Codex before a first message); the pane's binding goes too.
 func TestCodexWaitingRowGoesWithCodex(t *testing.T) {
-	n, f, home := herdrNode(t)
-	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	cwd := mkdir(t, filepath.Join(home, "proj"))
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
+	n, f, _, cwd := codexWaitNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
-	n.codices.checked = nil
-	n.codices.scan = func() []codexProcess { return nil }
-	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), "")
+	token, err := n.issueReadonlyReports()
+	mustNoErr(t, err)
+	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), token)
 	w := n.codexWaitOf("w1:p2")
+	if g, ok := n.readonlyRegistry().Grant(token); !ok || g.Pane() != w.Pane() || g.Session() != w.ID() || g.Ready() == nil {
+		t.Fatalf("the row did not take its start's grant: %+v", g)
+	}
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("pane.get", map[string]any{"pane": map[string]any{"pane_id": "w1:p2", "agent": nil}})
 	_ = n.refreshHosts(context.Background())
 	for range codexWaitGone {
-		n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w}, false)
+		n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, false)
 	}
-	if n.codexWaitByID(w.id) != nil {
-		t.Fatal("the row stayed")
+	n.lookForCodexThreads(time.Millisecond, nil) // no row waits: the look ends
+	if n.codexWaitByID(w.ID()) != nil || len(n.codexLooks) != 0 {
+		t.Fatalf("the row, or what the looks for it came to, stayed: %v", n.codexLooks)
 	}
-	n.mu.Lock()
-	bound := n.panes["w1:p2"]
-	n.mu.Unlock()
-	if bound != "" {
-		t.Errorf("pane still bound to %q", bound)
+	if bound := boundTo(n, "w1:p2"); bound != "" || n.readonlyRegistry().Has(token) {
+		t.Errorf("pane still bound to %q, or its grant stayed", bound)
 	}
 }
 
 // A waiting pane whose Codex resumed a thread (/resume on the shared app-server: no process of the pane holds it, no
 // new thread begins) is attached by its title, only when exactly one thread has that whole name.
 func TestCodexWaitingRowTakesTheThreadItsTitleNames(t *testing.T) {
-	n, f, home := herdrNode(t)
-	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	n.codices.checked = nil
-	n.codices.scan = func() []codexProcess { return nil }
-	cwd := mkdir(t, filepath.Join(home, "proj"))
+	n, f, home, cwd := codexWaitNode(t)
 	const old, twin = "01a19a00-0000-7000-8000-0000000000c1", "01a19a00-0000-7000-8000-0000000000c2"
 	writeWaitRollout(t, home, cwd, old, time.Now().Add(-48*time.Hour), "yesterday's work")
 	writeWaitRollout(t, home, cwd, twin, time.Now().Add(-72*time.Hour), "older work")
@@ -518,7 +452,6 @@ func TestCodexWaitingRowTakesTheThreadItsTitleNames(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".codex", "session_index.jsonl"), []byte(index), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	list := func(title string) {
 		f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusWorking, "w1:p2", "w1:t2", "w1", cwd, title)}, nil))
 		_ = n.refreshHosts(context.Background())
@@ -526,18 +459,23 @@ func TestCodexWaitingRowTakesTheThreadItsTitleNames(t *testing.T) {
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), "")
 	w := n.codexWaitOf("w1:p2")
 	list("Same name | proj") // two threads have that name: none is taken
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w}, false)
-	if n.codexWaitByID(w.id) == nil {
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, false)
+	if n.codexWaitByID(w.ID()) == nil {
 		t.Fatal("attached a name two threads share")
 	}
 	list("Fix the sched... | proj") // cut short
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w}, false)
-	if n.codexWaitByID(w.id) == nil {
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, false)
+	if n.codexWaitByID(w.ID()) == nil {
 		t.Fatal("attached a name cut short")
 	}
-	list("Fix the scheduler | proj")
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w}, false)
-	if got := n.codexAttachedThread(w.id); got != old {
+	list("[ ! ] Action Required | proj") // bare Action Required prefix names no thread
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, false)
+	if n.codexWaitByID(w.ID()) == nil {
+		t.Fatal("attached a bare Action Required title")
+	}
+	list("[ ! ] Action Required |   Fix the scheduler | proj")
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, false)
+	if got := n.codexAttachedThread(w.ID()); got != old {
 		t.Fatalf("attached %q", got)
 	}
 }
@@ -545,27 +483,21 @@ func TestCodexWaitingRowTakesTheThreadItsTitleNames(t *testing.T) {
 // A new thread no rule attaches (a Codex outside herdr in the same repository) makes the look scan the processes a
 // few times, then only with the periodic full scan.
 func TestCodexWaitingRowStopsScanningForAThreadNotItsOwn(t *testing.T) {
-	n, f, home := herdrNode(t)
-	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	n.codices.checked = nil
+	n, f, home, cwd := codexWaitNode(t)
 	scans := 0
 	n.codices.scan = func() []codexProcess { scans++; return nil }
-	cwd := mkdir(t, filepath.Join(home, "proj"))
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 	f.setScreen("w1:p2", cxReady)
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now().Add(-time.Minute), "")
 	w := n.codexWaitOf("w1:p2")
 	writeWaitRollout(t, home, cwd, "01a19a00-0000-7000-8000-0000000000d1", time.Now().Add(-10*time.Second), "someone else's")
 	for range codexJudgeLooks + 3 {
-		n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w}, false)
+		n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, false)
 	}
-	if scans != codexJudgeLooks || n.codexWaitByID(w.id) == nil {
-		t.Fatalf("%d scans (want %d), row waits %v", scans, codexJudgeLooks, n.codexWaitByID(w.id) != nil)
+	if scans != codexJudgeLooks || n.codexWaitByID(w.ID()) == nil {
+		t.Fatalf("%d scans (want %d), row waits %v", scans, codexJudgeLooks, n.codexWaitByID(w.ID()) != nil)
 	}
-	n.lookForCodexThreadsOnce(context.Background(), []*codexWait{w}, true) // the periodic one still looks
+	n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, true) // the periodic one still looks
 	if scans != codexJudgeLooks+1 {
 		t.Fatalf("%d scans after a full look", scans)
 	}
@@ -589,24 +521,6 @@ func TestCodexFirstMessageExit(t *testing.T) {
 	}
 	if keys := f.trace("pane.send_keys"); len(keys) == 0 || !strings.Contains(keys[0], "ctrl+c") {
 		t.Errorf("keys %q", keys)
-	}
-}
-
-func TestCodexStartScreens(t *testing.T) {
-	if keys := codexSkipUpdateKeys(cxUpdateOffer); !slices.Equal(keys, []string{"escape"}) {
-		t.Errorf("update offer keys %v", keys)
-	}
-	if codexSkipUpdateKeys(cxTrust0153) != nil || codexSkipUpdateKeys(cxReady) != nil {
-		t.Error("skip keys for a screen without the offer")
-	}
-	if keys := codexTrustKeys(cxTrust0153); !slices.Equal(keys, []string{"enter"}) {
-		t.Errorf("trust keys %v", keys)
-	}
-	if !codexLoadingRE.MatchString(cxLoading) || codexLoadingRE.MatchString(cxReady) || codexLoadingRE.MatchString(cxMCP) {
-		t.Error("loading")
-	}
-	if !codexBusyStarting(cxMCP) || codexBusyStarting(cxReady) {
-		t.Error("MCP servers starting")
 	}
 }
 
@@ -641,64 +555,13 @@ func TestWaitCodexBox0174(t *testing.T) {
 	}
 }
 
-func TestCodexMessageShown(t *testing.T) {
-	screen := "• Done.\n\n› fix the flaky test in the scheduler and\n  run the suite twice\n  第二行\n\n• Working (1s • esc to interrupt)\n\n› Ask Codex to do anything\n"
-	for _, c := range []struct {
-		message string
-		want    bool
-	}{
-		{"fix the flaky test in the scheduler and run the suite twice\n第二行", true},
-		{"fix the flaky test in the scheduler and run the suite twice", false}, // a prefix is not the message
-		{"run the suite twice", false},
-		{"Ask Codex to do anything", true}, // the box counts: it can only make a match ambiguous
-		{"  ", false},
-	} {
-		if got := codexMessageShown(screen, c.message); got != c.want {
-			t.Errorf("%q: %v", c.message, got)
-		}
-	}
-}
-
-func TestCodexWaitIDs(t *testing.T) {
-	id := codexWaitID()
-	if !isCodexWaitID(id) || !validID(id) || isCodexWaitID(startThread) || isCodexWaitID(newUUID()) {
-		t.Fatalf("%q", id)
-	}
-}
-
-// writeWaitRollout writes a thread's rollout as Codex does once it has its first message.
-func writeWaitRollout(t *testing.T, home, cwd, thread string, at time.Time, first string) string {
-	t.Helper()
-	dir := mkdir(t, filepath.Join(home, ".codex", "sessions", at.Format("2006"), at.Format("01"), at.Format("02")))
-	resolved, _ := filepath.EvalSymlinks(cwd)
-	ts := at.UTC().Format(time.RFC3339Nano)
-	meta, _ := json.Marshal(map[string]any{"timestamp": ts, "type": "session_meta", "payload": map[string]any{"id": thread, "cwd": resolved}})
-	user, _ := json.Marshal(map[string]any{"timestamp": ts, "type": "event_msg", "payload": map[string]any{"type": "item_completed",
-		"item": map[string]any{"type": "UserMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": first}}}}})
-	path := filepath.Join(dir, "rollout-"+at.Format("2006-01-02T15-04-05")+"-"+thread+".jsonl")
-	if err := os.WriteFile(path, []byte(string(meta)+"\n"+string(user)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	clearRolloutCache(filepath.Join(home, ".codex"))
-	return path
-}
-
-func clearRolloutCache(home string) {
-	rolloutCaches.Lock()
-	for h, c := range rolloutCaches.byHome {
-		if h == home || strings.HasPrefix(h, home) || strings.HasPrefix(home, h) {
-			c.lock("test-expire-waiting-rollouts")
-			c.at = time.Time{}
-			c.unlock()
-		}
-	}
-	rolloutCaches.Unlock()
-}
-
-// holdOpenPID runs a process that holds path open, as a Codex holds its rollout, and returns its pid (the
-// Windows tests have their own holdOpen, codex_desktop_windows_test.go).
+// holdOpenPID runs a process that holds path open, as a Codex holds its rollout, and returns its pid. On Windows, where
+// a child gets no extra files, it is holdOpen of codex_desktop_windows_test.go (windowsHoldOpen).
 func holdOpenPID(t *testing.T, path string) int {
 	t.Helper()
+	if windowsHoldOpen != nil {
+		return windowsHoldOpen(t, path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -711,4 +574,31 @@ func holdOpenPID(t *testing.T, path string) int {
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	return cmd.Process.Pid
+}
+
+func TestCodexWaitPromotionPreservesExistingTargetAndGrant(t *testing.T) {
+	n, _, _, _ := codexWaitHerdr(t)
+	w := n.codexWaitByID(startWaiting(t, n).SessionID)
+	target := sessionState{Pane: "old", Launcher: "old", Cwd: "/old", SegmentRetired: true, RetiredAtEpoch: 7, MinSegmentEpoch: 5, SegmentOperation: "op", SegmentInputs: []string{"in"}, Compaction: &proto.Compaction{State: proto.CompactionDone}, IdleCompaction: &idleCompactionState{Tokens: 7}, AutomaticCompacts: []automaticCompact{{AfterSeq: 2}}, DiscussionLedger: "ledger", CodexGoalPause: &codexGoalPauseOwnership{Turn: "turn"}, AgyIdleUncompactable: &agyIdleUncompactableState{}, AgyIdleCompacted: &agyIdleCompactedState{}, CreationID: "creation", Incarnation: "inc", TodoCreationID: "todo", StopCause: proto.StopUser, StopCauseAt: 11, RemoteAgent: true, Guest: []string{"kb_search"}, GuestKind: "meeting", GuestWebRead: new(bool), GuestRoomID: "room", RevokedGuestRoomID: "revoked", ExternalResume: true, LaunchTranscript: "transcript", StartOpID: "start", IsSubagent: true, ParentSessionID: "parent", ParentMachineID: "machine", SubagentOrigin: "origin"}
+	n.state.put(startThread, target)
+	saved := map[string]sessionState{}
+	n.state.persist = func(id string, v sessionState) { saved[id] = v }
+	tok := bindReadonlyReport(t, n, "w1:p2", w.ID())
+	listed := map[string]bool{w.ID(): true} // as a list being built holds it
+	n.mu.Lock()
+	n.agents[w.ID()], n.onAgentsList = host.Agent{Agent: "codex", PaneID: w.Pane()}, listed
+	n.mu.Unlock()
+	if !n.attachCodexWait(t.Context(), w, startThread, "existing target") || !listed[w.ID()] || listed[startThread] {
+		t.Fatalf("waiting row did not promote, or the map a build holds was edited: %v", listed)
+	}
+	got, _ := n.state.get(startThread)
+	if got.SegmentRetired != target.SegmentRetired || got.RetiredAtEpoch != 7 || got.MinSegmentEpoch != 5 || got.SegmentOperation != "op" || !slices.Equal(got.SegmentInputs, target.SegmentInputs) || got.Compaction != target.Compaction || got.IdleCompaction != target.IdleCompaction || len(got.AutomaticCompacts) != 1 || got.DiscussionLedger != "ledger" || got.CodexGoalPause != target.CodexGoalPause || got.AgyIdleUncompactable != target.AgyIdleUncompactable || got.AgyIdleCompacted != target.AgyIdleCompacted || got.CreationID != "creation" || got.Incarnation != "inc" || got.TodoCreationID != "todo" || got.StopCause != proto.StopUser || got.StopCauseAt != 11 || !got.RemoteAgent || !slices.Equal(got.Guest, target.Guest) || got.GuestKind != "meeting" || got.GuestWebRead == nil || got.GuestRoomID != "room" || got.RevokedGuestRoomID != "revoked" || !got.ExternalResume || got.LaunchTranscript != "transcript" || got.StartOpID != "start" || !got.IsSubagent || got.ParentSessionID != "parent" || got.ParentMachineID != "machine" || got.SubagentOrigin != "origin" || got.Pane != "w1:p2" {
+		t.Fatalf("promotion lost target state: %+v", got)
+	}
+	g, gok := n.readonlyRegistry().Grant(tok)
+	pt, pok := saved[startThread]
+	pw, wok := saved[w.ID()]
+	if !gok || g.Session() != startThread || g.Pane() != "w1:p2" || !pok || !wok || pw.Pane != "" || pt.CreationID != "creation" || pt.TodoCreationID != "todo" || pt.StopCauseAt != 11 || pt.GuestKind != "meeting" || !pt.SegmentRetired || !pt.RemoteAgent || pt.Compaction != target.Compaction || !slices.Equal(pt.Guest, target.Guest) {
+		t.Fatalf("promotion grant=%+v ok=%v persistence target=%+v row=%+v", g, gok, pt, pw)
+	}
 }

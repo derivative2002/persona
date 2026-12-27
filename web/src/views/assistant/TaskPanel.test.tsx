@@ -4,6 +4,18 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 
+const placementsState = vi.hoisted(() => ({ value: undefined as PublicPlacements | undefined }));
+
+vi.mock("../../lib/ui-placements-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/ui-placements-client")>();
+  return { ...actual, usePublicUIPlacements: () => placementsState.value };
+});
+
+vi.mock("./task-story-placements", async (original) => {
+  const actual = await original<typeof import("./task-story-placements")>();
+  return { ...actual, projectTaskStory: () => actual.projectTaskStory(visibleTaskStoryPlacements, "regular") };
+});
+
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   globalThis.IntersectionObserver ??= class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } } as unknown as typeof IntersectionObserver;
@@ -15,13 +27,20 @@ import { closePanel, getPanel, openPanel, popPanel, type Panel } from "../../lib
 import { href } from "../../lib/router";
 import { navigateClearedSession } from "../../lib/session-clear";
 import { handoffFrom } from "../../lib/handoff";
-import { applyCompleteSessions, getState, refreshTodos, reset } from "../../lib/store";
-import { TODO_STATUS_INFO, isOverdue, todoDueText, type Todo } from "../../lib/todos";
+import { applyCompleteSessions, getState, patchAssistant, refreshTodos, reset } from "../../lib/store";
+import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { loadFeed, type TaskPlan } from "../../lib/feed";
 import { defaultManager } from "../../lib/manager-choice";
-import { SidePanel } from "../SidePanel";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { visibleTaskStoryPlacements } from "./task-story-placements.test-fixture";
+import {
+  uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
+  type UIPlacementVisibility,
+} from "../../lib/ui-placements-wire";
+import { SidePanel } from "../shell/overlays/SidePanel";
 import { Toasts } from "../../ui/atoms";
+import { TASKS_DETAIL_TOOLBAR_REGION, TASKS_ROLE_PIPELINE } from "../tasks/tasks-detail-toolbar-placements";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const at = "2026-11-10T08:00:00Z";
@@ -31,8 +50,22 @@ const task = (sessions = [first]): Todo => ({
   id: "example-task", title: "Example task", origin: "example-conversation", created_at: at, updated_at: at,
   agents: sessions.map((s) => ({ machine_id: s.machine_id, session_id: s.session_id, title: s.title, linked_at: at })),
 });
+const detailPlacementSnapshot = (visibility: UIPlacementVisibility): PublicPlacements => ({
+  layout: {
+    owner: { kind: "hub_public", hub_scope: "hub-test", manager_id: uIPlacementManagerID("default") },
+    revision: uIPlacementRevision("rev-1"), baseline: [], overrides: [],
+  },
+  recommendation: { digest: "digest-1", baseline: [] },
+  effective: [{
+    scope: uIPlacementScope("web:regular"),
+    region_id: uIPlacementRegionID(TASKS_DETAIL_TOOLBAR_REGION),
+    entries: [{ id: uIPlacementID(TASKS_ROLE_PIPELINE), visibility, binding: { hosts: ["web"] } }],
+  }],
+});
 let servedTodo: Todo;
 let servedListRow: Todo | undefined;
+/** The other tasks a read finds, by id; any id here without a task is gone (404). */
+let servedOthers: Record<string, Todo | undefined> = {};
 let servedPlans: Record<string, TaskPlan> = {};
 let host: HTMLDivElement;
 let root: Root;
@@ -49,20 +82,29 @@ beforeAll(async () => {
 beforeEach(() => {
   servedPlans = {};
   servedListRow = undefined;
+  servedOthers = {};
+  placementsState.value = undefined;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    if (servedTodo.pr_url && String(url).endsWith(`/todos/${servedTodo.id}/repositories`)) {
+    const isLegacyOrTask = (suffix: string) =>
+      String(url).endsWith(`/todos/${servedTodo.id}${suffix}`) || String(url).endsWith(`/tasks/${servedTodo.id}${suffix}`);
+    const other = /\/(?:todos|tasks)\/([\w-]+)$/.exec(String(url).split("?")[0])?.[1];
+    if (other && other in servedOthers) {
+      const found = servedOthers[other];
+      return new Response(JSON.stringify(found ? { todo: found } : { error: "gone", code: "task_not_found" }), { status: found ? 200 : 404, headers: { "Content-Type": "application/json" } });
+    }
+    if (servedTodo.pr_url && isLegacyOrTask("/repositories")) {
       return new Response("not found", { status: 404 });
     }
-    if (init?.method === "PATCH" && String(url).endsWith(`/todos/${servedTodo.id}`)) {
+    if (init?.method === "PATCH" && isLegacyOrTask("")) {
       const patch = JSON.parse(String(init.body)) as { done?: boolean };
       servedTodo = { ...servedTodo, done_at: patch.done ? at : null };
       return new Response(JSON.stringify({ todo: servedTodo }), { headers: { "Content-Type": "application/json" } });
     }
     return new Response(JSON.stringify(
-      String(url).endsWith(`/todos/${servedTodo.id}/repositories`)
+      isLegacyOrTask("/repositories")
         ? { schema_version: 1, manager: defaultManager(), todo_id: servedTodo.id, revision: 0, repositories: [] }
-        : String(url).endsWith(`/todos/${servedTodo.id}`) ? { todo: servedTodo }
-        : String(url).includes("/todos") ? { todos: [servedListRow ?? servedTodo] }
+        : String(url).endsWith(`/todos/${servedTodo.id}`) || String(url).endsWith(`/tasks/${servedTodo.id}`) ? { todo: servedTodo }
+        : String(url).includes("/todos") || String(url).includes("/tasks/") ? { todos: [servedListRow ?? servedTodo] }
         : String(url).includes("/feed") ? { items: [], plans: servedPlans }
           : String(url).includes("/items") ? { items: [], to_seq: 0 } : {},
     ), { headers: { "Content-Type": "application/json" } });
@@ -123,6 +165,9 @@ async function expectSessionWindow(s = first) {
   expect(newWindow.mock.calls.at(-1)?.[0]).not.toContain("/todos");
 }
 
+const glanceState = () => host.querySelector('aside [data-testid^="task-glance"][data-state]')?.getAttribute("data-state");
+const glanceText = () => host.querySelector('aside [data-testid="task-glance-status"]')?.textContent;
+
 it("renders notes, acceptance criteria, links, a deadline and quick actions with no Agent", async () => {
   const todo: Todo = {
     ...task([]), due_date: "2026-12-03", pr_url: "https://github.com/example/demo/pull/42",
@@ -134,15 +179,57 @@ it("renders notes, acceptance criteria, links, a deadline and quick actions with
   await open({ kind: "task", todo: todo.id }, todo, []);
   const details = () => host.querySelector('[data-testid="task-panel-details"]');
   await expect.poll(() => details()?.textContent, { timeout: 5_000 }).toContain("The restored window keeps its selection");
-  expect(details()?.textContent).toContain(t(isOverdue(todo) ? "todos.was_due" : "todos.due", { when: todoDueText(todo)! }));
-  expect(details()?.querySelector("[data-wait-reason]")?.textContent).toContain("Wait for the release notice");
+  // the card: not started, what it waits for, and the deadline; the wait's own facts fold open under the criteria
+  expect(glanceState()).toBe("waiting");
+  expect(glanceText()).toContain("Release window");
+  expect(details()?.querySelector('[data-testid="task-glance-progress"] [data-over]')).not.toBeNull();
+  await act(async () => details()!.querySelector<HTMLButtonElement>('[data-testid="task-panel-wait"] button')!.click());
+  await expect.poll(() => details()?.querySelector("[data-wait-reason]")?.textContent, { timeout: 5_000 }).toContain("Wait for the release notice");
+  // the description is over the card, its links as written
+  expect(details()?.className).toContain("space-y-3");
+  const description = details()!.querySelector('[data-testid="task-description"]')!;
+  expect(description.textContent).toContain("Rollout steps and reference");
+  expect(description.compareDocumentPosition(details()!.querySelector('[data-testid="task-glance"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(details()?.querySelector('a[href="https://example.org/reference"]')).not.toBeNull();
   expect(details()?.querySelector('a[href="https://github.com/example/demo/issues/12"]')).not.toBeNull();
   await expect.poll(() => details()?.querySelector('a[href="https://github.com/example/demo/pull/42"]'), { timeout: 5_000 }).not.toBeNull();
   const done = [...details()!.querySelectorAll("button")].find((button) => button.textContent === t("todos.complete"));
   expect(done).toBeDefined();
   await act(async () => done!.click());
-  expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).endsWith(`/todos/${todo.id}`) && init?.method === "PATCH")).toBe(true);
+  // W2-S5a: the complete PATCH is sent to the canonical /tasks item twin first.
+  expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).endsWith(`/tasks/${todo.id}`) && init?.method === "PATCH")).toBe(true);
+});
+
+describe("a wait for another task's result", () => {
+  const waiting = (): Todo => ({
+    ...task([]), id: "waits-for-another",
+    wait: { kind: "todo_handoff", handoff_todo_id: "prepare-data" as never, waiting_on: "Prepare the data", wake_condition: "The table has every month", until: at },
+  });
+  const openFold = async () => {
+    const fold = () => host.querySelector('[data-testid="task-panel-wait"]');
+    await expect.poll(fold, { timeout: 5_000 }).not.toBeNull();
+    await act(async () => fold()!.querySelector("button")!.click());
+    await expect.poll(() => fold()?.querySelector("[data-wait-target]")?.textContent, { timeout: 5_000 }).toContain("Prepare the data");
+    return fold()!;
+  };
+  it("links that task, with what is asked of it and the deadline", async () => {
+    const todo = waiting();
+    servedOthers = { "prepare-data": { ...task([]), id: "prepare-data", title: "Prepare the data" } };
+    await open({ kind: "task", todo: todo.id }, todo, []);
+    expect(glanceState()).toBe("prerequisite");
+    const fold = await openFold();
+    await expect.poll(() => fold.querySelector<HTMLAnchorElement>("a[data-wait-target]")?.getAttribute("href"), { timeout: 5_000 }).toContain("prepare-data");
+    expect(fold.textContent).toContain("The table has every month");
+  });
+  it("names it in plain text when it is gone", async () => {
+    const todo = waiting();
+    servedOthers = { "prepare-data": undefined };
+    await open({ kind: "task", todo: todo.id }, todo, []);
+    const fold = await openFold();
+    await settle();
+    expect(fold.querySelector("a[data-wait-target]")).toBeNull();
+    expect(fold.textContent).toContain("The table has every month");
+  });
 });
 
 it("scopes duplicate task ids and detail reads to the panel's manager", async () => {
@@ -163,7 +250,7 @@ it("opens and closes to-do details without replacing the Agent transcript", asyn
   const chat = host.querySelector("aside [data-chat-scroll]");
   const button = [...host.querySelectorAll<HTMLButtonElement>("aside header button")].find((el) => el.textContent === t("assistant-taskpanel.details"))!;
   expect(chat).not.toBeNull();
-  expect(host.querySelector("aside [data-task-panel-status]")?.textContent).toBe(TODO_STATUS_INFO.working.label);
+  expect(host.querySelector('aside [data-testid="task-glance-band"]')?.getAttribute("data-state")).toBe("working");
   expect(button.getAttribute("aria-expanded")).toBe("false");
   expect(host.querySelector('[data-testid="task-panel-details"]')).toBeNull();
   await act(async () => button.click());
@@ -198,8 +285,111 @@ it("answers a rolled-up step's decision from its task panel", async () => {
   await act(async () => option!.click());
   const writes = vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/accept") && init?.method === "POST");
   expect(writes.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
-    [`/api/v1/todos/${step.id}/accept`, { asked_at: at, option: "Stable" }],
+    [`/api/v1/tasks/${step.id}/accept`, { asked_at: at, option: "Stable" }],
   ]);
+});
+
+it("renders full decision options for a top-level task without part_of in the side panel", async () => {
+  const decisionTask: Todo = {
+    ...task([]),
+    supervision: { state: "needs_user", supervisor: "example-conversation" },
+    ask: {
+      asked_at: at, outcome: "decide", verdict: "Pick a rollout", question: "Which rollout track should run?",
+      recommend: "Canary", options: [
+        { label: "Canary", leads_to: "Rolls out to 10% first" },
+        { label: "Full", leads_to: "Rolls out to everyone" },
+      ],
+    },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  };
+  await open({ kind: "task", todo: decisionTask.id }, decisionTask, []);
+  await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(decisionTask.ask?.question);
+  const labels = [...host.querySelectorAll("aside [data-decision-option]")].map((el) => el.textContent);
+  expect(labels).toEqual(["Canary", "Full"]);
+  expect(host.querySelector('aside [data-testid="todo-ask"]')).toBeNull();
+  expect(host.querySelector('aside [data-testid="decision-later"], aside [data-testid="decision-dismiss"]')).toBeNull();
+  const fullButton = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((button) => button.querySelector("[data-decision-option]")?.textContent === "Full");
+  expect(fullButton).toBeDefined();
+  await act(async () => fullButton!.click());
+  const writes = vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/accept") && init?.method === "POST");
+  expect(writes.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+    [`/api/v1/tasks/${decisionTask.id}/accept`, { asked_at: at, option: "Full" }],
+  ]);
+});
+
+it.each([
+  ["can_wait section", { phase: "waiting", section: "can_wait", reason: "can_wait", rank: 2 } as Todo["view"]],
+  ["missing view (N-1 hub)", undefined],
+])("renders full decision options in the side panel when %s", async (_, view) => {
+  const decisionTask: Todo = {
+    ...task([]),
+    supervision: { state: "needs_user", supervisor: "example-conversation" },
+    ask: {
+      asked_at: at, outcome: "decide", verdict: "Choose a cadence", question: "How often should the check run?",
+      for_briefing: view?.section === "can_wait",
+      recommend: "Daily", options: [
+        { label: "Daily", leads_to: "Runs each morning" },
+        { label: "Weekly", leads_to: "Runs on Mondays" },
+      ],
+    },
+    view,
+  };
+  await open({ kind: "task", todo: decisionTask.id }, decisionTask, []);
+  await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(decisionTask.ask?.question);
+  const labels = [...host.querySelectorAll("aside [data-decision-option]")].map((el) => el.textContent);
+  expect(labels).toEqual(["Daily", "Weekly"]);
+  expect(host.querySelector('aside [data-testid="todo-ask"]')).toBeNull();
+});
+
+it("shows a can-wait decision whole in the side panel while a delivery waits on the owner", async () => {
+  const decisionTask: Todo = {
+    ...task([]),
+    supervision: { state: "needs_user", supervisor: "example-conversation" },
+    delivery: { state: "pr", gate: "Approve the release", unblock: "user", at },
+    ask: {
+      asked_at: at, outcome: "decide", verdict: "Choose a cadence", question: "How often should the check run?", for_briefing: true,
+      options: [{ label: "Daily", leads_to: "Runs each morning" }, { label: "Weekly", leads_to: "Runs on Mondays" }],
+    },
+    view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+  };
+  await open({ kind: "task", todo: decisionTask.id }, decisionTask, []);
+  await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(decisionTask.ask?.question);
+  expect([...host.querySelectorAll("aside [data-decision-option]")].map((el) => el.textContent)).toEqual(["Daily", "Weekly"]);
+  expect(host.querySelector("aside [data-waiting-task]")).toBeNull();
+});
+
+it("displays finding drop scope on decision options with drops_findings in the side panel", async () => {
+  const decisionTask: Todo = {
+    ...task([]),
+    supervision: { state: "needs_user", supervisor: "example-conversation" },
+    ask: {
+      asked_at: at, outcome: "decide", verdict: "Choose scope", question: "Which findings should be resolved?",
+      recommend: "Fix all", options: [
+        { label: "Fix all", leads_to: "Keeps every finding in scope" },
+        {
+          label: "Ship now",
+          leads_to: "Proceeds without the remaining items",
+          drops_findings: ["finding-auth-gap", "finding-retry-leak"],
+        },
+      ],
+    },
+  };
+  await open({ kind: "task", todo: decisionTask.id }, decisionTask, []);
+  await expect.poll(() => host.querySelector("aside [data-finding-drop-scope]")?.textContent).toContain("finding-auth-gap");
+  const scope = host.querySelector("aside [data-finding-drop-scope]")!;
+  expect(scope.textContent).toContain(t("assistant-decisionrow.findings_to_drop"));
+  expect(scope.textContent).toContain("finding-auth-gap");
+  expect(scope.textContent).toContain("finding-retry-leak");
+});
+
+it("keeps TodoAskLine for non-decision asks in the side panel", async () => {
+  const doneAskTask: Todo = {
+    ...task([]),
+    ask: { asked_at: at, outcome: "done", verdict: "Deployed to staging" },
+  };
+  await open({ kind: "task", todo: doneAskTask.id }, doneAskTask, []);
+  await expect.poll(() => host.querySelector('aside [data-testid="todo-ask"]')?.textContent).toContain("Deployed to staging");
+  expect(host.querySelector("aside [data-decision-question]")).toBeNull();
 });
 
 describe("Agent panel new-window destination", () => {
@@ -218,6 +408,8 @@ describe("Agent panel new-window destination", () => {
     expect(fetch.mock.calls.some(([url]) => String(url).endsWith(`/todos/${todo.id}`))).toBe(true);
     expect(host.textContent).toContain(todo.brief?.goal);
     expect(host.textContent).toContain("Both transfers checked");
+    expect(host.querySelectorAll("[data-testid=review-checklist]")).toHaveLength(1);
+    expect(host.querySelector("[data-task-story-criteria]")).toBeNull();
 
     await act(async () => respond(Response.json({ error: "Detail unavailable" }, { status: 503 })));
     expect(host.querySelector("[role=alert]")).toBeNull();
@@ -405,7 +597,7 @@ describe("verification report without a review round", () => {
     await vi.waitFor(() => {
       const writes = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "PATCH");
       expect(writes.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
-        [`/api/v1/todos/${todo.id}`, { done: true }],
+        [`/api/v1/tasks/${todo.id}`, { done: true }],
       ]);
     });
     const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === t("lib-agents.undo"));
@@ -505,36 +697,42 @@ describe("task panel dispatch feedback (#7552)", () => {
     tasks: [{ title: todo.title, prompt: "Synthetic task", machine: "example-computer", cwd: "/example", todo_id: todo.id, error }],
   });
   const panelText = () => host.querySelector("aside")?.textContent ?? "";
-  const expectNeutral = () => expect(panelText()).not.toContain(t("assistant-tasks.status_starting"));
+  const expectNeutral = () => expect(glanceState()).not.toBe("starting");
 
   it.each([undefined, "example-conversation"])("does not claim a never-dispatched to-do is starting (origin %s)", async (origin) => {
     const todo = emptyTask(`unstarted-${origin ? "conversation" : "personal"}`, { origin });
     await open({ kind: "task", todo: todo.id }, todo, []);
-    expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.not_started.label);
+    expect(glanceState()).toBe("not_started");
     expectNeutral();
   });
 
   it("keeps Starting while a plan-created task has not received its plan yet", async () => {
     const todo = emptyTask("unloaded-plan-task", { plan_id: "not-loaded-plan" });
     await open({ kind: "task", todo: todo.id }, todo, []);
-    expect(host.querySelector("aside header")?.textContent).toContain(t("assistant-tasks.status_starting"));
+    expect(glanceState()).toBe("starting");
   });
 
   it.each(["open", "started"] as const)("keeps Starting when a loaded %s plan takes over the to-do", async (state) => {
     const todo = emptyTask(`takeover-${state}`);
     const plan = planFor(todo, state);
     await open({ kind: "task", todo: todo.id }, todo, [], { [plan.id]: plan });
-    expect(host.querySelector("aside header")?.textContent).toContain(t("assistant-tasks.status_starting"));
+    expect(glanceState()).toBe("starting");
+  });
+
+  it("does not claim a task put off to Someday is starting, though it keeps its plan", async () => {
+    const todo = emptyTask("someday-task", { plan_id: "example-plan", phase: "idle" });
+    await open({ kind: "task", todo: todo.id }, todo, []);
+    expectNeutral();
   });
 
   it("drops the pending explanation when a takeover plan is dismissed", async () => {
     const todo = emptyTask("dismissed-takeover");
     const plan = planFor(todo, "started");
     await open({ kind: "task", todo: todo.id }, todo, [], { [plan.id]: plan });
-    expect(panelText()).toContain(t("assistant-tasks.status_starting"));
+    expect(glanceState()).toBe("starting");
     servedPlans = { [plan.id]: { ...plan, state: "dismissed" } };
     await act(async () => { await loadFeed("example-conversation"); });
-    expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.not_started.label);
+    expect(glanceState()).toBe("not_started");
     expectNeutral();
   });
 
@@ -545,7 +743,7 @@ describe("task panel dispatch feedback (#7552)", () => {
     const plan = planFor(todo, "open");
     servedPlans = { [plan.id]: plan };
     await act(async () => { await loadFeed("example-conversation"); });
-    expect(host.querySelector("aside header")?.textContent).toContain(t("assistant-tasks.status_starting"));
+    expect(glanceState()).toBe("starting");
   });
 
   it.each(["todo", "legacy-plan"] as const)("keeps the %s start failure and retry action", async (source) => {
@@ -554,9 +752,9 @@ describe("task panel dispatch feedback (#7552)", () => {
     if (source === "todo") todo.start_error = "Synthetic start failure";
     else todo.plan_id = plan.id;
     await open({ kind: "task", todo: todo.id }, todo, [], source === "legacy-plan" ? { [plan.id]: plan } : undefined);
-    expect(panelText()).toContain(t("assistant-taskpanel.start_failed"));
-    expect(panelText()).toContain("Synthetic start failure");
-    expect(panelText()).toContain(t("assistant-taskpanel.retry"));
+    expect(glanceState()).toBe("start_failed");
+    expect(glanceText()).toBe(t("task-glance.start_failed_because", { reason: "Synthetic start failure" }));
+    expect(host.querySelector('[data-testid="task-glance-action"]')?.textContent).toBe(t("assistant-taskpanel.retry"));
     expectNeutral();
     await expect.poll(() => host.querySelector('[data-testid="task-panel-details"]')?.textContent, { timeout: 5_000 }).toContain(todo.notes);
   });
@@ -574,7 +772,7 @@ describe("task panel dispatch feedback (#7552)", () => {
       expect(panelText()).toContain(t("assistant-taskpanel.retry"));
       await act(async () => instead!.click());
       await settle();
-      const post = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith("/todos/failed-launcher/retry") && init?.method === "POST");
+      const post = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith("/tasks/failed-launcher/retry") || String(url).endsWith("/todos/failed-launcher/retry") && init?.method === "POST");
       expect(post?.[1]?.body).toBe(JSON.stringify({ launcher: "claude" }));
     } finally {
       getState().features = features;
@@ -598,7 +796,7 @@ describe("task panel dispatch feedback (#7552)", () => {
       expect(panelText()).toContain(t("assistant-taskpanel.retry"));
       await act(async () => choice()!.click());
       await settle();
-      const post = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith("/todos/failed-question/start/answer") && init?.method === "POST");
+      const post = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith("/tasks/failed-question/start/answer") || String(url).endsWith("/todos/failed-question/start/answer") && init?.method === "POST");
       expect(post?.[1]?.body).toBe(JSON.stringify({ choice: "enter" }));
     } finally {
       getState().features = features;
@@ -612,7 +810,7 @@ describe("task panel dispatch feedback (#7552)", () => {
     servedTodo = emptyTask("completed-task", { done_at: at, plan_id: "completed-plan" });
     await act(async () => { await refreshTodos(); openPanel({ kind: "task", todo: servedTodo.id }); });
     await settle();
-    expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.done.label);
+    expect(glanceState()).toBe("done");
     expectNeutral();
   });
 
@@ -630,14 +828,366 @@ describe("task panel dispatch feedback (#7552)", () => {
       },
     });
     await open({ kind: "task", todo: superseded.id }, superseded, []);
-    expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.done.label);
+    expect(glanceState()).toBe("superseded");
     expect(host.querySelector("aside [role=alert]")).toBeNull();
     expect(panelText()).not.toContain(t("assistant-taskpanel.retry"));
-    const notice = host.querySelector("[data-testid=task-panel-superseded]");
-    expect(notice?.textContent).toContain(t("todos.covered_by_todo", { title: "Fix #412 login timeout" }));
+    expect(glanceText()).toContain(t("todos.covered_by_todo", { title: "Fix #412 login timeout" }));
     const openCover = host.querySelector<HTMLButtonElement>("[data-testid=task-panel-superseded-open]")!;
     expect(openCover).not.toBeNull();
     act(() => openCover.click());
     expect(getPanel()).toEqual({ kind: "task", todo: "cover-task" });
+  });
+});
+
+describe("under the right-hand workspace's tabs (#30419)", () => {
+  it.each(["released", "unassigned"])("keeps Files with the chat when the previous worker is %s", async (initial) => {
+    const before = location.href;
+    localStorage.setItem("persona.labs.side_workspace", "1");
+    history.replaceState(null, "", "/persona/example-conversation");
+    try {
+      const replacement = { ...second, cwd: "/replacement" };
+      const agent = initial === "released" ? { mid: first.machine_id, sid: first.session_id } : undefined;
+      await open({ kind: "task", todo: "example-task", agent }, task(agent ? [first] : []), [first, replacement]);
+      const tab = (id: string) => host.querySelector<HTMLButtonElement>(`aside [data-tab="${id}"]`);
+      const picker = () => host.querySelector<HTMLElement>("aside [data-workspace-subject]")?.dataset.workspaceSubject;
+      await vi.waitFor(() => expect(tab("chat")).not.toBeNull());
+      if (agent) expect(picker()).toBe(`${agent.mid}/${agent.sid}`);
+      else expect(tab("files")).toBeNull();
+
+      servedTodo = { ...task([first, replacement]), updated_at: "2026-11-10T09:00:00Z" };
+      servedTodo.agents![0].released_at = servedTodo.updated_at;
+      await act(async () => { await refreshTodos(); });
+      await settle();
+      expect(picker()).toBe(`${replacement.machine_id}/${replacement.session_id}`);
+      expect(tab("files")).not.toBeNull();
+      expect(getPanel()).toMatchObject({ kind: "task", agent: { mid: replacement.machine_id, sid: replacement.session_id } });
+      await act(async () => {
+        tab("files")!.click();
+        await import("../session/FilesPanel");
+      });
+      expect(getPanel()).toEqual({ kind: "files", mid: replacement.machine_id, sid: replacement.session_id, cwd: replacement.cwd });
+    } finally {
+      localStorage.removeItem("persona.labs.side_workspace");
+      history.replaceState({}, "", before);
+    }
+  });
+
+  it("beside a Persona chat, draws a slim bar with the Agent picker over its chat, which has no header of its own", async () => {
+    const before = location.href;
+    localStorage.setItem("persona.labs.side_workspace", "1");
+    history.replaceState(null, "", "/persona/example-conversation");
+    try {
+      await open({ kind: "task", todo: "example-task" });
+      const aside = host.querySelector("aside")!;
+      await vi.waitFor(() => expect(aside.querySelector("[data-workspace-tabs]")).not.toBeNull());
+      expect(aside.querySelector('[data-panel-header="compact"]')).not.toBeNull();
+      expect(aside.querySelector("[data-workspace-subject]")?.getAttribute("data-workspace-subject")).toBe(`${first.machine_id}/${first.session_id}`);
+      expect(aside.querySelector("[data-chat-header]")).toBeNull();
+      expect(aside.querySelector(`header button[aria-label="${t("sidepanel.open_agent_page")}"]`)).not.toBeNull();
+    } finally {
+      localStorage.removeItem("persona.labs.side_workspace");
+      history.replaceState({}, "", before);
+    }
+  });
+});
+
+describe("collaboration-role pipeline upgrade (Labs)", () => {
+  it("leaves an ordinary single-Agent task free of any pipeline banner", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: true }); });
+    await open({ kind: "task", todo: "example-task" }, task(), [first]);
+    expect(host.querySelector("[data-role-pipeline]")).toBeNull();
+    expect(host.textContent).not.toContain(t("role-pipeline.start_title"));
+  });
+
+  it("keeps the upgrade hidden until its placement is visible", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: true }); });
+    await open({ kind: "task", todo: "example-task" }, task([]), []);
+    await clickMore();
+    const labels = [...document.querySelectorAll('[role="menuitem"]')].map((row) => row.querySelector("span")?.textContent);
+    expect(labels).not.toContain(t("assistant-taskpanel.start_role_pipeline"));
+  });
+
+  it.each(["more", "pinned"] as const)("offers the upgrade in ⋯ when its placement is %s and opens the composer in a dialog", async (visibility) => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: true }); });
+    placementsState.value = detailPlacementSnapshot(visibility);
+    await open({ kind: "task", todo: "example-task" }, task([]), []);
+    await clickMore();
+    await clickMenu(t("assistant-taskpanel.start_role_pipeline"));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await vi.waitFor(() => {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+      expect(dialog?.textContent).toContain(t("role-pipeline.start_title"));
+      expect(dialog?.textContent).toContain(t("role-pipeline.start_hint"));
+    }, { timeout: 15000, interval: 20 });
+  }, 20000);
+
+  it("shows no upgrade item while the Labs switch is off", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: false, conversations: [] } });
+    await act(async () => { patchAssistant({ collaboration_roles: false }); });
+    await open({ kind: "task", todo: "example-task" }, task(), [first]);
+    await clickMore();
+    const labels = [...document.querySelectorAll('[role="menuitem"]')].map((row) => row.querySelector("span")?.textContent);
+    expect(labels).not.toContain(t("assistant-taskpanel.start_role_pipeline"));
+  });
+});
+
+describe("close guard in task panel details footer", () => {
+  it.each([
+    ["outside_decision_pending", "assistant-taskpanel.close_guard_outside_decision"],
+    ["investigation_review_required", "assistant-taskpanel.close_guard_investigation_review"],
+    ["investigation_findings_open", "assistant-taskpanel.close_guard_investigation_findings"],
+    ["investigation_handoff_open", "assistant-taskpanel.close_guard_investigation_handoff"],
+    ["future_server_guard", "assistant-taskpanel.close_guard_generic"],
+  ] as const)("hides the Done button and renders the blocker reason for %s", async (code, key) => {
+    const todo: Todo = {
+      ...task([]),
+      view: { phase: "todo", section: "todo", reason: "rest", rank: 0, close_guard: { code } },
+    };
+    await open({ kind: "task", todo: todo.id }, todo, []);
+    const details = () => host.querySelector('[data-testid="task-panel-details"]');
+    await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.textContent, { timeout: 5_000 }).toContain(t(key));
+    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe(code);
+    const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
+    expect(buttons).not.toContain(t("todos.complete"));
+    expect(details()?.querySelector(`a[href="${href({ name: "todos", id: todo.id, manager: todo.manager })}"]`)?.textContent?.trim()).toBe(t("assistant-taskpanel.open_todo"));
+  });
+
+  it("keeps the Done button when close_guard is absent (including N-1 hubs)", async () => {
+    const todo: Todo = {
+      ...task([]),
+      view: { phase: "todo", section: "todo", reason: "rest", rank: 0 },
+    };
+    await open({ kind: "task", todo: todo.id }, todo, []);
+    const details = () => host.querySelector('[data-testid="task-panel-details"]');
+    await expect.poll(() => details(), { timeout: 5_000 }).not.toBeNull();
+    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')).toBeNull();
+    const done = [...details()!.querySelectorAll("button")].find((button) => button.textContent?.trim() === t("todos.complete"));
+    expect(done).toBeDefined();
+  });
+
+  it("hides the Done button when Core /tasks/{id} returns close_guard without legacy view", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", tasks_kernel: true, conversations: [] } });
+    await act(async () => { patchAssistant({ tasks_kernel: true }); });
+    const id = "core-guarded-task";
+    const coreTask = {
+      id,
+      manager: "assistant",
+      title: "Fix handoff gap",
+      phase: "todo",
+      updated_at: at,
+      created_at: at,
+      close_guard: { code: "investigation_handoff_open" as const },
+    };
+    const coreListHeaders = {
+      "Content-Type": "application/json",
+      "X-Persona-Tasks-Owner-Rows": "1",
+      "X-Persona-Tasks-Close-Guard": "1",
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const target = String(url);
+      if (target.endsWith(`/tasks/${id}/repositories`)) {
+        return new Response(JSON.stringify({ schema_version: 1, manager: defaultManager(), todo_id: id, revision: 0, repositories: [] }), { headers: { "Content-Type": "application/json" } });
+      }
+      if (target.endsWith(`/tasks/${id}`)) {
+        return new Response(JSON.stringify({ task: coreTask, criteria: [], rounds: [], decisions: [], ask: null }), { headers: { "Content-Type": "application/json" } });
+      }
+      if (target.includes("/tasks?") && target.includes("filter=closed")) {
+        return new Response(JSON.stringify({ tasks: [], counts: { open: 1, closed: 0, needs_you: 0 } }), { headers: coreListHeaders });
+      }
+      if (target.includes("/tasks")) {
+        return new Response(JSON.stringify({ tasks: [coreTask], counts: { open: 1, closed: 0, needs_you: 0 } }), { headers: coreListHeaders });
+      }
+      return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+    }));
+
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+    });
+    expect(getState().todos.map((row) => row.id)).toContain(id);
+    act(() => {
+      openPanel({ kind: "task", todo: id });
+      root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
+    });
+    const details = () => host.querySelector('[data-testid="task-panel-details"]');
+    await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.textContent, { timeout: 5_000 })
+      .toContain(t("assistant-taskpanel.close_guard_investigation_handoff"));
+    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("investigation_handoff_open");
+    const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
+    expect(buttons).not.toContain(t("todos.complete"));
+  });
+
+  it("restores the Done button when a fresh Core list clears close_guard even if detail refresh fails", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", tasks_kernel: true, conversations: [] } });
+    await act(async () => { patchAssistant({ tasks_kernel: true }); });
+    const id = "core-cleared-task";
+    let guarded = true;
+    let failDetail = false;
+    const makeCoreTask = () => ({
+      id,
+      manager: "assistant",
+      title: "Fix handoff gap",
+      phase: "todo",
+      updated_at: at,
+      created_at: at,
+      ...(guarded ? { close_guard: { code: "investigation_handoff_open" as const } } : {}),
+    });
+    const coreListHeaders = {
+      "Content-Type": "application/json",
+      "X-Persona-Tasks-Owner-Rows": "1",
+      "X-Persona-Tasks-Close-Guard": "1",
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const target = String(url);
+      if (target.endsWith(`/tasks/${id}/repositories`)) {
+        return new Response(JSON.stringify({ schema_version: 1, manager: defaultManager(), todo_id: id, revision: 0, repositories: [] }), { headers: { "Content-Type": "application/json" } });
+      }
+      if (target.endsWith(`/tasks/${id}`)) {
+        if (failDetail) return new Response("unavailable", { status: 503 });
+        return new Response(JSON.stringify({ task: makeCoreTask(), criteria: [], rounds: [], decisions: [], ask: null }), { headers: { "Content-Type": "application/json" } });
+      }
+      if (target.includes("/tasks?") && target.includes("filter=closed")) {
+        return new Response(JSON.stringify({ tasks: [], counts: { open: 1, closed: 0, needs_you: 0 } }), { headers: coreListHeaders });
+      }
+      if (target.includes("/tasks")) {
+        return new Response(JSON.stringify({ tasks: [makeCoreTask()], counts: { open: 1, closed: 0, needs_you: 0 } }), { headers: coreListHeaders });
+      }
+      return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+    }));
+
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+    });
+    expect(getState().todos.map((row) => row.id)).toContain(id);
+    expect(getState().todos.find((row) => row.id === id)?.close_guard_known).toBe(true);
+    act(() => {
+      openPanel({ kind: "task", todo: id });
+      root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
+    });
+    const details = () => host.querySelector('[data-testid="task-panel-details"]');
+    await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code"), { timeout: 5_000 })
+      .toBe("investigation_handoff_open");
+
+    // Parent reassigns the handoff: receiver updated_at is unchanged, authoritative list omits close_guard, detail refresh fails.
+    guarded = false;
+    failDetail = true;
+    await act(async () => { await refreshTodos(); });
+    for (let i = 0; i < 4; i++) await settle();
+
+    expect(getState().todos.find((row) => row.id === id)?.close_guard).toBeUndefined();
+    await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]'), { timeout: 5_000 }).toBeNull();
+    const done = [...details()!.querySelectorAll("button")].find((button) => button.textContent?.trim() === t("todos.complete"));
+    expect(done).toBeDefined();
+  });
+
+  it("keeps cached close_guard on detail 503 when an older hub omits X-Persona-Tasks-Close-Guard from /tasks", async () => {
+    Object.assign(getState(), { assistant: { manager: "assistant", tasks_kernel: true, conversations: [] } });
+    await act(async () => { patchAssistant({ tasks_kernel: true }); });
+    const id = "old-hub-guarded-task";
+    let failDetail = false;
+    const oldHubSummary = {
+      id,
+      manager: "assistant",
+      title: "Fix handoff gap",
+      phase: "todo",
+      updated_at: at,
+      created_at: at,
+    };
+    const detailTask = { ...oldHubSummary, close_guard: { code: "investigation_handoff_open" as const } };
+    const oldHubHeaders = {
+      "Content-Type": "application/json",
+      "X-Persona-Tasks-Owner-Rows": "1",
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const target = String(url);
+      if (target.endsWith(`/tasks/${id}/repositories`)) {
+        return new Response(JSON.stringify({ schema_version: 1, manager: defaultManager(), todo_id: id, revision: 0, repositories: [] }), { headers: { "Content-Type": "application/json" } });
+      }
+      if (target.endsWith(`/tasks/${id}`)) {
+        if (failDetail) return new Response("unavailable", { status: 503 });
+        return new Response(JSON.stringify({ task: detailTask, criteria: [], rounds: [], decisions: [], ask: null }), { headers: { "Content-Type": "application/json" } });
+      }
+      if (target.includes("/tasks?") && target.includes("filter=closed")) {
+        return new Response(JSON.stringify({ tasks: [], counts: { open: 1, closed: 0, needs_you: 0 } }), { headers: oldHubHeaders });
+      }
+      if (target.includes("/tasks")) {
+        return new Response(JSON.stringify({ tasks: [oldHubSummary], counts: { open: 1, closed: 0, needs_you: 0 } }), { headers: oldHubHeaders });
+      }
+      return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+    }));
+
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+    });
+    expect(getState().todos.map((row) => row.id)).toContain(id);
+    expect(getState().todos.find((row) => row.id === id)?.close_guard_known).toBeUndefined();
+    act(() => {
+      openPanel({ kind: "task", todo: id });
+      root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
+    });
+    const details = () => host.querySelector('[data-testid="task-panel-details"]');
+    await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code"), { timeout: 5_000 })
+      .toBe("investigation_handoff_open");
+
+    failDetail = true;
+    await act(async () => { await refreshTodos(); });
+    for (let i = 0; i < 4; i++) await settle();
+
+    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("investigation_handoff_open");
+    const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
+    expect(buttons).not.toContain(t("todos.complete"));
+  });
+
+  it("shows planned role, runtime, model, and effort on an unstarted task drawer card (#42252)", async () => {
+    servedTodo = {
+      id: "example-task",
+      title: "Waiting task",
+      origin: "example-conversation",
+      plan_id: "plan-planned-42252",
+      created_at: at,
+      updated_at: at,
+      agents: [],
+      wait: { kind: "todo_handoff", waiting_on: "Prerequisite", handoff_todo_id: "dep-1", since: at } as Todo["wait"],
+    };
+    servedPlans = {
+      "plan-planned-42252": {
+        id: "plan-planned-42252",
+        conversation: "example-conversation",
+        state: "started",
+        created_at: at,
+        tasks: [{
+          title: "Waiting task",
+          prompt: "Ship feature",
+          machine: "example-computer",
+          cwd: "/srv/persona",
+          todo_id: "example-task",
+          tier: "dev",
+          launcher: "codex",
+          resolved: {
+            runtime: "codex",
+            model: "gpt-5.4",
+            effort: "medium",
+            preset: "dev",
+            sources: { model: "preset", effort: "preset" },
+          },
+        }],
+      } as TaskPlan,
+    };
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+      await loadFeed("example-conversation");
+    });
+    act(() => {
+      openPanel({ kind: "task", todo: "example-task" });
+      root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
+    });
+    await expect.poll(() => host.querySelector('[data-testid="task-glance-who"] p')?.textContent, { timeout: 5_000 })
+      .toBe(t("task-glance.who_will", { who: "@dev · Codex · GPT-5.4 (Medium)" }));
   });
 });

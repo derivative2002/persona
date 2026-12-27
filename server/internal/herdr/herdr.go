@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/host"
 )
 
 type Client struct {
@@ -122,7 +124,7 @@ func (c *Client) ReloadConfig(ctx context.Context) error {
 // %APPDATA%\herdr on Windows; another session's is sessions/<name> below it). On Windows the socket is a named pipe
 // named after this path (dialSocket); the path itself is not a file.
 func SocketPath() string {
-	if p := os.Getenv("HERDR_SOCKET_PATH"); p != "" {
+	if p := socketOverride(); p != "" {
 		return p
 	}
 	return sessionSocket(Session())
@@ -225,6 +227,10 @@ func serverNotRunning(err error) bool {
 	var he *Error
 	return errors.As(err, &he) && he.Code == "server_not_running"
 }
+
+// SaysNoServer reports whether err is herdr saying that no server runs, or herdr not being installed. It is not proof:
+// herdr says so too of a server that lost its socket file (HeldSockets).
+func SaysNoServer(err error) bool { return serverNotRunning(err) || errors.Is(err, exec.ErrNotFound) }
 
 // cliBackoff is how long the CLI is not run again after it found no server: the gap doubles from cliBackoffFirst to
 // cliBackoffMax with each such answer, and err is that answer, returned meanwhile.
@@ -579,16 +585,14 @@ func (c *Client) PaneShell(ctx context.Context, pane string) (Process, error) {
 	return Process{}, nil
 }
 
-// PaneProcesses returns the pids of a pane's foreground processes, Claude Code's own first (claudeRank). herdr lists
-// the foreground group's leader first: a wrapper when the launcher runs claude under one ("<wrapper> run -- <claude
-// arguments>"), and the port scan takes the first pid for the agent itself, whose own listeners are no server it runs
-// (node ports.go).
+// PaneProcesses puts the Agent first so the port scan skips its own listeners.
+// The foreground group leader can be a launcher wrapper.
 func (c *Client) PaneProcesses(ctx context.Context, pane string) ([]int, error) {
 	procs, err := c.PaneForeground(ctx, pane)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(procs, func(a, b Process) int { return claudeRank(a) - claudeRank(b) })
+	slices.SortStableFunc(procs, func(a, b Process) int { return agentRank(a) - agentRank(b) })
 	pids := make([]int, len(procs))
 	for i, p := range procs {
 		pids[i] = p.PID
@@ -596,35 +600,23 @@ func (c *Client) PaneProcesses(ctx context.Context, pane string) ([]int, error) 
 	return pids, nil
 }
 
-// claudeRank is how surely p is Claude Code itself, 0 surest: a process named after a version, as Claude Code names
-// itself ("2.1.312"); then one whose name or program file says claude, not a folder on the way to it (a wrapper may
-// live in one named after claude); then anything else.
-func claudeRank(p Process) int {
-	if versionName(p.Name) {
+// Prefer Claude Code's version name even over a wrapper named claude. Exact
+// executable matches outrank the older fuzzy Claude match.
+func agentRank(p Process) int {
+	if host.ClaudeVersionName(p.Name) {
 		return 0
 	}
 	started := p.Argv0
 	if started == "" && len(p.Argv) > 0 {
 		started = p.Argv[0]
 	}
-	if strings.Contains(p.Name, "claude") || strings.Contains(filepath.Base(started), "claude") {
+	if host.AgentProgram(p.Name) != "" || host.AgentProgram(started) != "" {
 		return 1
 	}
-	return 2
-}
-
-// versionName: name is a version number, three or more dot-separated runs of digits ("2.1.312").
-func versionName(name string) bool {
-	parts := strings.Split(name, ".")
-	if len(parts) < 3 {
-		return false
+	if strings.Contains(p.Name, "claude") || strings.Contains(filepath.Base(started), "claude") {
+		return 2
 	}
-	for _, part := range parts {
-		if part == "" || strings.Trim(part, "0123456789") != "" {
-			return false
-		}
-	}
-	return true
+	return 3
 }
 
 func (a Agent) SessionID() string {
@@ -1145,19 +1137,30 @@ func (c *Client) PaneReportResume(ctx context.Context, pane, source, agent, sess
 	return err
 }
 
+// ServerStartedAt returns when the server listening on c's socket bound it (the socket file's modification time in
+// UTC), or the zero Time when there is no socket or it cannot be stated. Every server start (a restart, a live
+// handoff, an upgrade) binds the socket anew.
+func (c *Client) ServerStartedAt() time.Time {
+	if c.Socket == "" {
+		return time.Time{}
+	}
+	fi, err := os.Stat(c.Socket)
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime().UTC()
+}
+
 // ServerID names the server instance listening on c's socket: every server start (a restart, a live handoff, an
 // upgrade) binds the socket anew, so its modification time changes. "" when there is no socket. A reporter compares it
 // to the one it reported to: state a server keeps only in memory (or an older herdr ignored, such as resume_argv
 // before 0.9.2) has to be reported again to a new one.
 func (c *Client) ServerID() string {
-	if c.Socket == "" {
+	at := c.ServerStartedAt()
+	if at.IsZero() {
 		return ""
 	}
-	fi, err := os.Stat(c.Socket)
-	if err != nil {
-		return ""
-	}
-	return strconv.FormatInt(fi.ModTime().UnixNano(), 10)
+	return strconv.FormatInt(at.UnixNano(), 10)
 }
 
 // ReportSeq orders a reporter's reports (herdr drops one older than the last it took); tests fix it.

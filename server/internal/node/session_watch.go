@@ -2,12 +2,14 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -29,16 +31,17 @@ type watch struct {
 	ticks int // the pump's ticks since the watch was armed; only the pump touches it
 	// reading: new lines are being read and pushed in a goroutine of their own; the pump skips the watch meanwhile.
 	reading atomic.Bool
-	live    liveWatch
+	live    claude.LiveTracker
 	tools   toolWatch
 	// A TRAE or Codex transcript that may need a fresh database projection on a follow tick.
-	dbHistory bool
-	agy       *agyWatch
+	dbHistory    bool
+	historyReply codexdesktop.HistoryReply
+	agy          *agyWatch
 }
 
 // watchEvery is how often the pump reads the watched transcripts; every followEvery ticks it also follows the copy
 // the session list reads (followCopy), and every liveTicks it checks the status line.
-var watchEvery = 250 * time.Millisecond
+const watchEvery = 250 * time.Millisecond
 
 const followEvery = 4
 
@@ -67,7 +70,14 @@ func (n *Node) watch(id string, since int) error {
 
 // watchFor is watch for the hub connection that owns parent: the transcript loop ends with that connection, so a
 // resident node that opens a new Node per reconnect is not left with a reader per watch from the one before.
-func (n *Node) watchFor(parent context.Context, id string, since int) error {
+func (n *Node) watchFor(parent context.Context, id string, since int) (err error) {
+	defer func() {
+		n.deltaMu.Lock()
+		defer n.deltaMu.Unlock()
+		if text := n.execution().Output().Delta(id); err == nil && text != "" {
+			n.sendDelta(id, text)
+		}
+	}()
 	_, dbHistory := n.codexSource(id)
 	if !dbHistory {
 		_, dbHistory = n.traexThread(id)
@@ -101,7 +111,7 @@ func (n *Node) watchFor(parent context.Context, id string, since int) error {
 				n.mu.Unlock()
 			}()
 			for i := 0; i < 120 || pw.dbHistory; i++ {
-				delay := pendingWatchDelay(i)
+				delay := nodekit.PendingWatchDelay(i)
 				select {
 				case <-wctx.Done(): // unwatched, or the connection ended, before the transcript appeared
 					return
@@ -112,14 +122,21 @@ func (n *Node) watchFor(parent context.Context, id string, since int) error {
 				}
 				f, err := n.file(id)
 				if err != nil {
+					if pw.dbHistory && (i%2 == 0 || delay >= 2*time.Second) {
+						n.pollCodexHistoryReply(pw, true)
+					}
 					continue
 				}
 				mu := n.pushLock(id)
 				mu.Lock()
+				var catchErr error
 				if _, err := f.Refresh(); err == nil {
-					since = n.catchUp(id, f, since)
+					since, catchErr = n.catchUp(id, f, since)
 				}
 				mu.Unlock()
+				if catchErr != nil {
+					return // replaced generation fenced it; the cleanup defer runs
+				}
 				// Under wctx: an unwatch that comes before this goroutine is done still cancels the watch it installs.
 				_ = n.watchFor(wctx, id, since)
 				return
@@ -158,13 +175,13 @@ func (n *Node) watchFor(parent context.Context, id string, since int) error {
 	mu := n.pushLock(id)
 	mu.Lock()
 	readBefore := f.LastSeq() > 0
-	fresh, span, err := f.RefreshSpan()
+	fresh, span, refreshErr := f.RefreshSpan()
 	catchUp := func() {
 		defer w.armed.Store(true)
 		defer mu.Unlock()
-		if err == nil && ctx.Err() == nil {
+		if refreshErr == nil && ctx.Err() == nil {
 			if since > 0 {
-				n.catchUp(id, f, since)
+				_, _ = n.catchUp(id, f, since)
 			} else if readBefore && span.To > span.From {
 				n.pushItems(id, fresh, span)
 			}
@@ -179,35 +196,31 @@ func (n *Node) watchFor(parent context.Context, id string, since int) error {
 	return nil
 }
 
-// catchUp pushes every item after since, a page at a time (one page used to be all: after 500 the rest was lost), and
-// returns the last seq sent. Its images go as placeholders, as every page does: the apps subscribe with lazy_images and
-// fetch an image when they show it (…/items/{iid}/image), and putting the data back in made the catch-up of a session
-// with screenshots several megabytes that a slow link carried ahead of its heartbeat (#13677).
-func (n *Node) catchUp(id string, f *transcript.File, since int) int {
+// catchUp pushes every item after since in 500-item pages (one page used to be all: after 500 the rest was lost) and
+// returns the last seq sent. Images are placeholders (apps fetch them via …/items/{iid}/image): inline data once made a
+// screenshot catch-up several megabytes that a slow link carried ahead of its heartbeat (#13677). A fence error stops
+// at once and is returned: paging a replaced generation's backlog only holds the shared output order.
+func (n *Node) catchUp(id string, f *transcript.File, since int) (int, error) {
 	for {
 		items, more, span := f.After(since, 500)
-		n.pushItems(id, items, span)
+		if err := n.pushItems(id, items, span); err != nil {
+			return since, err
+		}
 		since = span.To
 		if !more {
-			return since
+			return since, nil
 		}
 	}
 }
 
-// pushImageMax is the most image data (base64 bytes) one image of a push carries inline, and pushImagesMax the most
-// all the images of one batch of new lines carry together: the others go as placeholders the apps fetch on demand
-// (every app subscribes with lazy_images, and the hub strips the data for them anyway), so the screenshot of the line
-// just written goes whole and a burst of them does not hold the link. pushBytesMax is about the most one session.items
-// push carries; a longer batch goes in several, each with its own span (#13677). Variables for the tests.
-var (
-	pushImageMax  = 128 << 10
-	pushImagesMax = 256 << 10
-	pushBytesMax  = 256 << 10
-)
-
-func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) {
+func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) error {
 	if n.peer == nil {
-		return
+		return nil
+	}
+	// Fail-closed generation fence before any wire write: a late batch from a
+	// replaced connection is dropped and never advances the cursor.
+	if err := n.fenceOutputPush(id); err != nil {
+		return err
 	}
 	n.mu.Lock()
 	f := n.files[id]
@@ -220,93 +233,51 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) {
 	n.ttft.annotate(id, items, true)
 	// On the bulk lane with credit: a push of a page with images otherwise went to the transport at once, and the
 	// pong behind it waited for all of it (rpc.Peer.NotifyBulk). Never called from the hub connection's read loop.
-	for _, part := range pushParts(pushImages(items), span) {
-		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(part.items)}, part.span, true))
+	for _, part := range sessionexec.PushParts(sessionexec.PushImages(items), span) {
+		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(part.Items())}, part.Span(), true))
 	}
+	n.commitOutputCursor(id, span.To)
 	n.refreshWatchedBotmux(w)
 	n.liveRecheck(id) // the words these items brought replace their live copy, right after them (livereply.go)
+	return nil
 }
 
-// pushImages returns items whose images carry at most pushImageMax bytes of data inline each and pushImagesMax
-// together, the newest first; the others become placeholders. items is not changed.
-func pushImages(items []proto.Item) []proto.Item {
-	var out []proto.Item
-	inline := 0
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		if it.Image == nil || it.Image.Data == "" {
-			continue
-		}
-		if n := len(it.Image.Data); n <= pushImageMax && inline+n <= pushImagesMax {
-			inline += n
-			continue
-		}
-		if out == nil {
-			out = append([]proto.Item(nil), items...)
-		}
-		out[i].Image = it.Image.Placeholder()
-	}
-	if out == nil {
-		return items
-	}
-	return out
+// itemSize bridges out-of-slice root callers to sessionexec.ItemSize.
+func itemSize(it proto.Item) int { return sessionexec.ItemSize(it) }
+
+// pushLock is the sessionexec output order labelled with this Node's generation; never call while holding n.mu.
+func (n *Node) pushLock(id string) *sessionexec.Lock {
+	return n.execution().Output().LockFor(id, n.logical.Generation())
 }
 
-type pushPart struct {
-	items []proto.Item
-	span  transcript.Span
+// fenceOutputPush rejects a push whose connection generation a newer
+// connection has replaced. A Node driven directly without Serve (no logical
+// binding) is not generation-fenced, as before.
+func (n *Node) fenceOutputPush(id string) error {
+	b := n.logical
+	if b == nil {
+		return nil
+	}
+	if b.Current() {
+		return nil
+	}
+	n.logf("session output push fenced: session=%s generation=%d current=%d",
+		short(id), b.Generation(), n.execution().Generation())
+	return sessionexec.ErrStaleGeneration
 }
 
-// pushParts cuts a batch into pushes of about pushBytesMax each, never between two items of one line (a line's items
-// share a seq, and a span ends on a whole line). Each part's span starts where the one before ended; the last ends
-// where the batch does. A batch that fits, or has no items, is one part.
-func pushParts(items []proto.Item, span transcript.Span) []pushPart {
-	var parts []pushPart
-	start, size := 0, 0
-	from := span.From
-	for i := range items {
-		size += itemSize(items[i])
-		lineEnds := i+1 == len(items) || items[i+1].Seq != items[i].Seq
-		if size >= pushBytesMax && lineEnds && i+1 < len(items) && items[i].Seq > from {
-			sp := span
-			sp.From, sp.To = from, items[i].Seq
-			parts = append(parts, pushPart{items: items[start : i+1], span: sp})
-			start, size, from = i+1, 0, items[i].Seq
-		}
+// commitOutputCursor records the batch's end sequence in the resident item
+// cursor. A bound generation commits only while current; a direct drive with
+// no binding advances the cursor without a fence.
+func (n *Node) commitOutputCursor(id string, to int) {
+	if to <= 0 {
+		return
 	}
-	sp := span
-	sp.From = from
-	return append(parts, pushPart{items: items[start:], span: sp})
-}
-
-// itemSize is about how many bytes an item takes on the wire: its text, its image's data and its tool input, which are
-// what make an item large, and a little for the rest.
-func itemSize(it proto.Item) int {
-	n := 256 + len(it.Text) + len(it.ToolInput)
-	if it.Image != nil {
-		n += len(it.Image.Data)
+	if b := n.logical; b != nil {
+		_ = n.execution().Output().CommitItems(id, uint64(to), b)
+		return
 	}
-	if len(it.ToolViews) > 0 {
-		if b, err := json.Marshal(it.ToolViews); err == nil {
-			n += len(b)
-		}
-	}
-	return n
-}
-
-// pushLock serializes reading a session's new lines with pushing them, so its batches reach the hub in order.
-func (n *Node) pushLock(id string) *sync.Mutex {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.pushLocks == nil {
-		n.pushLocks = map[string]*sync.Mutex{}
-	}
-	mu := n.pushLocks[id]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		n.pushLocks[id] = mu
-	}
-	return mu
+	n.execution().Output().Items(id).Advance(uint64(to))
 }
 
 func (n *Node) unwatch(id string) {
@@ -342,7 +313,7 @@ func (n *Node) refreshExport(id string, f *transcript.File) error {
 func (n *Node) refreshForPage(id string, f *transcript.File) error {
 	mu := n.pushLock(id)
 	if !mu.TryLock() {
-		if f.LastSeq() > 0 { // read by whoever holds it: a page of what it read
+		if mu.SameOwner() && f.LastSeq() > 0 { // same generation already read a page; else wait for the stale holder
 			return nil
 		}
 		mu.Lock() // never read: the page needs the read
@@ -368,7 +339,7 @@ func (n *Node) refreshLocked(id string, read func() ([]proto.Item, transcript.Sp
 	_, watched := n.watches[id]
 	n.mu.Unlock()
 	if watched {
-		n.pushItems(id, fresh, span)
+		return n.pushItems(id, fresh, span)
 	}
 	return nil
 }
@@ -446,13 +417,17 @@ func (n *Node) pumpWatch(w *watch, live int) {
 	w.reading.Store(true)
 	go func() {
 		defer w.reading.Store(false)
+		var historyErr error
 		if refreshHistory {
-			n.refreshCodexAppHistory(w.id)
+			historyErr = n.refreshCodexAppHistoryCtx(w.ctx, w.id)
 		}
 		if follow {
 			n.followCopy(w.id, w.f)
 		}
-		_ = n.refresh(w.id, w.f)
+		// Publish the final transcript before the live history preview is cleared.
+		if err := n.refresh(w.id, w.f); refreshHistory {
+			n.pollCodexHistoryReply(w, err == nil && historyErr == nil)
+		}
 	}()
 }
 
@@ -467,20 +442,4 @@ func (n *Node) watchEnded(w *watch) {
 	}
 	n.mu.Unlock()
 	n.endLive(w)
-}
-
-// pendingWatchDelay keeps 500 ms polling during the first minute of a new session,
-// then steps up for long-lived unmaterialized dbHistory watches so idle threads
-// do not spin at 2 Hz indefinitely.
-func pendingWatchDelay(attempt int) time.Duration {
-	switch {
-	case attempt < 120:
-		return 500 * time.Millisecond
-	case attempt < 150:
-		return 2 * time.Second
-	case attempt < 180:
-		return 5 * time.Second
-	default:
-		return 15 * time.Second
-	}
 }

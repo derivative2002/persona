@@ -1,15 +1,18 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A round's process (#7315, assistant_round.go) has the round's tools only and is never compacted when idle. Every
@@ -154,7 +157,7 @@ func TestOwnerMessageToARoundProcessGetsEveryTool(t *testing.T) {
 func roundProc(n *Node) *assistantProc {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.procs[roundConversation]
+	return n.processes.Session(roundConversation)
 }
 
 // feedAssistant hands p lines as if its claude printed them (readAssistant), and returns once they are read.
@@ -321,7 +324,7 @@ func TestRoundProcessWorkingKeepsSupervisionQueued(t *testing.T) {
 			before := time.Now()
 			c.done(t, n, round)
 			stillRound(t, n, round, argv, 1)
-			if at := settledPush(t, hub, since); at.Sub(before) < assistantSettle {
+			if at := settledPush(t, hub, since); at.Sub(before) < settleFor() {
 				t.Fatalf("pushed as done %s after its work ended", at.Sub(before))
 			}
 			if out := sendAs(t, n, relay("once-after")); out["session_id"] != roundConversation || out["context"] != nil {
@@ -336,9 +339,8 @@ func TestRoundProcessWorkingKeepsSupervisionQueued(t *testing.T) {
 // Call it before t starts a process: the settle timers read it.
 func shortSettle(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := assistantSettle
-	assistantSettle = d
-	t.Cleanup(func() { assistantSettle = old })
+	old := assistantSettle.Swap(int64(d))
+	t.Cleanup(func() { assistantSettle.Store(old) })
 }
 
 // begun has p's Claude Code say what Claude Code 2.1.322 says of a message within milliseconds of its write, queued and
@@ -468,7 +470,7 @@ func TestRoundProcessIsNotReplacedWhileTheUserCompacts(t *testing.T) {
 	before := time.Now()
 	feedAssistant(n, round, turnInitLine, compactedLine, turnResult, turnInitLine, turnResult)
 	sendAs(t, n, relay("once-after"))
-	if np := roundProc(n); np == round || np.born.Sub(before) < assistantSettle {
+	if np := roundProc(n); np == round || np.born.Sub(before) < settleFor() {
 		t.Fatalf("replaced %s after its work ended", np.born.Sub(before))
 	}
 	replacedWithEveryTool(t, n, round, argv, input, 2, "once-after")
@@ -490,7 +492,7 @@ func sendWhileItSettles(t *testing.T, n *Node, p *assistantProc, params map[stri
 		sent <- answer{out, err}
 	}()
 	waitFor(t, "the send to wait for the process", func() bool {
-		unlock, free := n.assistantLife.tryLock(roundConversation)
+		unlock, free := n.assistantExec().Life().TryTake(roundConversation)
 		if free {
 			unlock()
 		}
@@ -566,7 +568,7 @@ func TestAMessageThatJoinsARoundProcessRetiresIt(t *testing.T) {
 				return
 			}
 			waitFor(t, "the round's process to be let go", func() bool { return !round.alive() })
-			if ended := time.Since(before); ended < assistantSettle || roundProc(n) != nil || len(roundStarts(t, argv)) != 1 {
+			if ended := time.Since(before); ended < settleFor() || roundProc(n) != nil || len(roundStarts(t, argv)) != 1 {
 				t.Fatalf("let go %s after its work ended, process %v, %d starts", ended, roundProc(n), len(roundStarts(t, argv)))
 			}
 			sendAs(t, n, relay("once-next")) // through the ordinary start: no process is left

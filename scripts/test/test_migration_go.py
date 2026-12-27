@@ -2,12 +2,12 @@
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from migration_go import fixture_toolchain, server_imports
+import fake_exe
+from migration_go import external_requirements, fixture_toolchain, server_imports
 
 
 class MigrationGoTests(unittest.TestCase):
@@ -20,8 +20,7 @@ class MigrationGoTests(unittest.TestCase):
             module = server / 'go.mod'
             original = 'module example.invalid/fixture\n\ngo 1.27.1\ntoolchain go1.27.2\n'
             module.write_text(original)
-            bootstrap = base / 'old-go'
-            bootstrap.write_text(f'#!{sys.executable}\n' +
+            bootstrap = fake_exe.write(base / 'old-go', fake_exe.PYTHON +
                 'import json,os,pathlib,sys\n'
                 'assert os.environ["GOENV"] == "off"\n'
                 'assert "PERSONA_TOKEN" not in os.environ\n'
@@ -37,35 +36,48 @@ class MigrationGoTests(unittest.TestCase):
                 f' assert os.environ["GOMODCACHE"] == {str(cache)!r}\n'
                 ' assert "go 1.27.1" in pathlib.Path("go.mod").read_text()\n'
                 f' print(json.dumps({{"GOROOT": {str(selected)!r}}}))\n')
-            compiler = selected / 'bin/go'
-            compiler.write_text(f'#!{sys.executable}\n' +
+            compiler = fake_exe.write(selected / 'bin/go', fake_exe.PYTHON +
                 'import json,os,sys\n'
                 'assert sys.argv[1:] == ["mod", "edit", "-json"]\n'
                 'assert os.environ["GOTOOLCHAIN"] == "local"\n'
                 f'assert os.environ["HOME"] == {str(home)!r}\n'
                 'print(json.dumps({"Go":"1.27.1", "Toolchain":"go1.27.2"}))\n')
-            bootstrap.chmod(0o755)
-            compiler.chmod(0o755)
             isolated = {'HOME': str(home), 'PATH': os.environ['PATH'], 'GOENV': 'off',
                         'GOTOOLCHAIN': 'local', 'GOPATH': str(home / 'go')}
             with patch.dict(os.environ, {'PERSONA_TOKEN': 'synthetic-not-for-compiler'}):
-                go, directives = fixture_toolchain(str(bootstrap), server, isolated)
+                go, directives, module, module_cache = fixture_toolchain(str(bootstrap), server, isolated)
             self.assertEqual(go, str(compiler))
+            self.assertEqual(module_cache, str(cache))
             self.assertEqual(directives, 'go 1.27.1\ntoolchain go1.27.2\n')
-            self.assertEqual(module.read_text(), original)
+            self.assertEqual(module, {'Go': '1.27.1', 'Toolchain': 'go1.27.2'})
+            self.assertEqual((server / 'go.mod').read_text(), original)
             self.assertEqual(isolated['GOTOOLCHAIN'], 'local')
 
     def test_failed_selection_does_not_fall_back_to_system_compiler(self):
         with tempfile.TemporaryDirectory() as directory:
-            bootstrap = Path(directory) / 'go'
-            bootstrap.write_text(f'#!{sys.executable}\nimport sys\n'
-                                 'if sys.argv[1:] == ["env", "GOMODCACHE"]: print("/unused/cache")\n'
-                                 'else: sys.exit(19)\n')
-            bootstrap.chmod(0o755)
+            bootstrap = fake_exe.write(Path(directory) / 'go', fake_exe.PYTHON + 'import sys\n'
+                                       'if sys.argv[1:] == ["env", "GOMODCACHE"]: '
+                                       f'print({str(Path(directory) / "unused-cache")!r})\n'
+                                       'else: sys.exit(19)\n')
             with self.assertRaises(subprocess.CalledProcessError) as error:
                 fixture_toolchain(str(bootstrap), Path(directory),
                                   {'HOME': directory, 'GOENV': 'off'})
             self.assertEqual(error.exception.returncode, 19)
+
+    def test_external_requirements_use_the_longest_module_prefix(self):
+        module = {'Require': [
+            {'Path': 'golang.org/x/sys', 'Version': 'v0.49.0'},
+            {'Path': 'example.invalid/module', 'Version': 'v1.2.3'},
+        ]}
+        imports = ['fmt', 'golang.org/x/sys/unix', 'example.invalid/module/sub/package',
+                   'github.com/nwverse/persona/server/internal/osproc',
+                   'github.com/nwverse/persona/sdk/go/sdk']
+        self.assertEqual(external_requirements(module, imports), [
+            ('example.invalid/module', 'v1.2.3'), ('golang.org/x/sys', 'v0.49.0')])
+
+    def test_an_undeclared_external_import_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, 'not declared in server/go.mod'):
+            external_requirements({'Require': []}, ['example.invalid/missing/package'])
 
 
 class ServerImportsTests(unittest.TestCase):

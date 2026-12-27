@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,27 +24,26 @@ const (
 	cursorDefaultPermissionModeField   = "cursor_default_permission_mode"
 )
 
-var cursorDefaultPermissionModes = proto.PermissionModeSetOf(
-	proto.ModeDefault,
-	"acceptEdits",
-	proto.ModePlan,
-	proto.ModeBypass,
-)
-
 func normalizeCursorDefaultPermissionMode(mode string) (string, error) {
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		return proto.ModeBypass, nil
 	}
-	if !cursorDefaultPermissionModes.Has(mode) {
+	if !PermissionModeSupported("cursor", 0, mode) {
 		return "", fmt.Errorf("unsupported Cursor permission mode: %s", mode)
 	}
 	return mode, nil
 }
 
-// CursorDefaultPermissionMode returns the configured default permission mode for new Cursor sessions
-// (default: bypassPermissions).
+// CursorDefaultPermissionMode returns the effective default permission mode for new Cursor sessions.
+// When the unified global permission tier is configured, it governs Cursor deterministically via
+// dispatchcap.CursorModeForTier (default -> default, acceptEdits -> acceptEdits, auto -> default,
+// bypassPermissions -> bypassPermissions); otherwise the legacy per-launcher setting (default: bypassPermissions)
+// applies for rolling-upgrade compatibility.
 func (c *Component) CursorDefaultPermissionMode(ctx context.Context) string {
+	if tier, ok := dispatchcap.ParsePermissionTier(c.host.Settings(ctx).permissionTier); ok {
+		return dispatchcap.CursorModeForTier(tier)
+	}
 	st := c.host.Store()
 	if st == nil {
 		return proto.ModeBypass
@@ -53,10 +53,17 @@ func (c *Component) CursorDefaultPermissionMode(ctx context.Context) string {
 	if err != nil {
 		return proto.ModeBypass
 	}
-	if mode := strings.TrimSpace(saved["cursor"]); cursorDefaultPermissionModes.Has(mode) {
+	if mode := strings.TrimSpace(saved["cursor"]); mode != "" && PermissionModeSupported("cursor", 0, mode) {
 		return mode
 	}
 	return proto.ModeBypass
+}
+
+// SyncCursorPermissionMode pushes the current effective Cursor permission mode to connected nodes
+// after a unified permission tier change.
+func (c *Component) SyncCursorPermissionMode(ctx context.Context) {
+	c.InvalidateLauncherListCache("")
+	c.pushCursorDefaultPermissionMode(ctx)
 }
 
 // SetCursorDefaultPermissionMode validates, persists, and pushes the default permission mode for new Cursor sessions.

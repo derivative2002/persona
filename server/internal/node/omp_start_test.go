@@ -7,22 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// An omp launcher is omp, and only a launcher named exactly omp is (a wrapper of it is not guessed).
-func TestLauncherAgentTypeOmp(t *testing.T) {
-	for name, want := range map[string]string{"omp": ompAgent, "claude": "claude", "codex": "codex",
-		"traex": traexAgent, "omp-wrapper": "claude", "my-omp": "claude"} {
-		if got := launcherAgentType(name); got != want {
-			t.Errorf("launcherAgentType(%s) = %q, want %q", name, got, want)
-		}
-	}
-	list := typedLaunchers([]proto.Launcher{{Name: "omp"}, {Name: "claude"}})
-	if list[0].AgentType != ompAgent || list[1].AgentType != "claude" {
-		t.Fatalf("typed launchers %+v", list)
-	}
-}
 
 // omp starts with its own command, never with Claude Code's flags, and its first message is one literal argument.
 func TestOmpStartCommand(t *testing.T) {

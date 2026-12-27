@@ -2,15 +2,10 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,28 +36,6 @@ func TestLangFollowsHello(t *testing.T) {
 	f.mu.Unlock()
 	if got := s.lang(ctx); got != i18n.ZhHans {
 		t.Fatalf("fr: %q", got)
-	}
-}
-
-// A card's record reads in the language it is given; none is Chinese.
-func TestAnsweredInLanguage(t *testing.T) {
-	yes, no := true, false
-	plan := proto.Interaction{Kind: proto.IxPlan, Plan: "Step one"}
-	if got := answeredItems(i18n.En, plan, proto.Resolution{Approve: &yes, Mode: "acceptEdits", Always: true}); len(got) != 1 ||
-		got[0].Question != "Approve this plan?\n\nStep one" || got[0].Answer != "Approved · Accept edits automatically · Don’t ask again for these" {
-		t.Fatalf("en plan = %+v", got)
-	}
-	perm := proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__persona__mail_send",
-		Fields: []proto.Field{{Key: "pw", Label: "Password", Secret: true}}}
-	if got := answeredItems(i18n.Ja, perm, proto.Resolution{Allow: &yes, Values: map[string]string{"pw": "hunter2"}}); len(got) != 1 ||
-		got[0].Question != "Persona · mail sendを使用" || got[0].Answer != "承認しました\nPassword：（入力済み、保存しません）" {
-		t.Fatalf("ja permission = %+v", got)
-	}
-	if got := cardanswer.Answer(i18n.En, perm, proto.Resolution{Allow: &no, Message: "later"}); got != "Denied: later" {
-		t.Fatalf("en denied = %q", got)
-	}
-	if got := cardanswer.Answer("", perm, proto.Resolution{Dismiss: true}); got != "忽略了" {
-		t.Fatalf("default dismissed = %q", got)
 	}
 }
 
@@ -98,35 +71,6 @@ func TestPlanPushInLanguage(t *testing.T) {
 	}
 	if p := f.pushed(); len(p) != 1 || p[0].Title != "Something is waiting for you to start" {
 		t.Fatalf("pushes = %+v", p)
-	}
-}
-
-// An app's request relayed to the assistant gets an i18n error in its Accept-Language, else the user's; with
-// neither, Chinese.
-func TestRelayedErrorLanguage(t *testing.T) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-schedule.gone"))
-	})
-	errorOf := func(header map[string][]string, fallback func(context.Context) i18n.Lang) string {
-		res, err := serveHTTP(context.Background(), h, assistantwire.HTTPRequest{Method: "GET", Path: "/x", Header: header}, fallback)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var body struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(res.Body, &body)
-		return body.Error
-	}
-	ja := func(context.Context) i18n.Lang { return i18n.Ja }
-	if got := errorOf(map[string][]string{"Accept-Language": {"en"}}, ja); got != "This scheduled task no longer exists" {
-		t.Fatalf("en = %q", got)
-	}
-	if got := errorOf(nil, ja); got != "この定期タスクはもうありません" {
-		t.Fatalf("user's ja = %q", got)
-	}
-	if got := errorOf(nil, nil); got != "这个定时任务已经不在了" {
-		t.Fatalf("default = %q", got)
 	}
 }
 

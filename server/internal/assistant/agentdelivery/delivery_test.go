@@ -2,7 +2,9 @@ package agentdelivery_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestWakeIdentity(t *testing.T) {
@@ -133,12 +136,16 @@ func (m *memoryWake) current() (db.SessionWork, bool) {
 	return m.row, !m.deleted
 }
 
-func (m *memoryWake) save(row db.SessionWork) {
+func (m *memoryWake) update(apply func(db.SessionWork, bool) (db.SessionWork, bool)) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	next, ok := apply(m.row, !m.deleted)
+	if !ok {
+		return
+	}
 	m.saves++
-	m.row = row
+	m.row = next
 	m.deleted = false
-	m.mu.Unlock()
 }
 
 func (m *memoryWake) pending() bool {
@@ -187,7 +194,7 @@ func TestDeliverWakeRetainsRowUntilAck(t *testing.T) {
 			retained := false
 			b.before = func() { retained = m.pending() }
 			attempt, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), kind == "continued", "coding",
-				m.current, m.save, b.send)
+				m.current, m.update, b.send)
 			if err != nil || !delivered || attempt != 1 || !retained {
 				t.Fatalf("delivery = attempt %d, delivered %v, retained %v, err %v", attempt, delivered, retained, err)
 			}
@@ -209,7 +216,7 @@ func TestDeliverWakeLostAckReplay(t *testing.T) {
 			m := &memoryWake{row: e}
 			b := newOnceBoundary()
 			b.loseAck = true
-			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.save, b.send); err == nil || delivered {
+			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, b.send); err == nil || delivered {
 				t.Fatalf("lost acknowledgement = delivered %v, err %v", delivered, err)
 			}
 			if !m.pending() {
@@ -223,7 +230,7 @@ func TestDeliverWakeLostAckReplay(t *testing.T) {
 			} else {
 				retry.Retries++
 			}
-			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), retry, kind, time.Now(), false, "", m.current, m.save, b.send); err != nil || !delivered {
+			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), retry, kind, time.Now(), false, "", m.current, m.update, b.send); err != nil || !delivered {
 				t.Fatalf("replay = delivered %v, err %v", delivered, err)
 			}
 			requireOneEffect(t, b, id)
@@ -232,6 +239,91 @@ func TestDeliverWakeLostAckReplay(t *testing.T) {
 				t.Fatalf("replay changed identity: %v", attempts)
 			}
 		})
+	}
+}
+
+func TestDeliverWakeDeadTerminalRefusalDisarmsRetry(t *testing.T) {
+	for _, kind := range wakeKinds {
+		t.Run(kind, func(t *testing.T) {
+			e := wakeFixture(kind)
+			m := &memoryWake{row: e}
+			calls := 0
+			sendErr := &rpc.Error{Code: "not_running", Message: "the agent already exited", Data: json.RawMessage(`{"reason":"agent_exited"}`)}
+			send := func(context.Context, string) error {
+				calls++
+				return sendErr
+			}
+			attempt, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, send)
+			if attempt != 1 || delivered || !errors.Is(err, sendErr) {
+				t.Fatalf("delivery = attempt %d, delivered %v, err %v", attempt, delivered, err)
+			}
+			row := m.row
+			if row.WakeAt != nil || !row.Work.WakeAt.IsZero() {
+				t.Fatalf("dead-terminal refusal rearmed the wake: WakeAt=%v Work.WakeAt=%v", row.WakeAt, row.Work.WakeAt)
+			}
+			if row.Wakes != e.Wakes || row.Retries != e.Retries {
+				t.Fatalf("attempt counters rolled back: wakes %d→%d retries %d→%d", e.Wakes, row.Wakes, e.Retries, row.Retries)
+			}
+			if m.saves != 1 {
+				t.Fatalf("settlement saves = %d, want 1", m.saves)
+			}
+			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, send); delivered || err != nil {
+				t.Fatalf("disarmed wake replay = delivered %v, err %v", delivered, err)
+			}
+			if calls != 1 {
+				t.Fatalf("dead-terminal wake was sent %d times", calls)
+			}
+		})
+	}
+}
+
+func TestDeliverWakeTransientFailureKeepsTwoMinuteRetry(t *testing.T) {
+	for _, kind := range wakeKinds {
+		t.Run(kind, func(t *testing.T) {
+			e := wakeFixture(kind)
+			m := &memoryWake{row: e}
+			now := time.Now()
+			_, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, now, false, "", m.current, m.update,
+				func(context.Context, string) error { return errors.New("connection reset by peer") })
+			if err == nil || delivered {
+				t.Fatalf("transient failure = delivered %v, err %v", delivered, err)
+			}
+			want := now.Add(2 * time.Minute).UTC()
+			row := m.row
+			if row.WakeAt == nil || !row.WakeAt.Equal(want) || !row.Work.WakeAt.Equal(want) {
+				t.Fatalf("transient retry not scheduled for %s: WakeAt=%v Work.WakeAt=%v", want, row.WakeAt, row.Work.WakeAt)
+			}
+			if kind == "woke" {
+				if row.Wakes != e.Wakes-1 {
+					t.Fatalf("wakes = %d, want rollback to %d", row.Wakes, e.Wakes-1)
+				}
+			} else if row.Retries != e.Retries-1 {
+				t.Fatalf("retries = %d, want rollback to %d", row.Retries, e.Retries-1)
+			}
+		})
+	}
+}
+
+func TestDeliverWakeDeadTerminalFailureLeavesConcurrentCancellationUntouched(t *testing.T) {
+	e := wakeFixture("woke")
+	m := &memoryWake{row: e}
+	send := func(context.Context, string) error {
+		// The user cancels/retires the turn while the send is in flight.
+		m.mu.Lock()
+		m.row.Work.RetiredAt = time.Now().UTC()
+		m.row.Work.RetiredTurnAt = e.TurnAt
+		m.row.WakeAt, m.row.Work.WakeAt = nil, time.Time{}
+		m.mu.Unlock()
+		return &rpc.Error{Code: "not_running", Message: "agent exited"}
+	}
+	if _, _, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.update, send); err == nil {
+		t.Fatal("dead-terminal failure was not returned")
+	}
+	if m.saves != 0 {
+		t.Fatalf("stale failure saved %d rows after concurrent cancellation", m.saves)
+	}
+	if m.row.Work.RetiredAt.IsZero() || m.row.Work.RetiredTurnAt != e.TurnAt {
+		t.Fatalf("concurrent retirement was overwritten: %+v", m.row.Work)
 	}
 }
 
@@ -262,7 +354,7 @@ func TestDeliverWakeFailedSendLeavesInactiveTurnUntouched(t *testing.T) {
 			b := newOnceBoundary()
 			b.failNext = errors.New("definite delivery failure")
 			b.before = func() { tc.change(m, e) }
-			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.save, b.send); err == nil || delivered {
+			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.update, b.send); err == nil || delivered {
 				t.Fatalf("failed delivery = delivered %v, err %v", delivered, err)
 			}
 			if m.saves != 0 {
@@ -298,7 +390,7 @@ func TestDeliverWakeFailedSendLeavesInactiveTurnUntouched(t *testing.T) {
 					}
 				}
 			}
-			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.save, b.send); delivered || err != nil {
+			if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.update, b.send); delivered || err != nil {
 				t.Fatalf("inactive replay = delivered %v, err %v", delivered, err)
 			}
 			attempts, _ = b.snapshot()
@@ -317,7 +409,7 @@ func TestDeliverWakeSucceededSendLeavesDeferredTurnUntouched(t *testing.T) {
 		m.row.Work.Deferred = true
 		m.row.WakeAt, m.row.Work.WakeAt = nil, time.Time{}
 	}
-	attempt, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.save, b.send)
+	attempt, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.update, b.send)
 	if err != nil || !delivered || attempt != 1 {
 		t.Fatalf("delivery = attempt %d, delivered %v, err %v", attempt, delivered, err)
 	}
@@ -325,7 +417,7 @@ func TestDeliverWakeSucceededSendLeavesDeferredTurnUntouched(t *testing.T) {
 		t.Fatalf("successful delivery overwrote deferral: saves %d, row %+v", m.saves, m.row)
 	}
 	requireOneEffect(t, b, agentdelivery.WakeID(e, "woke"))
-	if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.save, b.send); delivered || err != nil {
+	if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "woke", time.Now(), false, "", m.current, m.update, b.send); delivered || err != nil {
 		t.Fatalf("deferred replay = delivered %v, err %v", delivered, err)
 	}
 	attempts, _ := b.snapshot()
@@ -347,7 +439,7 @@ func TestDeliverWakeConcurrentManagers(t *testing.T) {
 			}
 			firstDone := make(chan struct{})
 			go func() {
-				_, _, _ = agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.save, b.send)
+				_, _, _ = agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, b.send)
 				close(firstDone)
 			}()
 			select {
@@ -357,7 +449,7 @@ func TestDeliverWakeConcurrentManagers(t *testing.T) {
 			}
 			secondDone := make(chan struct{})
 			go func() {
-				_, _, _ = agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.save, b.send)
+				_, _, _ = agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, b.send)
 				close(secondDone)
 			}()
 			select {
@@ -379,7 +471,7 @@ func TestDeliverWakeConcurrentManagers(t *testing.T) {
 				} else {
 					retry.Retries++
 				}
-				_, _, _ = agentdelivery.DeliverWake(context.Background(), retry, kind, time.Now(), false, "", m.current, m.save, b.send)
+				_, _, _ = agentdelivery.DeliverWake(context.Background(), retry, kind, time.Now(), false, "", m.current, m.update, b.send)
 				requireOneEffect(t, b, agentdelivery.WakeID(e, kind))
 			}
 		})
@@ -399,7 +491,7 @@ func TestDeliverWakeCancellationDuringSend(t *testing.T) {
 			}
 			done := make(chan struct{})
 			go func() {
-				_, _, _ = agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.save, b.send)
+				_, _, _ = agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, b.send)
 				close(done)
 			}()
 			<-entered
@@ -413,7 +505,7 @@ func TestDeliverWakeCancellationDuringSend(t *testing.T) {
 				t.Fatal("cancelled wake lost its retirement")
 			}
 			if delivered, err := func() (bool, error) {
-				_, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.save, b.send)
+				_, delivered, err := agentdelivery.DeliverWake(context.Background(), e, kind, time.Now(), false, "", m.current, m.update, b.send)
 				return delivered, err
 			}(); delivered || err != nil {
 				t.Fatalf("cancelled replay = delivered %v, err %v", delivered, err)
@@ -421,6 +513,112 @@ func TestDeliverWakeCancellationDuringSend(t *testing.T) {
 			requireOneEffect(t, b, agentdelivery.WakeID(e, kind))
 		})
 	}
+}
+
+func TestDeliverWakeLoserCannotRearmAfterWinnerAck(t *testing.T) {
+	e := wakeFixture("continued")
+	m := &memoryWake{row: e}
+	loserSent, winnerAcked := make(chan struct{}), make(chan struct{})
+	loserUpdate := func(apply func(db.SessionWork, bool) (db.SessionWork, bool)) {
+		// Pause after the failed send, right before entering the atomic update,
+		// while the winner acknowledges and clears WakeAt.
+		close(loserSent)
+		<-winnerAcked
+		m.update(apply)
+	}
+	loserDone := make(chan struct{})
+	go func() {
+		defer close(loserDone)
+		_, _, _ = agentdelivery.DeliverWake(context.Background(), e, "continued", time.Now().Add(time.Hour), false, "",
+			m.current, loserUpdate, func(context.Context, string) error { return errors.New("lost ack") })
+	}()
+	<-loserSent
+	if _, delivered, err := agentdelivery.DeliverWake(context.Background(), e, "continued", time.Now(), false, "",
+		m.current, m.update, func(context.Context, string) error { return nil }); err != nil || !delivered {
+		t.Fatalf("winner delivery: delivered=%v err=%v", delivered, err)
+	}
+	close(winnerAcked)
+	<-loserDone
+	if m.pending() {
+		t.Fatalf("acknowledged wake re-armed by the losing attempt: WakeAt=%v", m.row.WakeAt)
+	}
+}
+
+type fakeCASStore struct {
+	fn func(context.Context, db.SessionWork) (bool, error)
+}
+
+func (f fakeCASStore) PutSessionWorkIfWakeDue(ctx context.Context, e db.SessionWork) (bool, error) {
+	return f.fn(ctx, e)
+}
+
+func TestPersistWakeIfDueRetriesLogsAndHonorsLock(t *testing.T) {
+	e := wakeFixture("continued")
+
+	t.Run("transient_retry_then_applied", func(t *testing.T) {
+		var calls, locked, unlocked int
+		var logs []string
+		st := fakeCASStore{fn: func(context.Context, db.SessionWork) (bool, error) {
+			calls++
+			if calls == 1 {
+				return false, context.DeadlineExceeded
+			}
+			return true, nil
+		}}
+		agentdelivery.PersistWakeIfDue(context.Background(), st, e,
+			func(context.Context) (func(), error) { locked++; return func() { unlocked++ }, nil },
+			func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			func(db.SessionWork) { t.Fatal("fallback called on CAS store") },
+		)
+		if calls != 2 || locked != 1 || unlocked != 1 || len(logs) != 0 {
+			t.Fatalf("calls=%d locked=%d unlocked=%d logs=%v", calls, locked, unlocked, logs)
+		}
+	})
+
+	t.Run("write_error_logged", func(t *testing.T) {
+		var logs []string
+		st := fakeCASStore{fn: func(context.Context, db.SessionWork) (bool, error) {
+			return false, errors.New("disk full")
+		}}
+		agentdelivery.PersistWakeIfDue(context.Background(), st, e, nil,
+			func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			func(db.SessionWork) { t.Fatal("fallback called on CAS store") },
+		)
+		if len(logs) != 1 || !strings.Contains(logs[0], "disk full") {
+			t.Fatalf("expected error log, got %v", logs)
+		}
+	})
+
+	t.Run("not_applied_logged_once", func(t *testing.T) {
+		var logs []string
+		st := fakeCASStore{fn: func(context.Context, db.SessionWork) (bool, error) {
+			return false, nil
+		}}
+		agentdelivery.PersistWakeIfDue(context.Background(), st, e, nil,
+			func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			func(db.SessionWork) { t.Fatal("fallback called on CAS store") },
+		)
+		if len(logs) != 1 || !strings.Contains(logs[0], "not applied") {
+			t.Fatalf("expected divergence log, got %v", logs)
+		}
+	})
+
+	t.Run("lock_error_logged_and_skips_write", func(t *testing.T) {
+		var calls int
+		var logs []string
+		st := fakeCASStore{fn: func(context.Context, db.SessionWork) (bool, error) {
+			calls++
+			return true, nil
+		}}
+		agentdelivery.PersistWakeIfDue(context.Background(), st, e,
+			func(context.Context) (func(), error) { return nil, context.Canceled },
+			func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			func(db.SessionWork) { t.Fatal("fallback called on CAS store") },
+		)
+		if calls != 0 || len(logs) != 1 || !strings.Contains(logs[0], "context canceled") {
+			t.Fatalf("calls=%d logs=%v", calls, logs)
+		}
+	})
 }
 
 func TestReanswerReentrantReservation(t *testing.T) {

@@ -10,6 +10,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import persona.android.PersonaApp
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.data.AgentBotsRepository
 import persona.core.data.ChatDataRepositories
 import persona.core.data.CountsViewRepository
 import persona.core.data.ScopedHubData
@@ -40,6 +41,8 @@ class GroupStack internal constructor(
     val sidebarNavigation: SidebarNavigationRepository? = null,
     /** Hub-relayed canonical counts views (`counts_view`), cached per hub group. */
     val countsViews: CountsViewRepository? = null,
+    /** This hub's bots for the Agents list, cached with the pairing. */
+    val agentBots: AgentBots? = null,
 ) {
     val id: String get() = group.id
     internal val names = GroupNames(group.namespace)
@@ -49,6 +52,7 @@ class GroupStack internal constructor(
     internal val mergedTerminal: TerminalTransport by lazy { terminal.inGroup(names) }
     internal val files: SessionFiles by lazy { HubSessionFiles(connection).inGroup(names) }
     internal val actions: ChatActions by lazy { HttpChatActions(connection).inGroup(names) }
+    internal val skillCatalog: SkillCatalogApi by lazy { HttpSkillCatalogApi(connection) { current }.inGroup(names) }
     /** Successful manager snapshots follow this pairing across refreshed HTTP routes. */
     internal val metricSnapshots = HttpMachineMetricsApi.Cache()
     /** The single TasksStore shared by shell badges, the To-dos page and chat bindings for this hub group. */
@@ -58,13 +62,19 @@ class GroupStack internal constructor(
     val personalTodosApi: PersonalTodosApi by lazy { HttpPersonalTodosApi(connection) }
     val assistantModulesApi: AssistantModulesApi by lazy { HttpAssistantModulesApi(connection) }
     val capabilitiesCatalogApi: CapabilitiesCatalogApi by lazy { HttpCapabilitiesCatalogApi(connection) }
+    val integrationsProjectionApi: IntegrationsProjectionApi by lazy { HttpIntegrationsProjectionApi(connection) }
+    val artifactsApi: ArtifactsApi by lazy { HttpArtifactsApi(connection) { current }.inGroup(names) }
     val current: Boolean get() = group.data === data && group.active
 }
 
 /** Builds and closes a [GroupStack] for every open group (ConnectionRuntime.groups). */
 @Singleton
 @OptIn(ExperimentalCoroutinesApi::class)
-class GroupStacks @Inject constructor(application: Application, private val runtime: ConnectionRuntime) {
+class GroupStacks @Inject constructor(
+    application: Application,
+    private val runtime: ConnectionRuntime,
+    private val translationSettings: TranslationSettings,
+) {
     private val app = application as PersonaApp
     internal fun machines(stack: GroupStack) = app.quota.machines(stack.data, stack.connection)
 
@@ -139,7 +149,8 @@ class GroupStacks @Inject constructor(application: Application, private val runt
             // The conversation's Undo of the assistant's calendar write (iOS `CalendarTool.remove`): this phone's own
             // delete, so it is not a tool call that would ask the user to confirm again. The current group's phone is the
             // only phone these cards can undo on: a card made on another phone has no event here and says so.
-            quickResults = persona.core.contracts.api.PhoneQuickResults { id -> AndroidPhoneTools(app) { true }.removeCalendarEvent(id) })
+            quickResults = persona.core.contracts.api.PhoneQuickResults { id -> AndroidPhoneTools(app) { true }.removeCalendarEvent(id) },
+            translationSettings = translationSettings)
         val sidebarNavigation = SidebarNavigationRepository(
             api = HttpNavigationApi(connection) { current() },
             connection = view,
@@ -152,7 +163,8 @@ class GroupStacks @Inject constructor(application: Application, private val runt
             scope = data.coroutineScope,
             snapshots = repositories.snapshots,
         )
-        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation, countsViews)
+        val agentBots = AgentBotsRepository(HttpAgentBots(connection) { current() }, view, data.coroutineScope, repositories.snapshots)
+        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation, countsViews, agentBots)
     }
 
     private fun closeStack(stack: GroupStack) {

@@ -15,10 +15,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -29,6 +31,52 @@ import (
 
 // modelRunTimeout bounds a run whose caller set no deadline.
 const modelRunTimeout = 2 * time.Minute
+
+const modelRunRefreshInterval = 30 * time.Minute
+
+func modelRunUnavailable(launcher string) error {
+	return i18n.Err("assistant-models.err_run_unavailable", i18n.Args{"launcher": launcher})
+}
+
+// refreshModelRunLauncher gives the next backoff attempt a fresh directory or model catalog (#31796). An agy model
+// read can start a sign-in (#18736), so failures on one launcher share a cooldown across all purposes.
+func (s *Component) refreshModelRunLauncher(ctx context.Context, machine, launcher string, models bool) {
+	if machine == "" || launcher == "" {
+		return
+	}
+	st := &s.models
+	st.ZshrcMu.Lock()
+	defer st.ZshrcMu.Unlock()
+	if st.ZshrcRefreshing {
+		return // the next failure can try again without spending the cooldown
+	}
+	now := time.Now()
+	if st.launcherRecoveryNow != nil {
+		now = st.launcherRecoveryNow()
+	}
+	key := [2]string{machine, launcher}
+	if at, ok := st.launcherRecoveryAt[key]; ok && now.Sub(at) < modelRunRefreshInterval {
+		return
+	}
+	for pair, at := range st.launcherRecoveryAt {
+		if now.Sub(at) >= modelRunRefreshInterval {
+			delete(st.launcherRecoveryAt, pair)
+		}
+	}
+	if st.launcherRecoveryAt == nil {
+		st.launcherRecoveryAt = map[[2]string]time.Time{}
+	}
+	st.launcherRecoveryAt[key] = now
+	if models {
+		s.startLauncherRefreshLocked(ctx, 70*time.Second, func(ctx context.Context) {
+			_, _ = s.AskLauncherModels(ctx, machine, launcher, true)
+		})
+		return
+	}
+	s.startLauncherRefreshLocked(ctx, LauncherSyncTimeout+5*time.Second, func(ctx context.Context) {
+		s.ZshrcLaunchers(ctx, true, machine)
+	})
+}
 
 // RunClient is the client of c, a launcher on c.ViaMachine (c.RunLauncher).
 func (s *Component) RunClient(c ai.Config) *ai.Client {
@@ -48,7 +96,30 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 		ctx, cancel = context.WithTimeout(ctx, modelRunTimeout)
 		defer cancel()
 	}
-	p := proto.ModelRunParams{Launcher: c.RunLauncher, Model: c.Model, System: r.System, Prompt: runPrompt(r.Messages)}
+	if proto.IsAgyAccountLauncher(c.RunLauncher) {
+		return s.modelRunAgyAccounts(ctx, c, r)
+	}
+	return s.modelRunOnce(ctx, c, r)
+}
+
+// nativeRunHealth returns the pre-run observation and whether this launcher can
+// report local sign-in. A managed provider may have the same name as a runtime.
+func (s *Component) nativeRunHealth(ctx context.Context, c ai.Config) (LauncherHealth, bool) {
+	switch c.RunLauncher {
+	case "claude", "codex", "agy":
+		target := s.ResolveHealthTarget(ctx, c.ViaMachine, c.RunLauncher)
+		if target.channelKind == proto.ChannelNative {
+			h, _ := s.launcherHealthFor(ctx, c.ViaMachine, c.RunLauncher, target)
+			return h, true
+		}
+	}
+	return LauncherHealth{}, false
+}
+
+// modelRunOnce is one model.run of r with c's launcher; ctx carries its deadline.
+func (s *Component) modelRunOnce(ctx context.Context, c ai.Config, r ai.Request) (ai.Reply, error) {
+	_, callerSource := spendcap.CallerFromContext(ctx)
+	p := proto.ModelRunParams{Launcher: c.RunLauncher, Model: c.Model, System: r.System, Prompt: runPrompt(r.Messages), Purpose: modelhttp.NormalizePurpose(callerSource)}
 	if c.OrchestratorPlanner != "" || c.OrchestratorExecutor != "" {
 		p.Orchestrator = (&proto.OrchestratorConfig{
 			Planner:  c.OrchestratorPlanner,
@@ -56,6 +127,13 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 		}).Normalized()
 	}
 	p.Effort, p.EffortOptional = s.modelRunEffort(ctx, c, r)
+	if judgment(ctx) != nil && r.OnEffort != nil {
+		if p.EffortOptional {
+			r.OnEffort("low_optional")
+		} else {
+			r.OnEffort(p.Effort)
+		}
+	}
 	_, p.Configured = s.ConfiguredLauncher(ctx, c.ViaMachine, c.RunLauncher)
 	d, _ := ctx.Deadline()
 	p.TimeoutMS = max(time.Until(d).Milliseconds(), 1)
@@ -63,6 +141,8 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 	if err != nil {
 		return ai.Reply{}, err
 	}
+	// Fence both outcomes against newer checks or account changes while the RPC runs.
+	observed, native := s.nativeRunHealth(ctx, c)
 	var out json.RawMessage
 	if s.host.DeviceLayer() == nil {
 		err = devices.ErrNoMachine
@@ -70,6 +150,15 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 		out, err = s.host.DeviceLayer().CallNode(ctx, c.ViaMachine, proto.MethodModelRun, raw)
 	}
 	if err != nil {
+		// Only trust the node's refusal code. modelRunAnswerErr also translates
+		// CLI text into this code for display, without confirming sign-in.
+		var re *rpc.Error
+		if native && errors.As(err, &re) && re.Code == proto.CodeModelRunLoggedOut {
+			s.RecordHealth(ctx, c.ViaMachine, c.RunLauncher, HealthResult{
+				Source: HealthSourceSession, Kind: ErrKindNotLoggedIn, NotLoggedIn: true,
+				Scope: observed.QuotaScope, Observed: &observed,
+			})
+		}
 		return ai.Reply{}, s.ModelRunErr(ctx, c, err)
 	}
 	var a proto.ModelRunAnswer
@@ -86,6 +175,11 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 	}
 	if strings.TrimSpace(a.Text) == "" && !a.Truncated {
 		return ai.Reply{Model: a.Model, Usage: a.Usage}, errors.New("model.run: empty answer")
+	}
+	if observed.State == HealthNotLoggedIn {
+		s.RecordHealth(ctx, c.ViaMachine, c.RunLauncher, HealthResult{
+			Source: HealthSourceSession, Ok: true, Model: a.Model, Scope: observed.QuotaScope, Observed: &observed,
+		})
 	}
 	return ai.Reply{Text: a.Text, Truncated: a.Truncated, Model: a.Model, Usage: a.Usage}, nil
 }
@@ -364,7 +458,14 @@ func (s *Component) ModelRunErr(ctx context.Context, c ai.Config, err error) err
 			paused: &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonBusy}},
 		}
 	case errors.As(err, &re) && re.Code == proto.CodeModelRunTimeout, errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%s: %w", i18n.T(s.host.Lang(ctx), "assistant-models.err_run_timeout", args), context.DeadlineExceeded)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w (%w)", err, context.DeadlineExceeded) // keep the shared model.run timeout gate
+		}
+		return fmt.Errorf("%s: %w", i18n.T(s.host.Lang(ctx), "assistant-models.err_run_timeout", args), err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "unknown model id") {
+		s.refreshModelRunLauncher(ctx, c.ViaMachine, c.RunLauncher, true)
+		return fmt.Errorf("%s: %w", i18n.Localize(modelRunUnavailable(c.RunLauncher), s.host.Lang(ctx)), err)
 	}
 	// Claude Code and Codex fail a run that hit a usage limit or rate limit, with the CLI's line as the node's error
 	// (including from an un-updated node before CodeModelRunQuota / CodeModelRunRateLimit).
@@ -381,11 +482,6 @@ func (s *Component) ModelRunErr(ctx context.Context, c ai.Config, err error) err
 	}
 	return err
 }
-
-var (
-	modelRunStatus429 = lazyre.New(`\b429\b`)
-	modelRunClient4xx = lazyre.New(`\b4(?:0[0-9]|1[0-9]|2[0-8]|[3-9][0-9])\b`)
-)
 
 func modelRunQuotaWords(words string) bool {
 	low := strings.ToLower(strings.TrimSpace(words))
@@ -405,7 +501,7 @@ func modelRunQuotaWords(words string) bool {
 			return true
 		}
 	}
-	if modelRunClient4xx.MatchString(low) && !modelRunStatus429.MatchString(low) {
+	if httpstatus.ClientError(low) && !httpstatus.Has(low, "429") {
 		return false
 	}
 	return strings.Contains(low, "quota") && !strings.Contains(low, "disk quota")
@@ -413,10 +509,10 @@ func modelRunQuotaWords(words string) bool {
 
 func modelRunRateLimitWords(words string) bool {
 	low := strings.ToLower(strings.TrimSpace(words))
-	if modelRunClient4xx.MatchString(low) && !modelRunStatus429.MatchString(low) {
+	if httpstatus.ClientError(low) && !httpstatus.Has(low, "429") {
 		return false
 	}
-	if rateLimited.MatchString(words) {
+	if RateLimitTurnText(words) {
 		return true
 	}
 	return strings.Contains(low, "rate_limit") ||

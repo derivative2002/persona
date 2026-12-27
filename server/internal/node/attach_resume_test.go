@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -79,7 +81,7 @@ func startResidentAttachWithRequests(t *testing.T, onRequest rpc.Handler) *resid
 	cctx, ccancel := context.WithTimeout(ctx, 20*time.Second)
 	defer ccancel()
 	var info proto.NodeInfo
-	if err := hub.Call(cctx, "node.info", map[string]any{}, &info); err != nil {
+	if err := hub.Call(cctx, "node.info", nodeproto.NodeInfoQuery{ManagerFeatures: []string{nodeproto.NotifyFirstTry}}, &info); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(info.Capabilities, nodeproto.NodeResume) {
@@ -109,10 +111,7 @@ func (r *residentAttach) end() {
 // few callers until stop is called, which says the first error any of them had. more waits for another answer.
 func (r *residentAttach) load(ctx context.Context) (stop func() error, more func()) {
 	r.t.Helper()
-	dir := filepath.Join(r.home, "load")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		r.t.Fatal(err)
-	}
+	dir := mkdir(r.t, filepath.Join(r.home, "load"))
 	for i := range 400 {
 		name := fmt.Sprintf("%03d-%s.txt", i, strings.Repeat("persona", 20))
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
@@ -205,6 +204,7 @@ func TestAttachKeepsConnectionAfterLargeRequest(t *testing.T) {
 func TestAttachResumesAConnection(t *testing.T) {
 	r := startResidentAttach(t)
 	hub := r.hub
+	binding := r.node.Load().logical
 	cctx, ccancel := context.WithTimeout(r.ctx, 20*time.Second)
 	defer ccancel()
 	r.first.Close() // the transport goes: a relay ended, a link dropped
@@ -220,6 +220,9 @@ func TestAttachResumesAConnection(t *testing.T) {
 	}
 	if err := hub.Call(cctx, "ping", map[string]any{}, nil); err != nil {
 		t.Fatalf("after resuming: %v", err)
+	}
+	if !binding.Current() || r.node.Load().logical != binding {
+		t.Fatal("transport resume replaced the logical binding")
 	}
 	if r.made.Load() != 1 {
 		t.Fatalf("%d Nodes made: a resume made a new one", r.made.Load())
@@ -411,15 +414,40 @@ func sessionsOf(events []map[string]any) []string {
 
 // While the connection waits for the manager to resume it, a hook does not wait with it: its event goes out, in order,
 // once the connection is resumed. One whose connection is never resumed is kept, and the next connection gets it
-// (#10829's review).
+// (#10829's review). So does a notification (#42030).
 func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	was := resumeWindow
 	resumeWindow = 3 * time.Second
 	t.Cleanup(func() { resumeWindow = was })
-	r := startResidentAttach(t)
+	t.Cleanup(hooks.OverrideReplayRetryAfterForTest(5 * time.Second))
+	notes := make(chan string, 8) // "<title> <whether a first try> <spool id>" of what a manager was given
+	take := func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "notify" {
+			var note map[string]any
+			_ = json.Unmarshal(raw, &note)
+			notes <- fmt.Sprint(note["title"], " ", note["spool_live"], " ", note["spool_id"])
+		}
+		return map[string]any{"sent": true}, nil
+	}
+	r := startResidentAttachWithRequests(t, take)
 	cctx, ccancel := context.WithTimeout(r.ctx, time.Minute)
 	defer ccancel()
-	if took := sendHook(t, "Stop", hookSessionID(0)); took > hookEventWait {
+	notify := func(title string) {
+		t.Helper()
+		start := time.Now()
+		rep, err := nodeclient.NotifyNode(cctx, nodeclient.Dial, nodeclient.NotifyRequest{Title: title}, "")
+		if took := time.Since(start); err != nil || !rep.Queued || took > hooks.EventWait+time.Second/2 {
+			t.Fatalf("a notification while the connection is lost: %+v, %v, after %v", rep, err, took)
+		}
+	}
+	arrived := func(title string) {
+		t.Helper()
+		waitWithin(t, 20*time.Second, title, func() bool { return len(notes) > 0 })
+		if got := <-notes; !strings.HasPrefix(got, title+" ") || got == title+" " || len(notes) != 0 {
+			t.Fatalf("the manager was given %q and %d more, want %s once, with its id", got, len(notes), title)
+		}
+	}
+	if took := sendHook(t, "Stop", hookSessionID(0)); took > hooks.EventWait {
 		t.Fatalf("a hook on a working connection took %v", took)
 	}
 	waitFor(t, "the first event", func() bool { return len(r.hooks.all()) == 1 })
@@ -427,10 +455,11 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	r.first.Close()
 	<-r.lost
 	for i := 1; i <= 3; i++ {
-		if took := sendHook(t, "Stop", hookSessionID(i)); took > hookEventWait+time.Second/2 {
+		if took := sendHook(t, "Stop", hookSessionID(i)); took > hooks.EventWait+time.Second/2 {
 			t.Fatalf("hook %d waited %v for the transport", i, took)
 		}
 	}
+	notify("taken-back")
 	m2, n2 := net.Pipe()
 	r.extra <- n2
 	if err := r.hub.Resume(cctx, m2, m2); err != nil {
@@ -440,25 +469,32 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if got, want := sessionsOf(r.hooks.all()), []string{hookSessionID(0), hookSessionID(1), hookSessionID(2), hookSessionID(3)}; !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
 	}
+	arrived("taken-back true")
 
 	// Lost again, and not resumed: what the hooks sent meanwhile goes to the next connection.
 	m2.Close()
 	<-r.lost
 	for i := 4; i <= 5; i++ {
-		if took := sendHook(t, "Stop", hookSessionID(i)); took > hookEventWait+time.Second/2 {
+		if took := sendHook(t, "Stop", hookSessionID(i)); took > hooks.EventWait+time.Second/2 {
 			t.Fatalf("hook %d waited %v for the transport", i, took)
 		}
 	}
+	notify("next-connection")
 	// The events are kept only once the window runs out: waitFor's time counts from there, not from the loss.
-	waitWithin(t, resumeWindow+5*time.Second, "the kept events", func() bool { return len(openSpool(SpoolPath()).load()) == 2 })
+	waitWithin(t, resumeWindow+5*time.Second, "the kept events", func() bool { return len(hooks.OpenSpool(hooks.SpoolPath()).Load()) == 3 })
 	m3, n3 := net.Pipe()
 	r.extra <- n3
 	next := rpc.New("h2", m3)
 	var replayed hookEvents
 	next.OnEvent = replayed.record
-	next.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	next.OnRequest = take
 	go func() { _ = next.Serve(r.ctx, m3) }()
 	if err := next.Call(cctx, "ping", map[string]any{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A manager's first call on a connection is node.info; its answer releases the stop-loss sync barrier.
+	var info proto.NodeInfo
+	if err := next.Call(cctx, "node.info", map[string]any{}, &info); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the kept events on the next connection", func() bool { return len(replayed.all()) == 2 })
@@ -466,6 +502,12 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if !slices.Equal(sessionsOf(got), []string{hookSessionID(4), hookSessionID(5)}) || got[0]["spool_id"] == nil {
 		t.Fatalf("replayed %v", got)
 	}
+	arrived("next-connection false")
+	late := hooks.NewEntry("late", time.Now(), "notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"late"}`)})
+	if _, err := hooks.OpenSpool(hooks.SpoolPath()).Add(late); err != nil { // the last connection kept it after the replay
+		t.Fatal(err)
+	}
+	arrived("late false")
 	if r.made.Load() != 2 {
 		t.Fatalf("%d Nodes made", r.made.Load())
 	}
@@ -527,5 +569,50 @@ func TestAttachKeepsTheOrderConnectionsCameIn(t *testing.T) {
 	case <-done:
 	case <-time.After(15 * time.Second):
 		t.Fatal("Attach did not end")
+	}
+}
+
+func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
+	r := startResidentAttach(t)
+	defer r.end()
+	old := r.node.Load()
+	first := old.logical
+	gate := old.gates().cur.Snapshot()
+	d := old.execution()
+	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	tok := bindReadonlyReport(t, old, "w1:p2", sidA)
+	old.agents = map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
+	m, c := net.Pipe()
+	defer m.Close()
+	r.extra <- c
+	hub := rpc.New("h", m)
+	hub.OnRequest = r.hub.OnRequest
+	go func() { _ = hub.Serve(r.ctx, m) }()
+	ctx, cancel := context.WithTimeout(r.ctx, 20*time.Second)
+	defer cancel()
+	if err := hub.Call(ctx, "node.info", struct{}{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := r.node.Load()
+	if old == next || first.Current() || first.Release() || !next.logical.Current() {
+		t.Fatal("stale manager still owns the connection")
+	}
+	if gate.Current() || gate.Release() || old.gates().cur.Load() != next {
+		t.Fatal("stale callback retook the gate")
+	}
+	if next.execution() != d {
+		t.Fatal("replacement lost the resident session directory")
+	}
+	next.mu.Lock()
+	next.panes, next.agents = old.panes, old.agents
+	_, status := next.readonlyReports.Check(tok, next.readonlyPresenceLocked())
+	next.mu.Unlock()
+	if next.readonlyReports != old.readonlyReports || status != "live" {
+		t.Fatalf("replacement lost the carried reporting grant: status=%s", status)
+	}
+	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
+		t.Fatal(err)
 	}
 }

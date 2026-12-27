@@ -289,7 +289,7 @@ Assistant and Agent reads and writes go through the store in `server/internal/db
 
 Both built-in assistant conversations (`source_kind: "assistant_tool"`) and eligible coding Agent sessions on the owner's trusted computers (`source_kind: "agent_session"`) can draft pages with the `web_publish` MCP tool.
 
-The default-on `web-publishing` standard extension supplies `web_publish`, `review_shares_list` and `review_comments_get`. The built-in and marketplace programs use the same manifest and source. The existing module switch follows the active installation; disabling or uninstalling it removes the tools without cancelling an owner decision already in progress.
+The default-on `web-publishing` standard extension supplies `web_publish`, `review_shares_list` and `review_comments_get`. The built-in and marketplace programs use the same manifest and source. With a verified installed package, the manager also accepts the native MCP names through the same caller checks and confirmation flow. The existing module switch follows the active installation. Disabling or uninstalling it removes the tools without cancelling an owner decision already in progress. The hub continues serving published URLs from stored snapshots until expiry or withdrawal.
 
 The extension prepares publishing requests from the action, switch, expiry and presence of each source. Page contents, file paths and state values stay with the manager. The manager checks the original caller and request, issues confirmation cards and settles admitted calls even if the extension stops. For review tools it checks the requested filters and sends only the requested review snapshot for formatting. It wraps the returned text as untrusted external data. The extension has no hub or database grant.
 
@@ -298,6 +298,8 @@ The extension prepares publishing requests from the action, switch, expiry and p
 `server/internal/assistant/webpublishadapt/snapshots.go` binds draft submission, status listing and unpublishing to the verified caller. Only an interactive owner Assistant conversation can unpublish through this tool. Submitting a draft does not grant permission to publish it.
 
 A review link (`/r/<token>`) opens a viewer, not a published HTML page. For each `/api/public/reviews/<token>` request, including asset reads, `server/internal/hub/publicshare` checks the stored token digest, revocation, expiry and any signed invitation. A reviewer cookie identifies the visitor; it does not replace the link or grant owner access. The viewer reads frozen Markdown and assets from Postgres, never the source conversation. Locking a review stops new comments, while revoking it denies reads too. A replacement snapshot gets its own link and does not redirect the old one.
+
+The page sends each comment with a random `client_id` and repeats it on every retry. The hub derives the comment's ID from the snapshot, the reviewer and that `client_id`, so a retry stores nothing and answers `200` with the stored comment, even when the review was locked in between. The same `client_id` with other contents is `409 client_id_reused`, locked or not. A hub from before the field refuses it with `400 invalid_request`; the page then sends that comment once more without it, so on such a hub a retry after a lost answer can still store a second comment. A comment without a `client_id` (a page loaded before the field existed) is always new.
 
 ### Caller identity and `source_path` defaults
 
@@ -388,7 +390,7 @@ Revoking a published page (`DELETE /api/v1/artifacts/{id}` for owners, `POST /ap
     "notified_credentials": 2
   }
   ```
-- **Owner notification**: following the Hub Admin share-revocation pattern (`notifyShareRevokedByAdmin` in `server/internal/hub/sharing_admin_assistant.go`), the center Hub sends a high-priority (`P0` alert) push and WebSocket/Web Push notification (`kind: "artifact_deleted_by_admin"`, `artifact_id`) exclusively to active credentials belonging to the page's owner (`OwnerSubjectActiveCredentials` on registered hubs; active interactive human device credentials on single-user hubs).
+- **Owner notification**: following the Hub Admin share-revocation pattern (`notifyShareRevokedByAdmin` in `server/internal/hub/publicshare/sharing_admin_assistant.go`), the center Hub sends a high-priority (`P0` alert) push and WebSocket/Web Push notification (`kind: "artifact_deleted_by_admin"`, `artifact_id`) exclusively to active credentials belonging to the page's owner (`OwnerSubjectActiveCredentials` on registered hubs; active interactive human device credentials on single-user hubs).
 
 ### Atomicity, uniform 404, GC, and audit guarantees
 

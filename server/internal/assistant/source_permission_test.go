@@ -20,6 +20,9 @@ type sourcePermissionExtension struct {
 // ConnectorTool: none of its tools is a connector's.
 func (e *sourcePermissionExtension) ConnectorTool(string) bool { return false }
 
+// ToolAccess: none of its tools is an extension's, so the boundary check reads them as the hub's own.
+func (e *sourcePermissionExtension) ToolAccess(string) (known, readOnly bool) { return false, false }
+
 func (e *sourcePermissionExtension) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
 	e.got = devicewire.SourcePermissionFrom(ctx)
 	return proto.TextResult("captured", false), true
@@ -54,12 +57,12 @@ func TestSourcePermissionNodeRequestBindsCallAndIgnoresToolArguments(t *testing.
 }
 
 type sourcePermissionHub struct {
-	Hub
+	Hub    Hub
 	mu     sync.Mutex
 	proofs []proto.SourcePermission
 }
 
-func (h *sourcePermissionHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *sourcePermissionHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == DeviceSessionSend {
 		h.mu.Lock()
 		h.proofs = append(h.proofs, devicewire.SourcePermissionFrom(ctx))
@@ -71,7 +74,7 @@ func (h *sourcePermissionHub) DeviceCall(ctx context.Context, p DeviceCall) (jso
 func TestSourcePermissionReportReachesLeaderAndRetryKeepsOriginalClass(t *testing.T) {
 	s, f := newQuietService(t)
 	h := &sourcePermissionHub{Hub: s.hub}
-	s.hub = h
+	s.hub = &hubOver{Hub: h.Hub, deviceCall: h.deviceCall}
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
 	sid := w.Agents[0].SessionID

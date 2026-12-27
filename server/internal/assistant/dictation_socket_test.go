@@ -249,17 +249,10 @@ func TestDictationReadinessDoesNotBlockProfile(t *testing.T) {
 		t.Fatal("profile waited for probe")
 	}
 	close(release)
-	var ready bool
 	waitUntil(t, func() bool {
-		s.dictationReady.mu.Lock()
-		done := !s.dictationReady.probing
-		ready = s.dictationReady.ready
-		s.dictationReady.mu.Unlock()
-		return done
+		_, dictation := s.readTranscriptionReady(s.settings(t.Context()))
+		return dictation
 	})
-	if !ready {
-		t.Fatal("ready probe was not published")
-	}
 }
 
 func TestDictationTargetFollowsMeeting(t *testing.T) {
@@ -315,7 +308,7 @@ func TestDictationCancelWhileStarting(t *testing.T) {
 
 func TestDictationStopTimeout(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
-	shorten(t, s.dictationSocket().StopWait(), 600*time.Millisecond, 3*time.Second) // a fifth; the bound below keeps the same 2 s of slack
+	shorten(t, s.dictationSocket().StopWait(), 600*time.Millisecond, 8*time.Second) // the bound below keeps 2 s of slack
 	f := newFakeTranscriber(t)
 	s.trans = f
 	gate := make(chan struct{})

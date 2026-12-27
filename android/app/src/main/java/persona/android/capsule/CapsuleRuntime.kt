@@ -90,15 +90,19 @@ class CapsuleRuntime @Inject constructor(
         mutablePresentation.value?.source?.fullScreen(false)
     }
     private var started = false
+    private var stopped = false
+    private var permissionWatcher: AppOpsManager? = null
     private val permissionChanged = AppOpsManager.OnOpChangedListener { _, packageName ->
         if (packageName == app.packageName) app.scope.launch(Dispatchers.Main.immediate) { refreshPermission() }
     }
     override fun setMode(mode: String) {
         val chosen = CapsuleMode.entries.single { it.key == mode }
         preferences.setMode(chosen)
-        if (chosen == CapsuleMode.Off) CapsuleNoticeMemory.clearPending(app)
-        Notify.requireCapsuleConnection(app, chosen != CapsuleMode.Off && CapsulePermission.granted(app), userAction = chosen != CapsuleMode.Off)
-        if (chosen != CapsuleMode.Off && !CapsulePermission.granted(app)) requestPermission()
+        val granted = CapsulePermission.granted(app)
+        val allowed = chosen.canRun(granted, PrivacySafePauseStore.isPaused(app))
+        if (!allowed) CapsuleNoticeMemory.clearPending(app)
+        Notify.requireCapsuleConnection(app, allowed, userAction = allowed)
+        if (chosen != CapsuleMode.Off && !granted) requestPermission()
     }
     override fun requestPermission() { app.startActivity(CapsulePermission.intent(app)) }
     override fun refreshPermission() {
@@ -107,22 +111,24 @@ class CapsuleRuntime @Inject constructor(
         if (!permission.value) CapsuleNoticeMemory.clearPending(app)
         Notify.requireCapsuleConnection(
             app,
-            preferences.mode.value != CapsuleMode.Off && permission.value && !PrivacySafePauseStore.isPaused(app),
+            preferences.mode.value.canRun(permission.value, PrivacySafePauseStore.isPaused(app)),
         )
         host?.refreshPermission()
     }
     fun start() {
-        if (started) return
+        if (started || stopped) return
         started = true
-        // Some systems switch the keeper off when the app updates itself; the update broadcast can come late or not
-        // at all, so starting checks too.
-        CapsuleKeeper.recover(app)
-        app.getSystemService(AppOpsManager::class.java).startWatchingMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
-            app.packageName, permissionChanged)
+        // Some systems switch Persona's accessibility services off when the app updates itself; the update broadcast
+        // can come late or not at all, so starting checks too. The remote-control legacy intent is migrated later when
+        // the pairing-scoped settings load; this pass covers the capsule and any recorded remote intent.
+        persona.android.accessibility.AccessibilityRecovery.recover(app)
+        val manager = app.getSystemService(AppOpsManager::class.java)
+        manager.startWatchingMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, app.packageName, permissionChanged)
+        permissionWatcher = manager
         if (preferences.mode.value == CapsuleMode.Off || !permission.value) CapsuleNoticeMemory.clearPending(app)
         Notify.requireCapsuleConnection(
             app,
-            preferences.mode.value != CapsuleMode.Off && permission.value && !PrivacySafePauseStore.isPaused(app),
+            preferences.mode.value.canRun(permission.value, PrivacySafePauseStore.isPaused(app)),
         )
         app.scope.launch(Dispatchers.Main.immediate) {
             combine(
@@ -131,7 +137,7 @@ class CapsuleRuntime @Inject constructor(
                 permission,
                 PrivacySafePauseStore.paused,
             ) { session, mode, granted, safePaused ->
-                session.takeIf { mode != CapsuleMode.Off && granted && !safePaused }
+                session.takeIf { mode.canRun(granted, safePaused) }
             }
                 .distinctUntilChanged().collectLatest { session ->
                 if (session == null) return@collectLatest
@@ -191,6 +197,21 @@ class CapsuleRuntime @Inject constructor(
             }
         }
     }
+
+    internal fun stop() {
+        if (stopped) return
+        stopped = true
+        val watcher = permissionWatcher
+        permissionWatcher = null
+        try {
+            watcher?.stopWatchingMode(permissionChanged)
+        } catch (_: IllegalArgumentException) {
+            // The watcher was already unregistered.
+        } finally {
+            preferences.close()
+        }
+    }
+
     private fun launchApp(uri: Uri) {
         mutableFullScreen.value = false
         mutablePresentation.value?.source?.fullScreen(false)

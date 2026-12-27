@@ -22,7 +22,7 @@ func (n *Node) resetAssistantPermissions(ctx context.Context, id string) (restar
 			delete(n.larkAllowed, key)
 		}
 	}
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if n.runtimeAssistant(id) {
 		// The runtime protocol has no operation that clears session permissions. Do not pretend
@@ -44,7 +44,7 @@ func (n *Node) resetAssistantPermissions(ctx context.Context, id string) (restar
 	_ = p.stdin.Close()
 	select {
 	case <-p.exited:
-		n.rememberTasks(id, nil)
+		n.clearTasks(id)
 		return false, nil
 	case <-ctx.Done():
 		return true, ctx.Err()

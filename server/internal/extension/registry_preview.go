@@ -70,9 +70,6 @@ type Preview struct {
 	migrating     bool
 }
 
-// MarketTrust is the market address and trusted public key pinned at preview time; it adds no protocol field.
-func (pv *Preview) MarketTrust() (string, string) { return pv.marketSpec, pv.marketKey }
-
 // WebBundleSnapshot returns the server-verified page from this preview, when present.
 func (pv *Preview) WebBundleSnapshot(pageID string) *WebBundleSnapshot { return pv.webBundles[pageID] }
 
@@ -159,18 +156,14 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 		}
 		renameFrom = upgrade
 	}
-	verifiedKey := ""
-	if IsOfficialMarket(mk.Spec.String()) {
-		if e.verifiedKey == "" || e.verifiedKey != Official.SigningKey || e.verifiedKey != mk.TrustedKey || e.verifiedEntry != entryFingerprint(e) {
+	spec, verifiedKey := mk.Spec.String(), e.verifiedKey
+	provenance := verifiedSigner(spec, verifiedKey, mk.TrustedKeys)
+	if !provenance.Valid() || provenance == OfficialSigned() && verifiedKey != mk.TrustedKey ||
+		verifiedKey != "" && e.verifiedEntry != entryFingerprint(e) {
+		if IsOfficialMarket(spec) {
 			return nil, i18n.Err("extension-market_security.signature")
 		}
-		verifiedKey = e.verifiedKey
-	} else if len(mk.TrustedKeys) > 0 {
-		// A private market with owner keys: the entry must come from a catalog one of them verified, unchanged since.
-		if e.verifiedKey == "" || !slices.Contains(mk.TrustedKeys, e.verifiedKey) || e.verifiedEntry != entryFingerprint(e) {
-			return nil, i18n.Err("extension-market_security.private_signature")
-		}
-		verifiedKey = e.verifiedKey
+		return nil, i18n.Err("extension-market_security.private_signature")
 	}
 	if err := e.EngineProblem(r.build); err != nil {
 		return nil, err
@@ -180,7 +173,7 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 		return nil, fmt.Errorf("%s 没有这台 Persona 服务器（%s）能用的包", e.Parsed.ID, Platform())
 	}
 	src := Source{Kind: "market", Path: marketID + "/" + e.Parsed.ID}
-	pv, err := r.previewIdentity(ctx, src, upgrade, renameFrom, IsOfficialMarket(mk.Spec.String()) && verifiedKey != "" && verifiedKey == Official.SigningKey, func(dir string) (string, error) {
+	pv, err := r.previewIdentity(ctx, src, upgrade, renameFrom, provenance == OfficialSigned(), func(dir string) (string, error) {
 		file, name, err := mk.Download(ctx, pkg, dir)
 		if err != nil {
 			return "", err
@@ -202,7 +195,7 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 		}
 		return nil, fmt.Errorf("下载的包（%s %s）的完整清单和市场索引（%s %s）不一致", m.ID, m.Version, e.Parsed.ID, e.Parsed.Version)
 	}
-	pv.Market, pv.marketSpec, pv.marketKey = marketID, mk.Spec.String(), TrustPin(mk.Spec.String(), mk.TrustedKey, mk.TrustedKeys)
+	pv.Market, pv.marketSpec, pv.marketKey = marketID, spec, TrustPin(spec, mk.TrustedKey, mk.TrustedKeys)
 	pv.verifiedMarketKey = verifiedKey
 	pv.RenameFrom, pv.replaces = renameFrom, e.Replaces
 	return pv, nil
@@ -216,8 +209,11 @@ func MorePermissions(cur *Extension, m *Manifest) bool {
 		len(NewTools(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
 		slices.ContainsFunc(m.Topics(), func(t string) bool { return !slices.Contains(was.Topics(), t) }) ||
 		slices.ContainsFunc(m.Surfaces(), func(t string) bool { return !slices.Contains(was.Surfaces(), t) }) ||
+		len(quickActionNames(m, was)) > 0 ||
 		len(newChannels(was, m)) > 0 || len(newSendsAsUser(was, m)) > 0 || len(newOutboundSenders(was, m)) > 0 || len(newRepositoryHosts(was, m)) > 0 ||
-		len(newWebShells(was, m)) > 0 || len(newAgentSkills(was, m)) > 0 ||
+		len(newDeploymentVerifierScopes(was, m)) > 0 ||
+		len(newLarkTokenKinds(was, m)) > 0 ||
+		len(expandedWebBundles(was, m)) > 0 || len(newWebShells(was, m)) > 0 || len(newAgentSkills(was, m)) > 0 ||
 		len(newMCPTools(was, m)) > 0 || len(newAgentMCPTools(was, m)) > 0 ||
 		len(newSchedules(was, m)) > 0 ||
 		slices.ContainsFunc(m.ContributesTo(), func(t string) bool { return !slices.Contains(was.ContributesTo(), t) })
@@ -305,7 +301,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		if len(m.WebBundleItems()) > 0 || len(m.WebSurfaces()) > 0 {
 			return nil, i18n.Err("extension-web.package_required")
 		}
-		if err := r.checkTriageRules(m, src, verifiedOfficial); err != nil {
+		if err := r.checkAdmission(m, src, verifiedOfficial); err != nil {
 			return nil, err
 		}
 	} else {
@@ -329,7 +325,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 			pv.webBundles, err = verifyWebPackage(ctx, m, root, r.platform)
 		}
 		if err == nil {
-			err = r.checkTriageRules(m, src, verifiedOfficial)
+			err = r.checkAdmission(m, src, verifiedOfficial)
 		}
 		if err != nil {
 			_ = os.RemoveAll(pv.staging)
@@ -562,7 +558,11 @@ func (r *Registry) conflictsCandidates(m *Manifest, candidates []*Manifest) erro
 	for point, ids := range m.Contributions() {
 		for _, id := range ids {
 			if who, ok := r.reserved[point][id]; ok {
-				errs = append(errs, fmt.Errorf("%s 里的 %q 已经是 %s 的", point, id, who))
+				// The host-managed implementation owner may carry the declaration for
+				// older managers; extmgr deduplicates it against the host offer.
+				if point != "mcp_tools" || !r.hostManagedTool(m.ID, id) {
+					errs = append(errs, fmt.Errorf("%s 里的 %q 已经是 %s 的", point, id, who))
+				}
 			}
 			// UI routes, contribution switches and page state already name the owning extension.
 			// Only IDs inside that manifest must be unique (checked by Manifest.Validate).
@@ -577,13 +577,27 @@ func (r *Registry) conflictsCandidates(m *Manifest, candidates []*Manifest) erro
 		}
 	}
 	errs = append(errs, claimClashes(m, owners)...)
+	held := repositoryHostsOf(r.extensions)
+	saved := func(id string) json.RawMessage { // an installed one keeps its settings through an upgrade
+		if p := r.extensions[id]; p != nil {
+			return p.Record.Config
+		}
+		return nil
+	}
+	for _, candidate := range candidates {
+		held[candidate.ID] = candidate.repositoryHostsWith(saved(candidate.ID))
+	}
+	if err := checkRepositoryHostClash(m, saved(m.ID), held); err != nil {
+		errs = append(errs, err)
+	}
 	errs = append(errs, r.mcpToolFamilyClashes(m)...)
 	return errors.Join(errs...)
 }
 
 // claimClashes are what m claims that only one installed extension may, and another of owners (installed manifests by
-// extension id) already does: a secret reference scheme (a reference names its provider by it) and a repository host
-// (an address on it goes to its provider). An extension that is off, has a problem or has the contribution switched off
+// extension id) already does: a secret reference scheme (a reference names its provider by it) and a deployment
+// scope. A repository host (an address on it goes to its provider) depends on settings too: checkRepositoryHostClash,
+// asked beside this. An extension that is off, has a problem or has the contribution switched off
 // keeps its claims. Preview, rollback and dev install ask through conflictsCandidates; validatePlan asks again when the
 // plan commits, so a claim made between the preview and the commit, or by another package of the plan, is refused too.
 func claimClashes(m *Manifest, owners map[string]*Manifest) []error {
@@ -596,10 +610,10 @@ func claimClashes(m *Manifest, owners map[string]*Manifest) []error {
 			}
 		}
 	}
-	for _, host := range m.RepositoryHosts() {
+	for _, scope := range m.DeploymentVerifierScopes() {
 		for _, otherID := range ids {
-			if other := owners[otherID]; otherID != m.ID && other != nil && slices.Contains(other.RepositoryHosts(), host) {
-				errs = append(errs, fmt.Errorf("repository_providers: the host %q is already extension %s's", host, otherID))
+			if other := owners[otherID]; otherID != m.ID && other != nil && slices.Contains(other.DeploymentVerifierScopes(), scope) {
+				errs = append(errs, fmt.Errorf("deployment_verifiers: scope %q is already extension %s's", formatDeploymentScope(scope), otherID))
 			}
 		}
 	}

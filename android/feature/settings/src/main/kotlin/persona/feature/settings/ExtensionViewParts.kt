@@ -172,7 +172,7 @@ internal fun ExtensionMarkdown(text: String, modifier: Modifier = Modifier, allo
                 dividerColor = palette.line, tableBackground = palette.surface, darkTheme = palette.dark),
             typography = markdownTypography(h1 = type.title, h2 = type.headline, h3 = type.bodyStrong, h4 = type.bodyStrong,
                 h5 = type.callout, h6 = type.caption, text = type.body, paragraph = type.body, code = type.code,
-                inlineCode = type.code, quote = type.callout.copy(color = palette.ink2), ordered = type.body, bullet = type.body,
+                inlineCode = type.markdownInlineCode(type.body), quote = type.callout.copy(color = palette.ink2), ordered = type.body, bullet = type.body,
                 list = type.body, table = type.body, alertTitle = type.bodyStrong,
                 textLink = TextLinkStyles(SpanStyle(color = palette.accent, textDecoration = TextDecoration.Underline))))
     }
@@ -230,8 +230,8 @@ internal class SearchSubmit(val label: String, val sending: Boolean, val send: (
 @Composable
 internal fun ExtensionMore(index: Int, section: ExtensionViewSection, state: ExtensionViewState, handle: ExtensionViewHandle) {
     val more = section.more ?: return
-    if (handle.nativeLocal == null) LaunchedEffect(section) { handle.more(index, section) }
-    else {
+    if (more.action.copy == null && handle.nativeLocal == null) LaunchedEffect(section) { handle.more(index, section) }
+    else if (more.action.copy == null && handle.nativeLocal != null) {
         // Content progress, not an unrelated replacement or remount, permits another automatic page.
         val marker = more to section.items.map { it.key }
         val seen = handle.nativeLocal.slot<Pair<persona.core.contracts.api.ExtensionViewMore, List<String?>>?>(handle.nodeKey, "more-seen") { null }
@@ -288,7 +288,9 @@ internal fun SidePane(sections: List<persona.core.contracts.api.ExtensionViewSec
         }
         if (open) sections.forEach { section ->
             // UI version 8: a side section's icon and link, which the bar's title leaves out
-            if (ExtensionColumns.head(section)) SectionHead(section, state, section.key?.let { handle.forNode?.invoke(it) } ?: handle)
+            val fold = rememberFold(section)
+            if (ExtensionColumns.head(section)) SectionHead(section, state, section.key?.let { handle.forNode?.invoke(it) } ?: handle, fold)
+            if (fold?.value == true) return@forEach
             state.visibleItems(section).filter { handle.nativeItem != null || ExtensionViewText.drawable(it) }.forEach { item ->
                 val itemHandle = handle.forNode?.invoke(item.key.orEmpty()) ?: handle
                 val content: @Composable () -> Unit = {

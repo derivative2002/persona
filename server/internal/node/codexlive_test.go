@@ -1,4 +1,4 @@
-//go:build codexlive
+//go:build codexlive && (!node_shard || node_codex)
 
 package node
 
@@ -123,8 +123,8 @@ type liveOptions struct {
 // liveCodexNode is a node on the isolated herdr that knows no app-server.
 func liveCodexNode(c *herdr.Client) *Node {
 	home, _ := os.UserHomeDir()
-	return &Node{home: home, hosts: herdrHosts(c), agents: map[string]host.Agent{}, paths: map[string]string{}, panes: map[string]string{},
-		files: map[string]*transcript.File{}, procs: map[string]*assistantProc{}, watches: map[string]*watch{},
+	return &Node{home: home, hosts: herdrHosts(c), agents: map[string]host.Agent{}, paths: map[string]string{},
+		files: map[string]*transcript.File{}, watches: map[string]*watch{},
 		state: &stateFile{Sessions: map[string]sessionState{}}}
 }
 

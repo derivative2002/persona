@@ -42,11 +42,35 @@ nonisolated enum HTMLCardRequest: Equatable, Sendable {
 }
 
 /// What a card may open (an `open` action, a page's `persona.open`): an https page, or one of the app's own places
-/// `persona://session|task|kb|file/<something>`. Nothing else: no http, no other app's scheme, no javascript:.
+/// `persona://session|task|kb|file|terminal|ext-terminal/<something>`. Nothing else: no http, no other app's scheme, no javascript:.
 nonisolated enum AssistantViewLink {
-    static let places: Set<String> = ["session", "task", "kb", "file"]
+    static let places: Set<String> = ["session", "task", "kb", "file", "terminal", "ext-terminal"]
+
+    /// Terminal destinations always require explicit owner confirmation before navigation.
+    static func requiresConfirmation(_ raw: String?) -> Bool {
+        guard let raw, allowed(raw), let comps = URLComponents(string: raw),
+              let host = comps.host?.lowercased() else { return false }
+        return host == "terminal" || host == "ext-terminal"
+    }
 
     static func allowed(_ url: URL) -> Bool { allowed(url.absoluteString) }
+
+    private static func validTerminalSegment(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 128, s != ".", s != ".." else { return false }
+        return !s.unicodeScalars.contains {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) ||
+            $0 == "/" || $0 == "\\" || $0 == "?" || $0 == "#"
+        }
+    }
+
+    private static func validExtensionID(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 32 else { return false }
+        for (i, ch) in s.utf8.enumerated() {
+            let ok = (ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 122) || (i > 0 && (ch == 45 || ch == 95))
+            if !ok { return false }
+        }
+        return true
+    }
 
     /// Inspect the original spelling before URL normalizes malformed percent escapes or control characters.
     static func allowed(_ raw: String) -> Bool {
@@ -80,6 +104,9 @@ nonisolated enum AssistantViewLink {
         case "session" where parts.count == 2,
              "task" where parts.count == 1,
              "kb" where !parts.isEmpty:
+            return (host, parts)
+        case "terminal" where parts.count == 1 && validTerminalSegment(parts[0]),
+             "ext-terminal" where parts.count == 2 && validExtensionID(parts[0]) && validTerminalSegment(parts[1]):
             return (host, parts)
         default:
             return nil
@@ -542,18 +569,17 @@ private struct HTMLCardSurface: ViewModifier {
 
 // MARK: - The sandbox
 
-/// Blocks every load but the page itself (`loadHTMLString` with no base URL is about:blank) and inline data: the
-/// page's fetch, XHR, images, fonts, frames from anywhere else never leave the device. One rule a scheme (content rule
-/// filters have no `|`).
-private let sandboxRules = "[" + (
-    [#"{"trigger":{"url-filter":".*"},"action":{"type":"block"}}"#] +
-    ["about", "data", "blob"].map { #"{"trigger":{"url-filter":"^\#($0):"},"action":{"type":"ignore-previous-rules"}}"# }
-).joined(separator: ",") + "]"
-
 private let sandboxDocumentPrefix = """
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 """
+
+/// The document a web view is given: the policy comes before anything of the page. `standards`: a doctype before the policy, as
+/// the web and Android have it, for a page that is a document of its own (a reply's, #41217). Without one WebKit lays the page
+/// out in quirks mode, where its body is as tall as its window; the assistant's cards are written and measured that way.
+func sandboxDocument(_ html: String, standards: Bool) -> String {
+    (standards ? "<!doctype html>\n" : "") + sandboxDocumentPrefix + html
+}
 
 /// The only script the app adds: frozen `window.persona` (`reply`, `open`, `host` v1.1, SEP-1865 JSON-RPC 2.0 shim),
 /// semantic `--p-*` CSS variables, debounced `ResizeObserver`, and compact zero-dependency `__personaApplyMorph`.
@@ -649,7 +675,9 @@ func assistantHTMLBridgeScript(
     const b = document.body;
     const d = document.documentElement;
     if (!b || !d) return;
-    const rectH = Math.ceil(b.getBoundingClientRect().height || 0);
+    // In standards mode the root is as tall as what it holds, the body's margins included; in quirks mode it fills the window.
+    const box = document.compatMode === "CSS1Compat" ? d : b;
+    const rectH = Math.ceil(box.getBoundingClientRect().height || 0);
     const contentH = rectH > 0 ? rectH : Math.max(b.scrollHeight || 0, b.offsetHeight || 0);
     const bounded = Math.min(Math.max(0, Math.round(contentH)), 100000);
     if (bounded > 0 && Math.abs(bounded - lastHeight) >= 2) {
@@ -737,6 +765,8 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     var onResize: (CGFloat) -> Void = { _ in }
     var onDisplayMode: (AssistantCardDisplayMode) -> Void = { _ in }
     var onUnavailable: () -> Void = {}
+    /// The page is in its web view and runs from now on; that view's process can take seconds to start.
+    var onStart: () -> Void = {}
     /// The page was put in: from now on every main-frame navigation is cancelled.
     private var started = false
     private var loaded: String?
@@ -760,30 +790,12 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
 
     static let handler = "persona"
 
-    /// The rules compiled once for the app's life (a few ms; the store keeps them).
-    private static var rules: WKContentRuleList?
-
     static func compiledRules() async throws -> WKContentRuleList {
-        if let rules { return rules }
-        guard let compiled = try await WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "persona-html-card-sandbox", encodedContentRuleList: sandboxRules) else {
-            throw CocoaError(.featureUnsupported)
-        }
-        rules = compiled
-        return compiled
+        try await OfflineHTMLSandbox.card.rules()
     }
 
     static func makeWebView(_ coordinator: SandboxedHTMLCoordinator) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        config.preferences.isFraudulentWebsiteWarningEnabled = false // no lookup leaves the device
-        config.mediaTypesRequiringUserActionForPlayback = .all
-        config.dataDetectorTypes = []
-        config.allowsPictureInPictureMediaPlayback = false
-        config.allowsAirPlayForMediaPlayback = false
-        config.allowsInlineMediaPlayback = true
+        let config = OfflineHTMLSandbox.configuration()
         let content = config.userContentController
         // A weak hop: the controller keeps its handler alive, which would keep the coordinator (and its closures).
         content.add(WeakScriptHandler(coordinator), name: handler)
@@ -809,7 +821,8 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
         in web: WKWebView,
         themeTokens: HTMLThemeTokens? = nil,
         displayMode: AssistantCardDisplayMode = .inline,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        standards: Bool = false
     ) {
         boundWebView = web
         let resolvedTokens = themeTokens ?? lastSyncedTokens ?? HTMLThemeTokens.resolve(style: .current, dark: false)
@@ -866,7 +879,7 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
             self.instance = instance
             let script = assistantHTMLBridgeScript(instance: instance, themeTokens: resolvedTokens)
             controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            navigation = web.loadHTMLString(sandboxDocumentPrefix + initialBody, baseURL: nil)
+            navigation = web.loadHTMLString(sandboxDocument(initialBody, standards: standards), baseURL: nil)
         }
     }
 
@@ -936,6 +949,7 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard let navigation, navigation === self.navigation else { return }
         acceptsMessages = true
+        onStart()
     }
 
     // MARK: Navigation: the page itself, nothing else
@@ -1043,22 +1057,26 @@ struct SandboxedHTMLView: UIViewRepresentable {
     var themeTokens: HTMLThemeTokens? = nil
     var displayMode: AssistantCardDisplayMode = .inline
     var isStreaming: Bool = false
+    /// The page is a document of its own (`sandboxDocument`).
+    var standards = false
     var onRequest: (HTMLCardRequest) -> Void
     var onResize: (CGFloat) -> Void = { _ in }
     var onDisplayMode: (AssistantCardDisplayMode) -> Void = { _ in }
     var onUnavailable: () -> Void = {}
+    var onStart: () -> Void = {}
 
     func makeCoordinator() -> SandboxedHTMLCoordinator {
         let coordinator = SandboxedHTMLCoordinator(onRequest: onRequest)
         coordinator.onResize = onResize
         coordinator.onDisplayMode = onDisplayMode
         coordinator.onUnavailable = onUnavailable
+        coordinator.onStart = onStart
         return coordinator
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let web = SandboxedHTMLCoordinator.makeWebView(context.coordinator)
-        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming)
+        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming, standards: standards)
         return web
     }
 
@@ -1067,7 +1085,8 @@ struct SandboxedHTMLView: UIViewRepresentable {
         context.coordinator.onResize = onResize
         context.coordinator.onDisplayMode = onDisplayMode
         context.coordinator.onUnavailable = onUnavailable
-        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming)
+        context.coordinator.onStart = onStart
+        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming, standards: standards)
     }
 
     static func dismantleUIView(_ web: WKWebView, coordinator: SandboxedHTMLCoordinator) {

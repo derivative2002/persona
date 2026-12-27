@@ -136,6 +136,8 @@ internal fun AgentsScreen(
     groups: List<persona.core.contracts.api.HubGroupInfo> = emptyList(),
     /** The hub lists terminal panes (feature terminal_panes): the menu offers "Terminal" under "Machines", as the web's sidebar does. */
     terminalPanes: Boolean = false,
+    /** The hub offers each computer's personal Terminal home space (`pane_home_space`). */
+    homeTerminal: Boolean = false,
     /** A notification's card to open once it is listed (#4808). */
     cardRequests: CardOpenRequests = AgentsCardOpen,
     sidebar: AgentsSidebarLayout? = null,
@@ -167,9 +169,11 @@ internal fun AgentsScreen(
     // The pill counts what the Needs You section of a page would draw, from the requests the screen shows for that page.
     val feed = rememberAgentsFeed(latestPage, { p ->
         agentsFeedNeedsYou(p, shownRequests(everyRequest, group, assistant, p.sessions, p.hiddenSessions)) { key -> model.operationState.value.sessions[key]?.closed == true }
-    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, PersonaTheme.style,
+    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, latestPage.botsShown, latestPage.bots?.folded == true, PersonaTheme.style,
         window.screenWidthDp, window.screenHeightDp), listState, onProgrammaticScroll = listTapMotion::onProgrammaticScroll)
     val page = feed.page
+    val (agentConsole, consoleSegmentState) = rememberAgentConsoleSegment(model)
+    var consoleSegment by consoleSegmentState
     LaunchedEffect(model, assistant) { model.show(assistant) }
     // The shell keeps the picked computer for the next launch: it follows the filter however that changes (a chip, or
     // let go by a switch of assistant or hub group).
@@ -198,6 +202,7 @@ internal fun AgentsScreen(
     val orcaRows by model.orcaWorkspaces.collectAsStateWithLifecycle()
     val worktrees = rememberOrcaWorktreeActions(LocalAgentCreationService.current, page.machines, orcaRows, model::refreshWorkspaceCatalog)
     val archives = model.archives
+    val archivedSearchHits by model.archivedSearchHits.collectAsStateWithLifecycle()
     val archiveState by (archives?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(AgentArchiveSnapshot()) }).collectAsStateWithLifecycle()
     val showArchivesState = rememberSaveable { mutableStateOf(false) }
     var showArchives by showArchivesState
@@ -219,6 +224,11 @@ internal fun AgentsScreen(
     // A fallback for when no app feedback is provided (previews, tests): the page's own toast, as the root's.
     val toast = persona.core.designsystem.rememberToastState()
     val feedback = persona.core.designsystem.LocalAppFeedback.current
+    val closeSpace = rememberCloseSpaceActions(model.operationsApi, page.sessions, onRefresh = model::refresh,
+        onRestored = model::revealRestoredAgents, toast = toast)
+    LaunchedEffect(closeSpace, page.machines) {
+        page.machines.forEach { closeSpace?.ensureAccess(it.id) }
+    }
     // The GitHub star prompts (#5761): the pill under the first-run empty state, the card in the notice slot. None
     // without the app's store (previews, tests).
     val starPrompt = LocalStarPrompt.current
@@ -227,7 +237,7 @@ internal fun AgentsScreen(
     var menu by overlays.menu
     val searchVisibleState = rememberSaveable { mutableStateOf(false) }
     var searchVisible by searchVisibleState
-    val directory = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentsDirectory)
+    val directory = rememberDirectoryPlacement(model, page.includeHidden, sidebar != null)
     val worktreePlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentWorktree)
     val homeChrome = sidebar != null || LocalHomeChrome.current != null
     val isGlass = PersonaTheme.style == AppStyle.Glass
@@ -250,9 +260,11 @@ internal fun AgentsScreen(
     var requestDetail by requestDetailState
     val nowState = remember(clock) { mutableStateOf(clock.instant()) }
     val now by nowState
+    SideEffect { model.setBotsShown(directory.pinned(DirectoryBots)) }
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
-        archives, archiveState, showArchives, notice, clock)
+        archives, archiveState, showArchives, notice, clock, botsShown = directory.pinned(DirectoryBots))
+    val bots = page.bots?.takeIf { directory.pinned(DirectoryBots) }?.takeIf { page.botsShown }
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
     val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {
@@ -261,14 +273,16 @@ internal fun AgentsScreen(
     }
     // Needs You: one row per waiting session, its cards under it (#4338 A1). The section's header, the summary and the
     // Needs You filter count these rows, as iOS's and the tab's badge do; the section shows them under All and Needs You.
-    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, operations.sessions) {
+    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, page.settings.allCoveredBotHomes, operations.sessions) {
         agentNeedsYouRows(pending, page.sessions.map { it.listSession(page.preferences).session },
             page.settings.copy(quick = AgentQuickFilter.All, query = "")) { operations.sessions[it]?.closed == true }
     }
     val sidebarWaiting = sidebar?.waiting?.let { waiting ->
-        remember(waiting, page.settings.machineFilter, group, operations.sessions) {
+        remember(waiting, page.settings.machineFilter, page.settings.allCoveredBotHomes, page.sessions, group, operations.sessions) {
+            val covered = page.sessions.filter { it.isCoveredBotHome(page.settings.allCoveredBotHomes) }.mapTo(HashSet(), Session::key)
             waiting.filter {
                 operations.sessions[it.key]?.closed != true &&
+                    it.key !in covered &&
                     (page.settings.machineFilter.isEmpty() || page.settings.machineFilter == it.key.machineId) &&
                     (group == null || group.admits(it.key.machineId))
             }
@@ -319,7 +333,9 @@ internal fun AgentsScreen(
     LaunchedEffect(model) { model.haptics.collect { haptics(it) } }
     val connectionDetails = persona.core.designsystem.rememberConnectionDetails(connection, ::connectionSettings, onRetry = model::refresh)
     fun openRow(row: AgentSession) {
-        if (!row.session.isLive) {
+        if (row.session.isArchivedAgent) {
+            open(row.session.key)
+        } else if (!row.session.isLive) {
             historyMachine = row.session.machineId
             historySession = row.session.sessionId
         } else {
@@ -358,30 +374,27 @@ internal fun AgentsScreen(
     // The list rows and the space page share one session menu and one space menu; [nested] rows sit under "Subtasks (N)".
     val resources = agentResources()
     val rowPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
+    val shareController = rememberAgentRowShareController { msg ->
+        if (feedback?.notice(msg, FeedbackStyle.Error) != true) toast.show(FeedbackNotice(msg, style = FeedbackStyle.Error))
+    }
     val rowMenu: @Composable (AgentSession, Boolean) -> List<JAction> = { row, nested ->
         val archiveAction = if (rowPlacement.shown(AgentArchive) && archives?.api?.supports(row.session.key) == true && row.session.canArchiveAgent &&
             everyRequest.none { it.sessionKey == row.session.key }) JAction(stringResource(R.string.agents_action_archive),
                 icon = PhIcons.Archive, enabled = archiveState.busy == null && !archiveState.loading && !operations.busy) { archiveTarget = row.session } else null
-        val forkOnline = groups.stateFor(row.session.machineId, connection) == ConnectionState.Online &&
-            page.machines.firstOrNull { it.id == row.session.machineId }?.online != false
+        val hubOnlineForRow = groups.stateFor(row.session.machineId, connection) == ConnectionState.Online
+        val forkOnline = hubOnlineForRow && page.machines.firstOrNull { it.id == row.session.machineId }?.online != false
+        val shareAction = shareController.actionFor(row.session)
         val takeoverActions = if (takeoverClient != null && !row.session.archived) {
             codexTakeoverMenuActions(row.session, takeoverCoordinator, enabled = !operations.busy && forkOnline)
         } else emptyList()
         val forkAction: (() -> Unit)? = if (row.session.canFork && !row.session.archived && model.hasOperations) ({
             model.fork(row.session) { forked -> open(forked) }
         }) else null
-        if (!row.session.isLive) buildList {
-            add(JAction(stringResource(R.string.agents_action_open_read_only), onClick = { openRow(row) }))
-            addAll(takeoverActions)
-            forkAction?.let {
-                add(JAction(stringResource(persona.feature.chat.R.string.chat_menu_fork), PersonaIcons.forkChat,
-                    enabled = !operations.busy && forkOnline, onClick = it))
-            }
-            archiveAction?.let(::add)
-            if (rowPlacement.shown(AgentDelete) && row.session.canDelete) add(JAction(stringResource(R.string.agents_action_delete_chat), destructive = true, enabled = !operations.busy) {
-                operationDialog = AgentOperationDialog.Delete(row.session)
-            })
-        }
+        if (!row.session.isLive) agentStoppedSessionMenuItems(
+            row, shareAction, hubOnlineForRow, forkOnline, operations.busy, takeoverActions, forkAction,
+            archiveAction, rowPlacement.shown(AgentDelete), onOpen = { openRow(row) },
+            onDelete = { operationDialog = AgentOperationDialog.Delete(row.session) },
+        )
         else AgentSessionMenuItems(row, row.id in page.preferences.pins.sessions, page.preferences.mutes.mutes(row), operations.busy,
             onOpen = { openRow(row) }, onPin = { model.pin(row) }, onMute = { model.mute(row) },
             onRead = { model.markRead(listOf(row)) }, onRename = { operationDialog = AgentOperationDialog.Rename(row.session) },
@@ -393,6 +406,8 @@ internal fun AgentsScreen(
             onClose = { operationDialog = AgentOperationDialog.Close(row.session) },
             // A Codex app-server thread the phone may join live (iOS "Join live").
             onAttach = if (row.session.canAttach) ({ model.attach(row.session) }) else null,
+            onShare = shareAction,
+            shareOnline = hubOnlineForRow,
             onFork = forkAction,
             forkOnline = forkOnline,
             takeoverActions = takeoverActions,
@@ -402,32 +417,16 @@ internal fun AgentsScreen(
             onDelete = { operationDialog = AgentOperationDialog.Delete(row.session) }, nested = nested, archive = archiveAction)
     }
     // In the list the space menu also opens the space page; the space page itself puts it in its bar.
-    val spaceMenu: @Composable (AgentSpace, Boolean) -> Unit = { space, inList ->
-        val terminal = space.terminalSession
-        val session = terminal ?: space.members.first().session.copy(spaceName = space.name)
-        // Mark all as read: the finished ones nobody has seen, Just finished ones too (#9786)
-        val markAll = markAllSeenBatch(space.members)
-        // A whole project on a to-do (#1616, iOS SpaceTodoMenu): only a herdr space the hub can name, on a hub that knows projects.
-        val todoSpace = terminal?.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
-        val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
-        // An Orca space is its worktree: New worktree… from it, as the web's space menu (#17054).
-        val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session }.filter { it.projectGroupId() != null })?.let { w.newWorktreeAction(it) } }
-        AgentSpaceMenu(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
-            operations.busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
-            onRename = { operationDialog = AgentOperationDialog.RenameSpace(session) },
-            onMarkRead = markAll.takeIf { it.unread.isNotEmpty() }?.let { batch -> { confirmRead = batch } },
-            onOpen = if (inList && terminal != null) ({ navigator.navigate(SpaceRoute(space.id, space.name)) }) else null, compact = inList,
-            todo = todoSpace?.let { name ->
-                SpaceTodoActions(linked != null, onLink = { pickingTodoForSpace = session.machineId to name },
-                    onUnlink = linked?.let { todo -> { model.unlinkSpace(todo.id, session.machineId, name) } })
-            }, extra = listOfNotNull(worktreeAction))
-    }
+    val spaceActions = rememberAgentsSpaceActions(page, todos, model, navigator, worktrees, closeSpace, operations.busy,
+        onConfirmRead = { confirmRead = it }, onOperationDialog = { operationDialog = it },
+        onPickTodoSpace = { pickingTodoForSpace = it })
     val repositoryMenus = AgentsRepositoryMenus(
         page = page,
         todos = todos,
         model = model,
         navigator = navigator,
         worktrees = worktrees,
+        closeSpace = closeSpace,
         busy = operations.busy,
         onConfirmRead = { confirmRead = it },
         onOperationDialog = { operationDialog = it },
@@ -443,11 +442,12 @@ internal fun AgentsScreen(
     // By project and By Machine fold opened idle agents again with "Hide N Idle" across every style (#4338 A8 / #9319).
     val hideIdle = page.preferences.grouping == AgentGrouping.Machine ||
         page.preferences.grouping == AgentGrouping.MachineSpace
-    val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle) {
+    val underBots = sidebar != null && bots != null
+    val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle, underBots) {
         agentTreeEntries(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks,
             showAll = page.settings.expandedAll.takeIf {
                 page.settings.query.isEmpty() && page.settings.quick == AgentQuickFilter.All && !page.pagination.paged
-            }, idleRepos = repoTree, hideIdle = hideIdle)
+            }, idleRepos = repoTree, hideIdle = hideIdle, follows = underBots)
     }
     // The motion follows this screen's model. A second model (the shot loop, or a new key) must not
     // leave the flag on the previous one: that list then folds with nothing armed.
@@ -485,13 +485,15 @@ internal fun AgentsScreen(
     val showHost = AgentsShowHost(page)
     val spacesById = page.spacesById
     val detail = LocalDetailKey.current
-    val selectedEntry = if (sidebar == null || detail == null) null else remember(tree, detail) {
+    val litBot = bots?.lights(detail) == true
+    val treeSelection = if (detail == null || litBot) null else remember(tree, detail) {
         tree.firstOrNull { entry -> when (entry) {
             is TreeRowEntry -> isSessionSelected(detail, entry.row.session.key)
             is TreeTabEntry -> entry.folded && entry.tab.members.any { isSessionSelected(detail, it.session.key) }
             else -> false
         } }?.key
     }
+    val selectedEntry = treeSelection.takeIf { sidebar != null }
     val repoSlots = AgentRepoSlots(tree, repoTree)
 
     val working = page.list.counts[AgentQuickFilter.Working] ?: 0
@@ -515,6 +517,9 @@ internal fun AgentsScreen(
     val listContent: LazyListScope.() -> Unit = {
         val tapScope = ListTapLazyScope(this, listTapMotion, listState, page.tapEpoch)
         with(tapScope) {
+            if (agentConsole && sidebar == null) item("agent-console-mode") {
+                AgentConsoleModeBar(consoleSegment) { consoleSegment = it }
+            }
             if (sidebar == null && directory.shown(DirectorySearch)) item("search") {
                 val settings by model.listSettings.collectAsStateWithLifecycle()
                 androidx.compose.animation.AnimatedVisibility(directory.pinned(DirectorySearch) || !homeChrome || searchVisible || settings.query.isNotBlank()) {
@@ -634,6 +639,7 @@ internal fun AgentsScreen(
                                     onOpen = { requestDetail = entry.request },
                                     onAnswer = model::answer,
                                     approvable = entry.owner?.canAnswerInteraction(entry.request) ?: true,
+                                    onInterrupt = model::interruptQueuedAnswer,
                                 )
                             }
                         }
@@ -659,7 +665,8 @@ internal fun AgentsScreen(
                         } else items(row.cards, key = { "request:${it.id}" }) { request ->
                             RequestCard(request, names[request.machineId], metadata, now, reachable(request),
                                 delivery[request.id], { requestDetail = request }, model::answer,
-                                space = owner?.spaceName?.takeIf { it.isNotBlank() }, approvable = owner?.canAnswerInteraction(request) ?: true)
+                                space = owner?.spaceName?.takeIf { it.isNotBlank() }, approvable = owner?.canAnswerInteraction(request) ?: true,
+                                onInterrupt = model::interruptQueuedAnswer)
                         }
                     }
                 }
@@ -685,6 +692,10 @@ internal fun AgentsScreen(
                     value = pluralStringResource(R.plurals.agents_mark_all_read_count, markAll.unread.size, markAll.unread.size),
                     chevron = false, onClick = { confirmRead = markAll })
             }
+            if (closeSpace?.pendingUndo != null) item("close-space-undo") { CloseSpaceUndoBanner(closeSpace, Modifier.padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.xs)) }
+            agentsBotsItems(bots, now, detail.takeIf { litBot || treeSelection == null }, model::foldBots) { bot ->
+                model.openBot(bot, names[bot.machineId])?.let { navigator.navigate(ChatRoute(it.machineId, it.sessionId, kind = ConversationKind.Agent)) }
+            }
             if (firstPageIncomplete) item("initial-state") {
                 if (page.pagination.failed) JNotice(
                     text = stringResource(persona.core.designsystem.R.string.designsystem_load_failed),
@@ -696,36 +707,17 @@ internal fun AgentsScreen(
             // No session yet with a computer to start one on: the empty state's New session (and the star pill under it).
             val firstRun = page.allCount == 0 && page.settings.query.isEmpty() &&
                 !(page.machines.isEmpty() && page.settings.machineFilter.isEmpty())
-            if (page.loaded && page.list.groups.isEmpty()) item("empty") {
-                // Three cases, as iOS: a search with no result (no New session, which read as if the agents were gone), no
-                // sessions at all, and a quick filter with nothing left (Show all).
-                when {
-                    // An offline assistant with nothing the hub still keeps of it (no agent, no computer): out of reach, not a first run;
-                    // with a computer online it can start a session now.
-                    assistant.offline != null && page.allCount == 0 && page.settings.query.isEmpty() &&
-                        page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JAssistantOffline(assistant)
-                    page.allCount == 0 && page.settings.query.isNotEmpty() -> JEmptyState(
-                        stringResource(R.string.agents_empty_search_title, page.settings.query),
-                        stringResource(R.string.agents_empty_search_hint), icon = PhIcons.MagnifyingGlass)
-                    // No computer at all: no session can start anywhere, so the step is adding one (docs/assistant/onboarding.md 4.5).
-                    page.allCount == 0 && page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JEmptyState(
-                        stringResource(R.string.agents_empty_no_computer_title), stringResource(R.string.agents_empty_no_computer_hint),
-                        icon = PhIcons.Desktop,
-                        action = { JButton(stringResource(ReadinessActionId.AddComputer.label), { navigator.navigate(persona.core.navigation.AddComputerRoute()) }) })
-                    firstRun -> JEmptyState(
-                        stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_first_title else R.string.agents_empty_machine_title),
-                        stringResource(R.string.agents_empty_first_hint), icon = PhIcons.Robot,
-                        action = if (directory.pinned(DirectoryNew)) ({ JButton(stringResource(R.string.agents_action_new_session), { newSession() }) }) else null)
-                    else -> JEmptyState(
-                        stringResource(R.string.agents_empty_filter_title, page.settings.quick.label),
-                        stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_filter_hint else R.string.agents_empty_filter_machine_hint),
-                        icon = PhIcons.CheckCircle,
-                        action = { JButton(stringResource(R.string.agents_empty_show_all), { model.filter(AgentQuickFilter.All) }, kind = JButtonKind.Secondary) })
-                }
+            val showArchivedSearch = sidebar == null && page.settings.query.isNotBlank() && archivedSearchHits.isNotEmpty()
+            if (page.loaded && page.list.groups.isEmpty() && !showArchivedSearch && (bots == null || !page.botsAnswer)) item("empty") {
+                AgentsEmptyStateContent(agentConsole, consoleSegment, assistant, page, firstRun, directory.pinned(DirectoryNew),
+                    onAddComputer = { navigator.navigate(persona.core.navigation.AddComputerRoute()) },
+                    onNewSession = { newSession() },
+                    onShowAll = { model.filter(AgentQuickFilter.All) })
             }
             if (starPrompt != null && starState != null && page.loaded && page.list.groups.isEmpty() && firstRun && showsStarPill(starState)) {
                 item("star-pill") { StarPill(onStar = { starPrompt.star(context) }, onHide = starPrompt::hidePill) }
             }
+            agentsDirectoryBarItem(sidebar != null, page, directory, model::toggleIncludeHidden)
             if (page.pagination.hasPrevious) item("sessions-previous", contentType = "pagination") {
                 JTextButton(stringResource(R.string.agents_page_previous), model::loadPrevious)
             }
@@ -750,6 +742,9 @@ internal fun AgentsScreen(
                     }
                     is TreeGroupEntry -> item(entry.key, contentType = if (entry.space) "space" else "section") {
                         val group = entry.group
+                        if (entry.startsProjectGroup) JSectionHeader(
+                            group.workspaceProject?.group?.name ?: stringResource(R.string.agents_other_projects),
+                        )
                         LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick, page.settings.grouping, group.projectCountGroupId) {
                             model.countGroup(group)
                         }
@@ -782,44 +777,37 @@ internal fun AgentsScreen(
                         } else if (slot != null && group.repo != null) {
                             val line = group.worktree
                             // An Orca worktree's long press is its actions (#17054, the web's worktree menu).
-                            val worktree = worktrees?.let { w -> w.targetOf(group.rows.map { it.session })?.let { w to it } }
-                            var sheet by remember { mutableStateOf(false) }
+                            val worktree = worktrees?.let { w -> w.targetOf(group)?.let { w to it } }
+                            var sheet by remember(worktree?.second?.key) { mutableStateOf(false) }
                             val hasWorktreeActions = worktree?.let { (owner, target) -> owner.offersMenu(target, worktreePlacement) } == true
                             if (sheet && hasWorktreeActions && worktree != null) JActionSheet(worktree.first.menuActions(worktree.second),
                                 { sheet = false }, title = groupTitle, note = worktree.first.note(worktree.second))
                             AgentWorktreeLine(groupTitle, main = group.repo == RepoLevel.MainCheckout, folded = group.folded,
                                 onToggle = { model.fold(group) }, modifier = Modifier.repoCard(slot.first, slot.last), level = slot.level,
-                                branch = line?.branch, detached = line?.detached == true, tally = line?.tally?.let { tally ->
-                                    when (tally) {
-                                        WorktreeTally.Idle -> stringResource(persona.core.designsystem.R.string.designsystem_worktree_idle)
-                                        is WorktreeTally.Agents -> pluralStringResource(persona.core.designsystem.R.plurals.designsystem_tab_agents, tally.count, tally.count)
-                                    }
-                                }, quiet = entry.quiet, offline = line?.offline == true, pinned = line?.pinned == true,
-                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null, actionsLabel = stringResource(R.string.agents_worktree_actions))
-                        } else if (entry.space) AgentSpaceHeader(groupTitle, group.folded, { model.fold(group) }, depth = entry.depth, first = entry.first,
-                            quiet = entry.quiet, sessions = group.sectionCount, counts = group.headingCounts,
-                            waiting = group.waitingInBackground, flags = buildList {
-                                if (group.worktree?.pinned == true) add(RowFlag(stringResource(R.string.agents_row_pinned), PersonaIcons.pinned))
-                                if (group.repo == RepoLevel.Repository && group.worktree?.main == true) {
-                                    add(RowFlag(stringResource(persona.core.designsystem.R.string.designsystem_worktree_primary), PhIcons.House))
-                                }
-                                if (group.repo == RepoLevel.Repository && group.worktree?.offline == true) {
-                                    add(RowFlag(stringResource(persona.core.designsystem.R.string.designsystem_worktree_offline), PersonaIcons.offline))
-                                }
-                                if (space != null && space.preferenceKey in page.preferences.pins.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_pinned), PhIcons.PushPin))
-                                if (space != null && space.preferenceKey in page.preferences.mutes.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_muted), PhIcons.Prohibit))
-                                // iOS TodoSpaceTag: the project is on a to-do.
-                                space?.terminalSession?.let { s -> s.todoSpaceName?.let { name -> todos.forSpace(s.machineId, name) } }
-                                    ?.let { todo -> add(RowFlag(stringResource(R.string.agents_flag_space_todo, todo.title), PhIcons.ListChecks)) }
-                            }, menu = {
-                                DirectoryGroupControls(group, groupTitle, project, directory, repositoryMenus.actions,
-                                    canCreate = creationModel != null && connection == ConnectionState.Online &&
-                                        page.machines.any { it.id == project?.machineId && it.online },
-                                    onCreate = { newSession(project = it) })
-                                if (group.repo != null && worktrees != null) WorktreeHeadingMenu(worktrees, group, groupTitle, worktreePlacement)
-                                if (space != null) spaceMenu(space, true)
-                            }, icon = group.repo?.icon, kind = group.repo?.kind ?: stringResource(R.string.agents_kind_space),
-                            qualifier = group.projectFolder?.qualifier)
+                                branch = line?.branch, detached = line?.detached == true, tally = line?.tally?.label(),
+                                quiet = entry.quiet, offline = line?.offline == true, pinned = line?.pinned == true,
+                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null,
+                                empty = line?.emptyWorkspace != null, actionsLabel = stringResource(R.string.agents_worktree_actions))
+                        } else if (entry.space) {
+                            AgentsSpaceGroupHeader(
+                                entry = entry,
+                                group = group,
+                                groupTitle = if (space?.isHomeSpace == true) stringResource(R.string.agents_my_terminals) else groupTitle,
+                                space = space,
+                                project = project,
+                                page = page,
+                                todos = todos,
+                                directory = directory,
+                                repositoryMenus = repositoryMenus,
+                                worktrees = worktrees,
+                                worktreePlacement = worktreePlacement,
+                                spaceActions = spaceActions,
+                                canCreate = creationModel != null && connection == ConnectionState.Online &&
+                                    page.machines.any { it.id == project?.machineId && it.online },
+                                onToggle = { model.fold(group) },
+                                onCreate = { newSession(project = it) },
+                            )
+                        }
                         else if (group.id.startsWith("todo/") && group.id != TodoNoneGroup && group.id != TodoManualGroup) {
                             // "By to-do" as iOS (#4338 A5): the to-do's title, its agents' count in the to-do's state, and
                             // the arrow to the to-do.
@@ -897,20 +885,20 @@ internal fun AgentsScreen(
                         val sideUnread = unreadSideSummary(row.session, visibleSessionsByKey[row.session.key], visibleSessions)
                         // In a repository's card the rows sit under their line at its level, without rules between them (iOS).
                         Box(if (slot != null) Modifier.repoCard(slot.first, slot.last) else Modifier) {
-                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             SlotRow(row, names[row.session.machineId], infoWithDelivery, now, page.preferences.compact,
                                 row.id in page.preferences.pins.sessions, page.preferences.mutes.mutes(row),
                                 depth = slot?.level ?: entry.depth, position = if (slot != null) GroupPosition(true, entry.last) else GroupPosition(entry.first, entry.last),
-                                located = entry.located,
+                                located = entry.located || page.preferences.grouping == AgentGrouping.Recent,
                                 onOpen = { openRow(row) }, menuItems = { rowMenu(row, entry.nested) },
                                 onClose = closeSwipe(row, operations.busy) { operationDialog = AgentOperationDialog.Close(row.session) },
                                 launcher = entry.launcher, branch = entry.branch, hideState = entry.inStateSection,
                                 requestCount = cardCounts[row.session.key] ?: 0, card = requestCards[row.session.key],
-                                mixesComputers = mixesComputers, showHost = showHost, style = page.preferences.rowStyle,
+                                mixesComputers = mixesComputers || page.preferences.grouping == AgentGrouping.Recent, showHost = showHost, style = page.preferences.rowStyle,
                                 preferHerdrTabName = page.preferences.prefersHerdrTabName(row.session),
                                 heldChildren = heldChildrenByParent[row.session.key].orEmpty(),
                                 onOpenSubagents = { openRowSubagents(row) },
-                                sideUnread = sideUnread, onOpenSide = { side -> model.opened(row); open(side) })
+                                sideUnread = sideUnread, onOpenSide = { side -> model.opened(row); open(side) }, directDirectory = page.preferences.grouping == AgentGrouping.Recent)
                             }
                         }
                     }
@@ -939,7 +927,7 @@ internal fun AgentsScreen(
                             depth = slot?.level ?: entry.depth, kind = stringResource(R.string.agents_child_tasks_kind))
                     }
                     is TreeTabEntry -> item(entry.key, contentType = "tab") {
-                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             AgentTabEntryRow(entry, now, page.preferences.compact, onOpen = { openRow(entry.tab.lead) }, onToggle = { model.foldTab(entry.tab) },
                                 card = requestCards[entry.tab.lead.session.key], muted = page.preferences.mutes.mutes(entry.tab.lead),
                                 preferHerdrTabName = page.preferences.prefersHerdrTabName(entry.tab.lead.session))
@@ -965,6 +953,23 @@ internal fun AgentsScreen(
                         AgentShowAllRow(entry.count, entry.expanded, onClick = { model.showAll(entry.group, !entry.expanded) },
                             modifier = if (slot != null) Modifier.repoCard(slot.first, slot.last) else Modifier, depth = slot?.level ?: entry.depth)
                     }
+                }
+            }
+            if (showArchivedSearch) {
+                item("archived-search-header", contentType = "section") {
+                    JSectionHeader(
+                        stringResource(persona.core.designsystem.R.string.designsystem_core_archived_badge),
+                        count = archivedSearchHits.size,
+                        countTone = Status.Idle,
+                    )
+                }
+                items(archivedSearchHits, key = { "archived-hit:${it.key.path}" }, contentType = { "archived-hit" }) { archived ->
+                    ArchivedAgentSearchRow(
+                        session = archived,
+                        machineName = names[archived.machineId],
+                        preferHerdrTabName = page.preferences.prefersHerdrTabName(archived),
+                        onClick = { open(archived.key) },
+                    )
                 }
             }
             if (paginationFooter) item("sessions-pagination", contentType = "pagination") {
@@ -1038,11 +1043,140 @@ internal fun AgentsScreen(
     }
     AgentsOverlaysHost(overlays, showArchivesState, searchVisibleState, newAgentState, historyMachineState,
         historySessionState, allRequestsState, requestDetailState, model, navigator, metadata, creationModel,
-        onMachineSelected, groups, terminalPanes, sidebar, page, connection, assistant, archives, todos, everyRequest,
+        onMachineSelected, groups, terminalPanes, homeTerminal, sidebar, page, connection, assistant, archives, todos, everyRequest,
         everySession, everyMachine, requests, delivery, requestHistory, commandInputErrors, now, names, groupings,
         homeChrome, requestsInMenu, creation, takeoverClient, takeoverCoordinator, feedback, resources,
         open = { open(it) }, reachable = ::reachable)
     OrcaWorktreeDialogs(worktrees)
+    CloseSpaceHost(closeSpace)
+    AgentRowShareSheetHost(shareController, page.preferences, names::get)
+}
+
+@Composable
+private fun AgentsEmptyStateContent(
+    agentConsole: Boolean,
+    consoleSegment: AgentConsoleAgentsMode,
+    assistant: persona.core.contracts.api.CurrentAssistant,
+    page: AgentsPageState,
+    firstRun: Boolean,
+    canCreateNew: Boolean,
+    onAddComputer: () -> Unit,
+    onNewSession: () -> Unit,
+    onShowAll: () -> Unit,
+) {
+    when {
+        agentConsole && consoleSegment == AgentConsoleAgentsMode.External && page.settings.query.isEmpty() ->
+            AgentConsoleExternalEmptyState()
+        assistant.offline != null && page.allCount == 0 && page.settings.query.isEmpty() &&
+            page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JAssistantOffline(assistant)
+        page.allCount == 0 && page.settings.query.isNotEmpty() -> JEmptyState(
+            stringResource(R.string.agents_empty_search_title, page.settings.query),
+            stringResource(R.string.agents_empty_search_hint), icon = PhIcons.MagnifyingGlass)
+        page.allCount == 0 && page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JEmptyState(
+            stringResource(R.string.agents_empty_no_computer_title), stringResource(R.string.agents_empty_no_computer_hint),
+            icon = PhIcons.Desktop,
+            action = { JButton(stringResource(ReadinessActionId.AddComputer.label), onAddComputer) })
+        firstRun -> JEmptyState(
+            stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_first_title else R.string.agents_empty_machine_title),
+            stringResource(R.string.agents_empty_first_hint), icon = PhIcons.Robot,
+            action = if (canCreateNew) ({ JButton(stringResource(R.string.agents_action_new_session), onNewSession) }) else null)
+        else -> JEmptyState(
+            stringResource(R.string.agents_empty_filter_title, page.settings.quick.label),
+            stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_filter_hint else R.string.agents_empty_filter_machine_hint),
+            icon = PhIcons.CheckCircle,
+            action = { JButton(stringResource(R.string.agents_empty_show_all), onShowAll, kind = JButtonKind.Secondary) })
+    }
+}
+
+@Stable
+internal class AgentRowShareController(
+    private val provider: persona.core.contracts.api.AgentSharesProvider?,
+    private val failureMessage: String,
+    private val onError: (String) -> Unit,
+) {
+    var active by mutableStateOf<Pair<Session, persona.core.contracts.api.AgentShares>?>(null)
+
+    fun actionFor(session: Session): (() -> Unit)? {
+        val shares = provider ?: return null
+        val manager = session.manager?.takeIf(String::isNotBlank) ?: return null
+        return {
+            try {
+                val kind = if (session.assistant) persona.core.contracts.api.ShareTargetKind.Assistant
+                else persona.core.contracts.api.ShareTargetKind.Agent
+                active = session to shares.forSession(session.key, manager, kind)
+            } catch (_: Exception) {
+                onError(failureMessage)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberAgentRowShareController(onError: (String) -> Unit): AgentRowShareController {
+    val provider = LocalAgentSharesProvider.current
+    val failureMessage = stringResource(persona.feature.chat.R.string.chat_agent_share_authority)
+    val latestOnError = rememberUpdatedState(onError)
+    return remember(provider, failureMessage) {
+        AgentRowShareController(provider, failureMessage) { latestOnError.value(it) }
+    }
+}
+
+@Composable
+internal fun agentShareAction(enabled: Boolean, onClick: () -> Unit): JAction = JAction(
+    stringResource(persona.feature.chat.R.string.chat_agent_share_title),
+    PersonaIcons.share,
+    enabled = enabled,
+    onClick = onClick,
+)
+
+@Composable
+internal fun agentStoppedSessionMenuItems(
+    row: AgentSession,
+    shareAction: (() -> Unit)?,
+    hubOnline: Boolean,
+    forkOnline: Boolean,
+    busy: Boolean,
+    takeoverActions: List<JAction>,
+    forkAction: (() -> Unit)?,
+    archiveAction: JAction?,
+    showDelete: Boolean,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+): List<JAction> {
+    val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
+    // A stopped session must still open even when every optional tool is hidden.
+    val openReadOnly = JAction(stringResource(R.string.agents_action_open_read_only), onClick = onOpen)
+    if (row.session.unlisted) return listOf(openReadOnly)
+    return placement.menu(buildList {
+        shareAction?.let { add(placement.bind(AgentShare, agentShareAction(enabled = !busy && hubOnline, onClick = it))) }
+        add(null to openReadOnly)
+        takeoverActions.forEach { add(null to it) }
+        forkAction?.let {
+            add(placement.bind(AgentFork, JAction(stringResource(persona.feature.chat.R.string.chat_menu_fork), PersonaIcons.forkChat,
+                enabled = !busy && forkOnline, onClick = it)))
+        }
+        archiveAction?.let { add(placement.bind(AgentArchive, it)) }
+        if (showDelete && row.session.canDelete) {
+            add(placement.bind(AgentDelete, JAction(stringResource(R.string.agents_action_delete_chat), destructive = true, onClick = onDelete)))
+        }
+    })
+}
+
+@Composable
+internal fun AgentRowShareSheetHost(
+    controller: AgentRowShareController,
+    preferences: AgentsPreferencesSnapshot,
+    machineNameOf: (String) -> String?,
+) {
+    controller.active?.let { (session, api) ->
+        persona.feature.chat.AgentShareSheet(
+            session = session.key,
+            api = api,
+            onDismiss = { controller.active = null },
+            title = session.shareTitle(preferences.prefersHerdrTabName(session)),
+            computerName = machineNameOf(session.machineId).orEmpty(),
+        )
+    }
 }
 
 @Composable
@@ -1094,12 +1228,102 @@ private class AgentsRepositoryMenus(
 )
 
 @Composable
+private fun rememberAgentsSpaceActions(
+    page: AgentsPageState,
+    todos: List<Todo>,
+    model: AgentsViewModel,
+    navigator: Navigator,
+    worktrees: OrcaWorktreeActions?,
+    closeSpace: CloseSpaceActions?,
+    busy: Boolean,
+    onConfirmRead: (MarkAllSeenBatch) -> Unit,
+    onOperationDialog: (AgentOperationDialog) -> Unit,
+    onPickTodoSpace: (Pair<String, String>) -> Unit,
+): @Composable (AgentSpace, Boolean) -> List<JAction> = { space, inList ->
+    val terminal = space.terminalSession
+    val session = terminal ?: space.members.first().session.copy(spaceName = space.name)
+    // Mark all as read: the finished ones nobody has seen, Just finished ones too (#9786)
+    val markAll = markAllSeenBatch(space.members)
+    // A whole project on a to-do (#1616, iOS SpaceTodoMenu): only a herdr space the hub can name, on a hub that knows projects.
+    val todoSpace = terminal?.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
+    val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
+    // An Orca space is its worktree: New worktree… from it, as the web's space menu (#17054).
+    val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session }.filter { it.projectGroupId() != null })?.let { w.newWorktreeAction(it) } }
+    LaunchedEffect(closeSpace, space.machineId) { closeSpace?.ensureAccess(space.machineId) }
+    val closeTarget = closeSpace?.targetFor(space)
+    val base = agentSpaceActions(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
+        busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
+        onRename = { onOperationDialog(AgentOperationDialog.RenameSpace(session)) },
+        onMarkRead = markAll.takeIf { it.unread.isNotEmpty() }?.let { batch -> { onConfirmRead(batch) } },
+        onOpen = if (inList && terminal != null) ({ navigator.navigate(SpaceRoute(space.id, space.name)) }) else null,
+        todo = todoSpace?.let { name ->
+            SpaceTodoActions(linked != null, onLink = { onPickTodoSpace(session.machineId to name) },
+                onUnlink = linked?.let { todo -> { model.unlinkSpace(todo.id, session.machineId, name) } })
+        }) + listOfNotNull(worktreeAction)
+    base + listOfNotNull(closeTarget?.let { target ->
+        closeSpaceAction(busy, separatorBefore = base.isNotEmpty()) { closeSpace.open(target) }
+    })
+}
+
+@Composable
+private fun AgentsSpaceGroupHeader(
+    entry: TreeGroupEntry,
+    group: AgentListGroup,
+    groupTitle: String,
+    space: AgentSpace?,
+    project: AgentProjectFolder?,
+    page: AgentsPageState,
+    todos: List<Todo>,
+    directory: persona.core.moduleapi.SecondaryPlacement,
+    repositoryMenus: AgentsRepositoryMenus,
+    worktrees: OrcaWorktreeActions?,
+    worktreePlacement: persona.core.moduleapi.SecondaryPlacement,
+    spaceActions: @Composable (AgentSpace, Boolean) -> List<JAction>,
+    canCreate: Boolean,
+    onToggle: () -> Unit,
+    onCreate: (AgentProjectFolder) -> Unit,
+) {
+    val headerActions = if (space != null) spaceActions(space, true) else emptyList()
+    var spaceSheet by remember { mutableStateOf(false) }
+    val spaceActionsLabel = stringResource(R.string.agents_space_actions)
+    AgentSpaceHeader(groupTitle, group.folded, onToggle, depth = entry.depth, first = entry.first,
+        quiet = entry.quiet, sessions = group.sectionCount, counts = group.headingCounts,
+        waiting = group.waitingInBackground, flags = buildList {
+            if (group.worktree?.pinned == true) add(RowFlag(stringResource(R.string.agents_row_pinned), PersonaIcons.pinned))
+            if (group.repo == RepoLevel.Repository && group.worktree?.main == true) {
+                add(RowFlag(stringResource(persona.core.designsystem.R.string.designsystem_worktree_primary), PersonaIcons.home))
+            }
+            if (group.repo == RepoLevel.Repository && group.worktree?.offline == true) {
+                add(RowFlag(stringResource(persona.core.designsystem.R.string.designsystem_worktree_offline), PersonaIcons.offline))
+            }
+            if (space != null && space.preferenceKey in page.preferences.pins.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_pinned), PersonaIcons.pinned))
+            if (space != null && space.preferenceKey in page.preferences.mutes.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_muted), PersonaIcons.muted))
+            // iOS TodoSpaceTag: the project is on a to-do.
+            space?.terminalSession?.let { s -> s.todoSpaceName?.let { name -> todos.forSpace(s.machineId, name) } }
+                ?.let { todo -> add(RowFlag(stringResource(R.string.agents_flag_space_todo, todo.title), PersonaIcons.todo)) }
+        },
+        onLongClick = if (headerActions.isNotEmpty()) ({ spaceSheet = true }) else null,
+        onLongClickLabel = spaceActionsLabel,
+        menu = {
+            DirectoryGroupControls(group, groupTitle, project, directory, repositoryMenus.actions,
+                canCreate = canCreate, onCreate = onCreate)
+            if (group.repo != null && worktrees != null) WorktreeHeadingMenu(worktrees, group, groupTitle, worktreePlacement)
+            if (space != null && headerActions.isNotEmpty()) HeadingAction(PersonaIcons.more, spaceActionsLabel, onClick = { spaceSheet = true })
+        }, icon = group.repo?.icon, kind = group.repo?.kind ?: stringResource(R.string.agents_kind_space),
+        qualifier = group.projectFolder?.qualifier)
+    if (spaceSheet && headerActions.isNotEmpty()) {
+        JActionSheet(headerActions, { spaceSheet = false }, title = groupTitle)
+    }
+}
+
+@Composable
 private fun AgentsRepositoryMenus(
     page: AgentsPageState,
     todos: List<Todo>,
     model: AgentsViewModel,
     navigator: Navigator,
     worktrees: OrcaWorktreeActions?,
+    closeSpace: CloseSpaceActions?,
     busy: Boolean,
     onConfirmRead: (MarkAllSeenBatch) -> Unit,
     onOperationDialog: (AgentOperationDialog) -> Unit,
@@ -1110,6 +1334,10 @@ private fun AgentsRepositoryMenus(
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentsDirectory)
     val actions: @Composable (AgentListGroup) -> List<JAction> = { repo ->
         val space = page.spacesById[repo.id]
+        val closeTarget = space?.let { shown ->
+            LaunchedEffect(closeSpace, shown.machineId) { closeSpace?.ensureAccess(shown.machineId) }
+            closeSpace?.targetFor(shown)
+        }
         val actions = if (!placement.shown(DirectoryGroupActions)) emptyList() else if (space != null) {
             val session = space.members.first().session
             val markAll = markAllSeenBatch(space.members)
@@ -1134,7 +1362,11 @@ private fun AgentsRepositoryMenus(
         }
         // A repository drawn as one Orca worktree carries that worktree's actions (#17054).
         val worktree = worktrees?.let { w -> w.targetOf(repo.rows.map { it.session })?.let { w.menuActions(it, section = true) } }
-        actions + (if (placement.shown(DirectoryGroupActions)) listOfNotNull(workspaceCopyPathAction(repo.workspace)) else emptyList()) + worktree.orEmpty()
+        val combined = actions + (if (placement.shown(DirectoryGroupActions)) listOfNotNull(workspaceCopyPathAction(repo.workspace)) else emptyList()) + worktree.orEmpty()
+        val closeItem = if (placement.shown(DirectoryGroupActions) && closeTarget != null && closeSpace != null) {
+            closeSpaceAction(busy, separatorBefore = combined.isNotEmpty()) { closeSpace.open(closeTarget) }
+        } else null
+        combined + listOfNotNull(closeItem)
     }
     // Why that worktree's actions are off, under the repository's actions.
     val note: @Composable (AgentListGroup) -> String? = { repo ->
@@ -1144,13 +1376,19 @@ private fun AgentsRepositoryMenus(
 }
 
 @Composable
+private fun WorktreeTally.label(): String = when (this) {
+    WorktreeTally.Idle -> stringResource(persona.core.designsystem.R.string.designsystem_worktree_idle)
+    is WorktreeTally.Agents -> pluralStringResource(persona.core.designsystem.R.plurals.designsystem_tab_agents, count, count)
+}
+
+@Composable
 private fun WorktreeHeadingMenu(
     worktrees: OrcaWorktreeActions,
     group: AgentListGroup,
     title: String,
     placement: persona.core.moduleapi.SecondaryPlacement,
 ) {
-    val worktree = worktrees.targetOf(group.rows.map { it.session }) ?: return
+    val worktree = worktrees.targetOf(group) ?: return
     if (!worktrees.offersMenu(worktree, placement)) return
     var open by remember { mutableStateOf(false) }
     HeadingAction(PersonaIcons.moreMenu, stringResource(R.string.agents_worktree_actions), { open = true })
@@ -1241,7 +1479,7 @@ private fun AgentsListPage(
 internal fun AgentsListSettingsMenu(
     menuState: MutableState<Boolean>, showArchivesState: MutableState<Boolean>, searchVisibleState: MutableState<Boolean>,
     allRequestsState: MutableState<Boolean>, model: AgentsViewModel, navigator: Navigator,
-    onMachineSelected: (String) -> Unit, terminalPanes: Boolean, sidebar: AgentsSidebarLayout?, page: AgentsPageState,
+    onMachineSelected: (String) -> Unit, terminalPanes: Boolean, homeTerminal: Boolean, sidebar: AgentsSidebarLayout?, page: AgentsPageState,
     archives: AgentArchivesState?, groupings: List<AgentGrouping>, homeChrome: Boolean, requestsInMenu: Boolean,
     onNewAgent: (() -> Unit)? = null,
 ) {
@@ -1293,6 +1531,8 @@ internal fun AgentsListSettingsMenu(
         }
         add(null to JAction(stringResource(R.string.agents_menu_machines), icon = PhIcons.Gauge,
             separatorBefore = recentFlat, onClick = { navigator.navigate(MachinesRoute) }))
+        if (homeTerminal) add(null to JAction(stringResource(R.string.agents_menu_home_terminal), icon = PhIcons.TerminalWindow,
+            onClick = { navigator.navigate(persona.core.navigation.HomeTerminalRoute()) }))
         if (terminalPanes && directory.more(DirectoryTerminalHistory)) add(DirectoryTerminalHistory to JAction(stringResource(R.string.agents_menu_terminals), icon = PhIcons.TerminalWindow,
             onClick = { navigator.navigate(persona.core.navigation.TerminalPanesRoute) }))
         if (requestsInMenu) add(null to JAction(stringResource(R.string.agents_requests_history), icon = PersonaIcons.waitsForYou,
@@ -1417,6 +1657,8 @@ internal fun SlotRow(
     sideUnread: UnreadSideSummary? = null,
     /** Opens the named unread side session directly in one tap (#13524). */
     onOpenSide: ((SessionKey) -> Unit)? = null,
+    /** Flat Agents directory row (#26541): always names the computer, shows a fallback preview, and uses pending-approval plurals. */
+    directDirectory: Boolean = false,
 ) {
     var menu by remember { mutableStateOf(false) }
     val session = row.session
@@ -1453,7 +1695,10 @@ internal fun SlotRow(
         selected = isSessionSelected(LocalDetailKey.current, session.key),
         // What its card asks while it needs you, else why its host says it waits or stopped, where its work stands, its last words.
         // When only folded side sessions are unread, omit the parent's own already-seen preview so the side line stands in its place (#13524).
-        preview = if (sideUnread?.replacesPreview == true) null else session.rowLine(card, now, muted)?.text(), time = relativeTime(agentResources(), row.updatedAt, now),
+        preview = if (sideUnread?.replacesPreview == true) null else {
+            session.rowLine(card, now, muted)?.text()?.takeIf { it.isNotBlank() }
+                ?: if (directDirectory) stringResource(R.string.agents_dir_no_messages) else null
+        }, time = relativeTime(agentResources(), row.updatedAt, now),
         // Codex, a compatible CLI or what the hub calls a runtime's agent ("DSH"); a session with a source names it in its facts instead.
         agent = session.agentLabel.takeIf { !session.isClaude && source == null },
         statusText = content.stateWord?.text(),
@@ -1478,7 +1723,8 @@ internal fun SlotRow(
                 session.todo?.let { add(RowFact(stringResource(R.string.agents_row_todo, it.title))) }
                 if (primaryTab == null) slotLabel?.let { add(RowFact(it)) }
             }
-            if (requestCount > 0) add(RowFact(pluralStringResource(R.plurals.agents_row_requests, requestCount, requestCount), caution = true))
+            if (session.hiddenByDirectory) add(RowFact(stringResource(R.string.agents_hidden_badge)))
+            if (requestCount > 0) add(RowFact(pluralStringResource(if (directDirectory) R.plurals.agents_dir_pending_approvals else R.plurals.agents_row_requests, requestCount, requestCount), caution = true))
             session.loop?.let { add(RowFact(it.nextRunLabel(agentResources(), now))) }
             // a running workflow is in background too: counted once (#2935)
             session.backgroundCount.takeIf { it > 0 }?.let { add(RowFact(stringResource(R.string.agents_row_background, it))) }
@@ -1528,6 +1774,7 @@ internal fun SlotRow(
             )
         },
         sideUnread = rowSideUnread,
+        bot = session.bot != null,
         // Its running Workflows (#2935) stay structured until the row lays them out beside critical facts (#3435).
         note = WorkflowSummary.lineFields(session, now)?.let { RowNote(it, WorkflowIcon) },
     )
@@ -1616,6 +1863,8 @@ internal fun AgentSessionMenuItems(
     onOpen: () -> Unit, onPin: () -> Unit, onMute: () -> Unit, onRead: () -> Unit,
     onRename: () -> Unit, onStopLoop: () -> Unit, onHandoff: () -> Unit, onClose: () -> Unit,
     onAttach: (() -> Unit)? = null,
+    onShare: (() -> Unit)? = null,
+    shareOnline: Boolean = true,
     onFork: (() -> Unit)? = null,
     forkOnline: Boolean = true,
     /** Explicit Codex takeover / continuation actions, placed as a group right after terminal items. */
@@ -1628,6 +1877,7 @@ internal fun AgentSessionMenuItems(
     nested: Boolean = false,
     archive: JAction? = null,
 ): List<JAction> {
+    if (row.session.unlisted) return emptyList()
     val copy = rememberCopy()
     val session = row.session
     val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
@@ -1639,6 +1889,9 @@ internal fun AgentSessionMenuItems(
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
     val history = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentHistory)
     return placement.menu(buildList {
+        onShare?.let {
+            add(placement.bind(AgentShare, agentShareAction(enabled = !busy && shareOnline, onClick = it)))
+        }
         if (pinned || !nested) add(AgentPin to JAction(stringResource(if (pinned) R.string.agents_action_unpin else R.string.agents_action_pin), PhIcons.PushPin, enabled = !busy, onClick = onPin))
         if (onInterrupt != null && (row.state == AgentState.Working || row.state == AgentState.NeedsYou) && session.canInterrupt)
             add(null to JAction(stringResource(R.string.agents_action_interrupt), PersonaIcons.interrupt, enabled = !busy, onClick = onInterrupt))
@@ -1653,13 +1906,13 @@ internal fun AgentSessionMenuItems(
         onAttach?.let { add(AgentAttach to JAction(stringResource(R.string.agents_action_attach), PhIcons.PlugsConnected, enabled = !busy, onClick = it)) }
         if (onFork != null) {
             val turnRunning = forkBlockedByTurn(session)
-            add(null to JAction(
+            add(placement.bind(AgentFork, JAction(
                 stringResource(persona.feature.chat.R.string.chat_menu_fork),
                 PersonaIcons.forkChat,
                 enabled = !busy && forkOnline && !turnRunning,
                 subtitle = if (turnRunning) stringResource(persona.feature.chat.R.string.chat_menu_fork_wait_turn) else null,
                 onClick = onFork,
-            ))
+            )))
         }
         // Renaming changes the terminal tab and Claude's /rename; a session without a terminal renames where its node says it
         // can (a runtime's title, #6294).

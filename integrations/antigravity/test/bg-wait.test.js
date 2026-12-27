@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { Writable } from 'node:stream'
 import { test } from 'node:test'
 import { AgyAcpClient } from '../lib/acp.js'
-import { selectForegroundCompletion } from '../lib/turn-lifecycle.js'
+import { nonDaemonShell } from '../lib/background.js'
+import { BG_WAIT_GRACE_MS, replyMatchesStep, selectForegroundCompletion } from '../lib/turn-lifecycle.js'
 import { createWorkProgress, FOREGROUND_LIMIT_MS, PROBE_MS, promptProbeMs } from '../lib/work-progress.js'
 
 // Focused coverage for the "foreground reply finished, only a non-daemon background task keeps
@@ -58,10 +59,48 @@ test('T1 positive: a completed reply with fresh background work can settle befor
   assert.equal(completion(good), undefined, 'the settled turn needs a wake before it can settle again')
 })
 
+test('a compact UTF-8 reply settles at the background grace boundary with the complete stream', () => {
+  // Match the observed 2,046 + 734 + 2,048 byte split in agy's compact export (#33494).
+  const head = '中'.repeat(682)
+  const middle = '答'.repeat(244) + '..'
+  const tail = '文'.repeat(682) + '!!'
+  const streamingText = head + middle + tail
+  assert.equal(Buffer.byteLength(streamingText), 4828)
+  for (const separator of ['\n', '']) {
+    const content = `${head}${separator}<truncated 734 bytes>${separator}${tail}`
+    const fx = fixture({
+      turn: { streamingText, foregroundAt: NOW - BG_WAIT_GRACE_MS },
+      lastStep: { content, truncated_fields: ['content'] },
+    })
+    fx.options.now = NOW - 1
+    assert.equal(completion(fx), undefined)
+    fx.options.now = NOW
+    assert.equal(completion(fx)?.replyText, streamingText)
+  }
+})
+
+test('a compact reply keeps real newlines at both cuts and rejects mismatched streams', () => {
+  const head = 'a'.repeat(2047) + '\n'
+  const tail = '\n' + 'b'.repeat(2047)
+  const step = completedStep({ content: `${head}\n<truncated 6 bytes>\n${tail}`, truncated_fields: ['content'] })
+  const full = head + '正文' + tail
+  assert.equal(replyMatchesStep(step, full), true)
+  assert.equal(replyMatchesStep(step, full, true), true)
+  assert.equal(replyMatchesStep(step, full.replace('\n', ' '), true), false)
+  for (const streamingText of [
+    head + '正文!!' + tail, // Counting the two synthetic newlines would accept this.
+    head.slice(0, -1) + ' 正文' + tail,
+    head + '正文 ' + tail.slice(1),
+  ]) {
+    assert.equal(completion(fixture({ turn: { streamingText }, lastStep: step })), undefined)
+  }
+})
+
 test('T3 long-thinking / no completed disk reply never pauses (mutation M1 guard)', () => {
   // An active thought block blocks on condition 2 even if everything else looks settled.
   const thinking = fixture({ turn: { activeThoughtStep: { step_index: 12, thinking: 'long reasoning…' } } })
   assert.equal(completion(thinking), undefined)
+  assert.equal(completion(fixture({ turn: { pendingThought: 'Still checking' } })), undefined)
 
   // M1 isolation: no active thought, but the last disk step is not a completed matched reply.
   const streaming = fixture({ lastStep: { status: 'RUNNING', content: undefined } })
@@ -125,6 +164,40 @@ test('the hard limit accepts an authoritative reply after a stale live tool', ()
   assert.equal(completion(newerWork), undefined, 'the export predates attributable foreground work')
 })
 
+test('work.foreground uses foregroundWorkAt at the 16-minute limit and logs unconfirmed deadline reasons', () => {
+  const logs = []
+  const epoch = NOW - 1_000_000
+  const work = createWorkProgress('', () => false, {
+    grace: BG_WAIT_GRACE_MS, quiet: 0, probe: PROBE_MS, limit: FOREGROUND_LIMIT_MS, epoch,
+  }, line => logs.push(JSON.parse(line)))
+  const worker = { proc: {}, startedAt: NOW - 120_000, loadedSessions: new Map(), isSessionLoaded: id => id === RAW }
+  const liveSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command' }] }]
+  const fx = fixture({
+    turn: {
+      liveSteps,
+      baseMaxIndex: 9,
+      foregroundWorkAt: (NOW - 30_000) - epoch, // tool started before reply (NOW - 20_000)
+      foregroundAt: (NOW - 10_000) - epoch,     // message chunk finished after reply created_at
+    },
+  })
+  const expiredAt = fx.turn.foregroundAt + FOREGROUND_LIMIT_MS
+  const settled = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [] }))
+  assert.equal(settled?.kind, 'done')
+  assert.equal(settled.reply.replyText, REPLY)
+  assert.equal(logs.length, 0)
+
+  // Genuine newer tool work after the exported reply must still fail closed as unknown with a reason log.
+  const newerToolTurn = { ...fx.turn, foregroundWorkAt: (NOW - 10_000) - epoch }
+  const unknown = work.foreground(worker, RAW, newerToolTurn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [] }))
+  assert.equal(unknown?.kind, 'unknown')
+  const deadlineLog = logs.find(entry => entry.event === 'agy_foreground_deadline')
+  assert.ok(deadlineLog, 'expired unknown logs agy_foreground_deadline')
+  assert.equal(deadlineLog.outcome, 'unknown')
+  assert.equal(deadlineLog.reason, 'foreground_work_active')
+  assert.equal(deadlineLog.has_foreground_work, true)
+  assert.equal(deadlineLog.last_step_index, 11)
+})
+
 test('an unchanged observation cannot earn a second probe or extend the same deadline', () => {
   for (const probe of [PROBE_MS, 0]) {
     const work = createWorkProgress('', () => false, { probe, limit: FOREGROUND_LIMIT_MS }, () => {})
@@ -172,5 +245,68 @@ test('the runtime probe reads PERSONA_AGY_PROMPT_INACTIVITY_MS, including zero',
   } finally {
     if (saved === undefined) delete process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS
     else process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS = saved
+  }
+})
+
+
+test('an owned live background shell releases the expired foreground as background instead of model failure', () => {
+  const logs = []
+  const epoch = NOW - 1_000_000
+  const work = createWorkProgress('', () => false, {
+    grace: BG_WAIT_GRACE_MS, quiet: 0, probe: PROBE_MS, limit: FOREGROUND_LIMIT_MS, epoch,
+  }, line => logs.push(JSON.parse(line)))
+  const worker = { proc: {}, startedAt: NOW - 120_000, loadedSessions: new Map(), isSessionLoaded: id => id === RAW }
+  const liveSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command', args: { CommandLine: 'example-check' } }] }]
+  // A completed reply exists, but the live tool working after it keeps the foreground open until the deadline.
+  const exported = { ...fixture().exported, steps: [
+    { step_index: 10, type: 'USER_INPUT', status: 'DONE', content: 'do it', created_at: iso(NOW - 59_000) },
+    { step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', content: REPLY, created_at: iso(NOW - 20_000) },
+  ] }
+  const fx = fixture({ exported, turn: { liveSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch } })
+  const task = { id: `${RAW}/task-1`, kind: 'shell', started_at: iso(NOW - 5_000), command: 'example-check', [nonDaemonShell]: true }
+  const expiredAt = fx.turn.foregroundAt + FOREGROUND_LIMIT_MS
+  const released = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [task] }))
+  assert.equal(released?.kind, 'background')
+  const deadline = logs.find(entry => entry.event === 'agy_foreground_deadline')
+  assert.equal(deadline?.outcome, 'background')
+  assert.equal(deadline?.task, `${RAW}/task-1`)
+
+  const unresolved = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [] }))
+  assert.equal(unresolved?.kind, 'unknown', 'a foreground tool with no owned background shell still fails closed')
+
+  // An unreplied turn keeps failing closed even while an owned background shell runs.
+  const unreplied = { ...fixture().exported, steps: [
+    { step_index: 10, type: 'USER_INPUT', status: 'DONE', content: 'do it', created_at: iso(NOW - 59_000) },
+    { step_index: 11, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command' }], created_at: iso(NOW - 20_000) },
+  ] }
+  const unrepliedFx = fixture({ exported: unreplied, turn: { liveSteps, baseMaxIndex: 9, foregroundAt: 0 } })
+  const stopped = work.foreground(worker, RAW, unrepliedFx.turn, unrepliedFx.exported, expiredAt,
+    () => new Map(), () => ({ runningAll: [task] }))
+  assert.equal(stopped?.kind, 'unknown', 'an unreplied foreground is not swallowed as background')
+
+  // Active model thinking keeps the foreground open even with an owned live shell and a completed reply.
+  for (const thinking of [{ activeThoughtStep: { step_index: 12, thinking: 'still reasoning' } }, { pendingThought: 'still reasoning' }]) {
+    const thinkingFx = fixture({ exported, turn: { liveSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch, ...thinking } })
+    const held = work.foreground(worker, RAW, thinkingFx.turn, thinkingFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [task] }))
+    assert.equal(held?.kind, 'unknown', `long thinking must not be released as background: ${JSON.stringify(thinking)}`)
+  }
+
+  // A shell for another command is not attributable to the live tool.
+  const other = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [{ ...task, command: 'other-job' }] }))
+  assert.equal(other?.kind, 'unknown', 'a shell for another command must not release the foreground')
+
+  // Antigravity's native export encodes tool arguments as JSON inside a string; background.js decodes it, so the live
+  // command must decode the same way before matching the shell's command.
+  for (const key of ['CommandLine', 'command']) {
+    const encodedSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command', args: { [key]: '"go test ./..."' } }] }]
+    const encodedFx = fixture({ exported, turn: { liveSteps: encodedSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch } })
+    const decoded = work.foreground(worker, RAW, encodedFx.turn, encodedFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [{ ...task, command: 'go test ./...' }] }))
+    assert.equal(decoded?.kind, 'background', `JSON-in-string ${key} must match its decoded shell command`)
+
+    const mismatch = work.foreground(worker, RAW, encodedFx.turn, encodedFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [{ ...task, command: 'go test ./other' }] }))
+    assert.equal(mismatch?.kind, 'unknown', `decoded ${key} must still reject a different command`)
   }
 })

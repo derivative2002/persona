@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -110,7 +112,7 @@ func TestLettingARetiredRoundProcessGoKeepsItsReplacementsTasks(t *testing.T) {
 	round.retire, round.settleArmed = true, true // a message joined it while it worked, and the look is on its way
 	round.mu.Unlock()
 
-	unlock := n.assistantLife.lock(roundConversation) // a send has the conversation
+	unlock := n.assistantExec().Life().Take(roundConversation) // a send has the conversation
 	looked := make(chan struct{})
 	go func() {
 		defer close(looked)
@@ -126,7 +128,7 @@ func TestLettingARetiredRoundProcessGoKeepsItsReplacementsTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	tasks := []string{"a background command"}
-	n.rememberTasks(roundConversation, tasks)
+	next.commitTasks(n, func(_ *Node, current, _ bool) bool { next.tasks = tasks; return current })
 	unlock()
 	<-looked
 

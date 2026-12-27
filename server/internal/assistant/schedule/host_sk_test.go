@@ -64,7 +64,7 @@ func newTestServiceSK(t testing.TB, f *hubST) *Component {
 // workout, no task asking for facts. Any other method is its own nil Host's, and panics.
 type hostSK struct{ serviceHostStub }
 
-// SpaceCwd is the root's spaceCwd (health.go) for the assistant's own space: the assistant's directory on d
+// SpaceCwd is the root's spaceCwd (track_space.go) for the assistant's own space: the assistant's directory on d
 // (assistantCwd), none on a machine that has not reported its home, as none of the hub's here has. Another space, or
 // a machine with a home, panics.
 func (hostSK) SpaceCwd(_ context.Context, d assistantwire.Device, space string) string {
@@ -75,7 +75,7 @@ func (hostSK) SpaceCwd(_ context.Context, d assistantwire.Device, space string) 
 }
 
 // KbReady is the root's kbReady, its knowledge component's On: no knowledge base is turned on here.
-func (hostSK) KbReady(context.Context) bool { return false }
+func (hostSK) TaskKnowledge(context.Context) (string, bool) { return "", false }
 
 // MissingAssistantMachine is the root's missingAssistantMachine (start.go): with no device layer no computer awaits
 // confirmation (pendingAssistantMachine), so it is the root's errNoAssistantMachine.
@@ -92,18 +92,20 @@ func (hostSK) RetargetFormerMainTask(_ context.Context, t *Task, _ *ScheduleRun)
 	}
 }
 
-// WorkoutPromptNow is the workout uploads' PromptNow (assistant/workouts) for a task that is no workout's: its own
-// prompt, no date. A workout's task panics.
-func (hostSK) WorkoutPromptNow(_ context.Context, t Task) (Task, string) {
+// PrepareWorkoutRun leaves ordinary tasks alone. This host has no workout reports or training chats.
+func (hostSK) PrepareWorkoutRun(_ context.Context, t Task) (Task, WorkoutRouting, error) {
 	if t.WorkoutID != "" {
-		panic("hostSK: no answer for the workout of task " + t.ID + " (the workouts' PromptNow)")
+		panic("hostSK: no answer for the workout of task " + t.ID)
 	}
-	return t, ""
+	return t, WorkoutRouting{}, nil
 }
 
-// modelsHostSK is modelsHostST with the schedule's tasks, as the root's modelsHost (models_wire.go) answers
+// modelsHostSK is modelsHostST with the schedule's tasks, as the assembly modelsHost (kernel/assembly/models.go) answers
 // TaskViews: tagsModelHost's none would leave each task's model purpose unreadable.
 type modelsHostSK struct{ *modelsHostST }
+
+// PhysicalDeviceLayer is absent in this lightweight fixture, as DeviceLayer is on modelsHostST.
+func (h *modelsHostSK) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 
 // TaskViews is the schedule's own.
 func (h *modelsHostSK) TaskViews(ctx context.Context) []assistantwire.TaskView {

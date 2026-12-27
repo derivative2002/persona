@@ -33,6 +33,7 @@ export interface CollabPolicy {
   mode: "linear" | "roundtable" | "review_panel" | "debate" | "pipeline";
   chair_id?: string;
   participant_order?: string[];
+  max_no_evidence_rounds?: number;
 }
 
 export interface CollabGroup {
@@ -69,8 +70,18 @@ export interface CollabRun {
   active_turn?: CollabTurn;
   pending_queue?: string[];
   stop_reason?: string;
+  resolution?: CollabResolution;
   started_at: string;
   updated_at: string;
+}
+
+/** A finished run's result. The proposed fields are the chair's suggestions; only the owner links. */
+export interface CollabResolution {
+  summary: string;
+  linked_todo_ids?: string[];
+  decision_card_ref?: string;
+  proposed_todo_ids?: string[];
+  proposed_card_ref?: string;
 }
 
 export interface CollabAnnotation {
@@ -114,6 +125,12 @@ export interface CollabBudget {
   used_run_tokens: number;
 }
 
+/** Whether the owner may open another round of the roundtable that waits for them, and which limit stands in the way. */
+export interface CollabNextRound {
+  available: boolean;
+  limit?: "max_rounds_reached" | "no_new_evidence" | "timeout_guardrail" | "causal_budget_exhausted" | (string & {});
+}
+
 export interface CollabGroupDetail {
   group: CollabGroup;
   members: CollabMember[];
@@ -121,6 +138,7 @@ export interface CollabGroupDetail {
   runs: CollabRun[];
   messages: CollabMessage[];
   budget?: CollabBudget;
+  next_round?: CollabNextRound;
 }
 
 export interface CollabMemberInput {
@@ -136,24 +154,57 @@ export interface CollabSetting {
   writable: boolean;
 }
 
-const groupPath = (id: string) => `/collab/groups/${enc(id)}`;
+export const groupPath = (id: string) => `/collab/groups/${enc(id)}`;
 
 export const collabSetting = () => api<CollabSetting>("/settings/collab", { dedupe: false });
 
 export const setCollabEnabled = (enabled: boolean) =>
   api<CollabSetting>("/settings/collab", { method: "PUT", json: { enabled } });
 
-/** The Feishu liaison (#24839): the owner's "@bot /roundtable <topic>" in a Feishu group opens a roundtable of the
- *  template group's Agents, and the one bot posts their answers back into that topic. Off by default. */
+/** A Feishu destination is identified by its group and the exact message that receives replies. */
+interface CollabLarkDestination {
+  id: string;
+  chat_id: string;
+  chat_name?: string;
+  root_id: string;
+  mode: "chat" | "topic";
+}
+
+export interface CollabLarkRequest extends CollabLarkDestination {
+  topic: string;
+  members: string[];
+}
+
+export interface CollabLarkBinding extends CollabLarkDestination {
+  group_id: string;
+  summary?: { id: string; text: string };
+  delivery_failed?: boolean;
+}
+
 export interface CollabLarkSetting {
   enabled: boolean;
   template_group_id: string;
   topics: number;
+  /** Older servers lack per-request approval. They may only be switched off. */
+  requests?: CollabLarkRequest[];
+  bindings?: CollabLarkBinding[];
 }
+
+// The server owns every recipient, template membership and summary revision. Never send a client-edited
+// destination or preview. Older servers reject enable_requests instead of silently granting blanket access.
+export type CollabLarkChange =
+  | { enable_requests: true; template_group_id: string }
+  | { enabled: false }
+  | { template_group_id: string }
+  | { approve_request: string }
+  | { reject_request: string }
+  | { revoke_binding: string }
+  | { share_summary: string }
+  | { discard_summary: string };
 
 export const collabLarkSetting = () => api<CollabLarkSetting>("/settings/collab/lark", { dedupe: false });
 
-export const setCollabLark = (input: { enabled?: boolean; template_group_id?: string }) =>
+export const setCollabLark = (input: CollabLarkChange) =>
   api<CollabLarkSetting>("/settings/collab/lark", { method: "PUT", json: input });
 
 export const listCollabGroups = () => api<{ groups: CollabGroup[] }>("/collab/groups", { dedupe: false });
@@ -168,6 +219,21 @@ export const pauseCollabRun = (groupId: string, runId: string, reason = "") =>
 
 export const stopCollabRun = (groupId: string, runId: string, reason = "") =>
   api<{ run?: CollabRun }>(`${groupPath(groupId)}/runs/${enc(runId)}/stop`, { method: "POST", json: { reason } });
+
+/** Requests a chair turn. Sending still needs the owner's permission on the resulting card. */
+export const requestCollabSummary = (groupId: string, runId: string) =>
+  api<{ accepted: boolean }>(`${groupPath(groupId)}/runs/${enc(runId)}/summary`, { method: "POST", json: {} });
+
+/** Asks the chair whether another round is worth it. It only suggests, and its turn needs the owner's permission too. */
+export const requestCollabAdvice = (groupId: string, runId: string) =>
+  api<{ accepted: boolean }>(`${groupPath(groupId)}/runs/${enc(runId)}/advice`, { method: "POST", json: {} });
+
+export const startCollabNextRound = (groupId: string, runId: string) =>
+  api<{ run: CollabRun }>(`${groupPath(groupId)}/runs/${enc(runId)}/next-round`, { method: "POST", json: {} });
+
+/** Replaces what a run's result links to. The server refuses a to-do or decision card that does not exist. */
+export const linkCollabResolution = (groupId: string, runId: string, links: { todo_ids: string[]; decision_card_ref: string }) =>
+  api<{ run: CollabRun }>(`${groupPath(groupId)}/runs/${enc(runId)}/links`, { method: "PUT", json: links });
 
 export const takeOverCollabGroup = (groupId: string, reason = "") =>
   api<{ run?: CollabRun }>(`${groupPath(groupId)}/takeover`, { method: "POST", json: { reason } });
@@ -186,7 +252,7 @@ export const requestCollabRevision = (groupId: string, messageId: string, note =
 export const relayCollabDraft = (groupId: string, messageId: string, text: string) =>
   api<unknown>(`${groupPath(groupId)}/messages/${enc(messageId)}/relay`, { method: "POST", json: { text } });
 
-/** The fixed seats a new group offers: each becomes a member whose id is what the owner types after @. */
+/** Optional assignments reserve their existing @ handles. Unassigned members use group-local handles. */
 export const COLLAB_SEATS = [
   { id: "architect", role: "chair" },
   { id: "implementer", role: "member" },

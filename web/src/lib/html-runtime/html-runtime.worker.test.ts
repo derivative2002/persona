@@ -3,7 +3,8 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { BundleResources, CardInfo, FromWorker, ToWorker } from "./protocol";
+import { workerResources } from "./bundle-assets";
+import type { CardInfo, FromWorker, ToWorker, WorkerBundleResources } from "./protocol";
 
 type Self = { postMessage: (m: FromWorker) => void; onmessage?: (e: { data: ToWorker }) => void } & Record<string, unknown>;
 
@@ -18,7 +19,7 @@ afterEach(() => {
 });
 
 /** A worker of its own (a fresh module), started on `html`; resolves once it is ready or stopped. */
-async function start(html: string, opts?: { profile?: CardInfo["profile"]; bridge?: CardInfo["bridge"]; resources?: BundleResources }) {
+async function start(html: string, opts?: { profile?: CardInfo["profile"]; bridge?: CardInfo["bridge"]; resources?: WorkerBundleResources; dark?: boolean; vars?: CardInfo["vars"] }) {
   const got: FromWorker[] = [];
   const self: Self = { postMessage: (m) => got.push(m), fetch: () => "net", XMLHttpRequest: class {}, WebSocket: class {} };
   (globalThis as Record<string, unknown>).self = self;
@@ -35,7 +36,8 @@ async function start(html: string, opts?: { profile?: CardInfo["profile"]; bridg
       height: 200,
       dpr: 1,
       lang: "en",
-      dark: false,
+      dark: opts?.dark ?? false,
+      ...(opts?.vars ? { vars: opts.vars } : {}),
       ...(opts?.profile ? { profile: opts.profile } : {}),
       ...(opts?.bridge ? { bridge: opts.bridge } : {}),
     },
@@ -46,6 +48,53 @@ async function start(html: string, opts?: { profile?: CardInfo["profile"]; bridg
 }
 
 describe("the card's code in QuickJS", () => {
+  it("does not alias queries, fragments or empty segments to sealed resources", async () => {
+    const resources = workerResources("index.html", {
+      scripts: { "app.js": `document.body.textContent = 'unexpected-script'`, "assets/app.js": `document.body.textContent = 'unexpected-alias'` },
+      styles: { "style.css": `main{color:var(--unexpected-sheet)}` },
+    });
+    const worker = await start(`<link rel="stylesheet" href="style.css#frag"><script src="app.js?v=1"></script><script src="assets//app.js"></script>`, {
+      profile: "extension_web", resources,
+    });
+    expect(worker.got.some(message => message.type === "ready")).toBe(true);
+    expect(JSON.stringify(worker.ops())).not.toContain("unexpected-");
+  });
+
+  it("resolves linked stylesheets in dependency order without expanding cycles", async () => {
+    const resources = workerResources("nested/index.html", { styles: {
+      "nested/assets/app.css": `@import "./colors.css";main{color:var(--ink)}`,
+      "nested/assets/colors.css": `@import url(app.css);:root{--ink:navy}`,
+    } });
+    const worker = await start(`<link rel="stylesheet" href="./assets/app.css">`, { profile: "extension_web", resources });
+    const drawing = JSON.stringify(worker.ops());
+    expect(drawing.match(/--ink:navy/g)).toHaveLength(1);
+    expect(drawing.indexOf("--ink:navy")).toBeLessThan(drawing.indexOf("color:var(--ink)"));
+  });
+
+  it("runs a large sealed ES module graph with sibling chunks and static JSON but no network", async () => {
+    const worker = await start(`<main id="chart"></main><script type="module" src="./assets/index-12.js"></script>`, {
+      profile: "extension_web",
+      resources: {
+        scripts: {
+          "assets/index-12.js": `import {render} from './chart-34.mjs'; render();`,
+          "assets/chart-34.mjs": `import chart from './data.json'; const pad = "${"x".repeat(1024 * 1024)}";
+            export function render(){document.getElementById('chart').textContent = chart.title + ':' + pad.length + ':' + typeof fetch;}`,
+        },
+        json: { "assets/data.json": `{"title":"Local"}` },
+      },
+    });
+    expect(worker.got.filter(message => message.type === "error" || message.type === "stop")).toEqual([]);
+    expect(JSON.stringify(worker.ops())).toContain("Local:1048576:undefined");
+  });
+
+  it("refuses unlisted, traversal and external module imports", async () => {
+    const worker = await start(`<script type="module">import './missing.js'</script><script type="module">import '../outside.js'</script><script type="module">import 'https://example.com/remote.js'</script>`, {
+      profile: "extension_web", resources: { scripts: { "outside.js": `document.body.textContent='executed'` } },
+    });
+    expect(worker.got.filter(message => message.type === "error")).toHaveLength(3);
+    expect(JSON.stringify(worker.ops())).not.toContain("executed");
+  });
+
   it("runs linked sealed scripts and styles in QuickJS and permits one action during a trusted turn", async () => {
     const w = await start(`<link rel="stylesheet" href="./local.css"><button id="b">Run</button><script src="local.js"></script>`, {
       profile: "extension_web",
@@ -118,6 +167,31 @@ describe("the card's code in QuickJS", () => {
     // the worker's own network globals are gone once QuickJS is up
     expect(w.self.fetch).toBeUndefined();
     expect(w.self.XMLHttpRequest).toBeUndefined();
+  });
+
+  it("reads a script the theme's values as a browser would: the page's :root rules over the frame's, var() filled in", async () => {
+    const vars = { "--p-ink": "#f5f5f7", "--p-surface": "#161618", "--p-accent": "#3d9aff", "--p-chart-2": "#199e70" };
+    const page = `<style>:root{--foreground:var(--p-ink);--chart-1:var(--p-chart-1,var(--p-accent));--chart-2:var(--p-chart-2,var(--p-orange));--ring:var(--p-nowhere)}</style>
+      <style>/* :root{--foreground:red} */
+        html, .page { --gap: 4px }
+        .other { --foreground: green }
+        @media (prefers-color-scheme: dark) { :root { --own: var(--foreground) } .x { color: red } }
+        @media (prefers-color-scheme: light) { :root { --own: black } }
+      </style>
+      <div style="--row: var(--gap)"><p id="o" style="color: blue"></p></div>
+      <script>
+        const root = getComputedStyle(document.documentElement), p = getComputedStyle(document.getElementById("o"));
+        const names = ["--foreground", "--chart-1", "--chart-2", "--ring", "--own", "--p-surface", "--unknown"];
+        document.getElementById("o").textContent = [...names.map((n) => root.getPropertyValue(n) || "-"), p.getPropertyValue("--row"), p.getPropertyValue("--foreground"),
+          p.color, p.getPropertyValue("color"), getComputedStyle(null).getPropertyValue("--chart-1")].join("|");
+      </script>`;
+    const w = await start(page, { dark: true, vars });
+    expect(w.got.filter((m) => m.type === "error" || m.type === "stop")).toEqual([]);
+    expect(JSON.stringify(w.ops())).toContain('"#f5f5f7|#3d9aff|#199e70|-|#f5f5f7|#161618|-|4px|#f5f5f7|blue|blue|#3d9aff"');
+    // without a theme from the page (another card), a value it does not know is empty, as before
+    vi.resetModules();
+    const bare = await start(`<p id="o"></p><script>document.getElementById("o").textContent = "[" + getComputedStyle(document.body).getPropertyValue("--p-ink") + "]"</script>`);
+    expect(JSON.stringify(bare.ops())).toContain('"[]"');
   });
 
   it("is stopped when a turn runs too long, at load or in a handler", async () => {

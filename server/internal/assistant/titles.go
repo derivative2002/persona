@@ -7,14 +7,13 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/titleguard"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,14 +22,18 @@ import (
 )
 
 var (
+	titleTopic               = titleguard.Topic
+	cleanTitleNoise          = titleguard.CleanNoise
+	contextBlock             = titleguard.ContextBlock
+	cutRunes                 = titleguard.CutRunes
 	stripTitleThinking       = titleguard.StripThinking
 	firstTitleLine           = titleguard.FirstLine
 	titleReplyIsThinkingLeak = titleguard.ReplyIsThinkingLeak
 )
 
 // Assistant conversations are titled "MMDD | kind | topic" (docs/assistant/assistant.md "Chat titles", the user's ask on 2026-11-01):
-// MMDD is the day the conversation started in the user's time zone, kind one of titleKinds, topic at most 14
-// characters. A conversation the hub starts is noted (titleNew); when its first turn ends (titleAfterTurn) the
+// MMDD is the day the conversation started in the user's time zone, kind one of titleKinds, topic within
+// titleguard.TopicLimit. A conversation the hub starts is noted (titleNew); when its first turn ends (titleAfterTurn) the
 // small-task model reads that exchange and names it, off the conversation's path: nothing waits for it and the
 // assistant isn't asked to do anything. A scheduled task's conversation is "MMDD | scheduled | task name" from the start,
 // with no model call; it stays the same however many runs go into it.
@@ -44,13 +47,12 @@ var (
 // a hint, not a name (#3758): the model reads it with the first exchange, and a conversation the hub started is named
 // all the same.
 
-var titleKinds = []string{"功能", "设计", "修复", "优化", "发布", "探索", "文档", "研究", "评审", "定时"}
+var titleKinds = titleguard.Kinds
 
 const (
-	maxTitleTopic = 14 // characters, in Chinese; titleTopicMax for the user's language
-	maxTitleHint  = 80 // characters of an extension's title (titleHinted) the model reads
-	titlesKey     = "assistant.titles"
-	titleTask     = "定时"
+	maxTitleHint = 80 // characters of an extension's title (titleHinted) the model reads
+	titlesKey    = "assistant.titles"
+	titleTask    = "定时"
 	// titleReview is a weekly review meeting's conversation (#19127): "review | the meeting's name".
 	titleReview = "评审" // i18n-ignore: one of titleKinds, the words a title's kind is written in
 	// titleInbox is the inbox's AI twin's kind (#3264): the hub's own, not one the model picks (titleKinds).
@@ -102,7 +104,8 @@ type convTitle struct {
 	// the first exchange.
 	Hint string `json:"hint,omitempty"`
 	// Refine records the unused early refinement. Older title records have no such opportunity.
-	Refine bool `json:"refine,omitempty"`
+	Refine bool                    `json:"refine,omitempty"`
+	codex  *agentnaming.CodexTitle // transient, only the creating manager follows this title
 }
 
 // awaitsName: the hub names the conversation after its next turn: never named yet, or only given the stand-in.
@@ -196,6 +199,11 @@ func (s *Service) noteTitle(machine, id string, started time.Time, kind, topic s
 			t.By = titleByInbox
 		}
 	}
+	s.insertTitle(ctx, id, t)
+}
+
+func (s *Service) insertTitle(ctx context.Context, id string, t *convTitle) {
+	publish := t.By != titlePending
 	b := &s.titles
 	b.mu.Lock()
 	if !s.titlesLocked(ctx) {
@@ -205,9 +213,10 @@ func (s *Service) noteTitle(machine, id string, started time.Time, kind, topic s
 	if _, ok := b.m[id]; !ok {
 		b.m[id] = t
 		s.saveTitlesLocked()
+		t.codex.Start()
 	}
 	b.mu.Unlock()
-	if kind != "" {
+	if publish {
 		s.publish(ctx)
 	}
 }
@@ -246,6 +255,7 @@ func (s *Service) titleSet(machine, id, title, by string) {
 	t.Title, t.By = title, by
 	t.Tries, t.Refine = 0, false
 	s.saveTitlesLocked()
+	t.codex.Update(title, false)
 	b.mu.Unlock()
 	s.publish(context.Background())
 }
@@ -283,8 +293,8 @@ func (s *Service) titleHinted(machine, id, hint string) {
 }
 
 // renameConversation names an assistant conversation for the assistant's conversation_rename: like the app's "Rename",
-// Claude's transcript gets the title too (its own lists show it); a Codex conversation's title is only the
-// assistant's (the node would write Claude's custom-title line into the Codex rollout).
+// Claude's transcript gets the title too. A new Codex conversation uses the guarded native update
+// from titleSet, since the ordinary writer would append a Claude custom-title line to its rollout.
 func (s *Service) renameConversation(ctx context.Context, c proto.Session, title, by string) error {
 	if c.Agent != "codex" {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -442,6 +452,7 @@ func (s *Service) titleForEndedTurn(ctx context.Context, machine, id string) (ag
 		}
 	}
 	s.saveTitlesLocked()
+	t.codex.Update(title, true)
 	b.mu.Unlock()
 	if final {
 		s.logf("assistant conversation %s: titled %q", short(id), title)
@@ -624,10 +635,10 @@ func titleExchangeHasDetail(exchange prompts.SessionTitleExchange) bool {
 	return !genericTitleText.MatchString(exchange.User) || !genericTitleText.MatchString(exchange.Reply) || len(exchange.Contexts) > 0
 }
 
-// makeTitle asks the model for "kind | topic" and falls back to "explore | the first message's first 14 characters".
+// makeTitle asks the model for "kind | topic" and falls back to "explore | the start of the first message".
 // Each way an answer can go wrong gets one more call, within the naming's time: no answer (the call ran out of time,
 // a gateway error: ai.Transient), a reply stopped at max_tokens (half a title even when it has the format: the
-// thinking used the room, so twice the room) and an answer that breaks the format (told what was wrong). final is
+// thinking used the room, so twice the room) and an answer that breaks the format or is too long (told which). final is
 // false when the naming ended for want of an answer rather than because of one (also when there was no first message
 // to read): the title is a stand-in then, and a later turn names the conversation again. A refinement gets one model
 // call and returns an empty title on failure or a generic answer, keeping the existing title.
@@ -657,8 +668,8 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		return fallback(false, false)
 	}
 	locale := s.hello(ctx).Locale
-	max, room := titleTopicMax(locale), titleMaxTokens
-	input.SessionTitle = prompts.SessionTitle{Language: answerLanguage(locale), TopicMax: max}
+	limit, room := titleguard.TopicLimit(locale), titleMaxTokens
+	input.SessionTitle = prompts.SessionTitle{Language: answerLanguage(locale), TopicMax: limit.Max()}
 	system := prompts.RenderSessionTitle(input.SessionTitle)
 	model := s.models().PurposeModel("assistant.title")
 	var failed, cut, misformed bool // each once
@@ -693,7 +704,8 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		// It is never accepted as the topic, not even with a known kind prefix; it spends the same one format retry.
 		cleaned := stripTitleThinking(r.Text)
 		leaked := titleReplyIsThinkingLeak(cleaned)
-		kind, topic, ok := parseTitleMax(cleaned, max)
+		kind, topic, ok := titleguard.Parse(cleaned, limit)
+		tooLong := !ok && !leaked && kind != "" && topic != ""
 		generic := genericTitleText.MatchString(topic)
 		if refining && (!ok || leaked || generic) {
 			return "", true, false
@@ -702,8 +714,8 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			return titleguard.Compose(day, kind, topic, titleguard.LeadingTag(first.User)), true, thin || generic
 		}
 		if misformed {
-			if kind != "" && topic != "" && !leaked { // a known kind and a topic that is still too long: cut it
-				topic = cutRunes(topic, max)
+			if tooLong { // still: cut it
+				topic = limit.Cut(topic)
 				return titleguard.Compose(day, kind, topic, titleguard.LeadingTag(first.User)), true, thin || genericTitleText.MatchString(topic)
 			}
 			return fallback(true, true)
@@ -712,118 +724,11 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			s.logf("title: dropped thinking leakage %q (asking once more)", cutRunes(oneLine(r.Text), 80))
 		}
 		misformed, input.Retry = true, cutRunes(oneLine(r.Text), 60)
+		if tooLong {
+			input.TooLong = limit.Count(topic)
+		}
 	}
 }
 
 // titleDay is MMDD of t in the user's time zone (the hub runs in UTC: 00:30 in Shanghai is the day before there).
 func titleDay(t time.Time, loc *time.Location) string { return t.In(loc).Format("0102") }
-
-var titleDate = lazyre.New(`^\d{4}\s*$`)
-
-// titleTopicMax is how many characters a topic in the user's language may have: 14 in Chinese (and when the hub says
-// no language), more where a word takes more characters.
-func titleTopicMax(locale string) int {
-	switch l := i18n.Lang(locale); {
-	case !i18n.Valid(l) || l == i18n.ZhHans:
-		return maxTitleTopic
-	case l == i18n.Ja:
-		return 20
-	default:
-		return 32
-	}
-}
-
-// parseTitle is parseTitleMax for a Chinese topic.
-func parseTitle(out string) (kind, topic string, ok bool) { return parseTitleMax(out, maxTitleTopic) }
-
-// parseTitleMax reads "kind | topic" from what the model said (one line; a date it added anyway, quotes, a full-width
-// bar are tolerated). kind is "" when it isn't one of titleKinds; ok when the topic fits in max characters too.
-func parseTitleMax(out string, max int) (kind, topic string, ok bool) {
-	line := ""
-	for l := range strings.SplitSeq(out, "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			line = l
-			break
-		}
-	}
-	line = strings.Trim(line, "「」\"'“”` ")
-	parts := strings.FieldsFunc(line, func(r rune) bool { return r == '|' || r == '｜' })
-	for len(parts) > 2 && titleDate.MatchString(strings.TrimSpace(parts[0])) {
-		parts = parts[1:]
-	}
-	if len(parts) != 2 {
-		return "", "", false
-	}
-	kind = strings.TrimSpace(parts[0])
-	if !slices.Contains(titleKinds, kind) {
-		kind = ""
-	}
-	topic = strings.Trim(strings.Join(strings.Fields(parts[1]), " "), "「」\"'“”。.，, ")
-	topic = stripTitleKindEcho(kind, topic)
-	n := utf8.RuneCountInString(topic)
-	return kind, topic, kind != "" && n > 0 && n <= max
-}
-
-var titleKindEchoPrefix = map[string]*lazyre.Regexp{
-	"修复": lazyre.New(`(?i)^(?:修复|修正|(?:fix|fixing|bugfix)\b)[\s:：-]*`),            // i18n-ignore: a title kind and the words the model echoes
-	"研究": lazyre.New(`(?i)^(?:研究|调研|調査|(?:research|investigate)\b)[\s:：-]*`),      // i18n-ignore: as above
-	"评审": lazyre.New(`(?i)^(?:代码评审|评审|レビュー|(?:code review|review|CR)\b)[\s:：-]*`), // i18n-ignore: as above
-}
-
-// i18n-ignore: the words the model echoes after a review title's topic.
-var titleReviewEchoSuffix = lazyre.New(`(?i)(?:\b(?:code review|review|CR)|代码评审|评审|レビュー)$`)
-
-// Strip recognizable action words at the edges only. Keep words that name real subjects, such as CRLF.
-func stripTitleKindEcho(kind, topic string) string {
-	if prefix := titleKindEchoPrefix[kind]; prefix != nil {
-		// These prefixes are part of the subject's name.
-		if !strings.HasPrefix(topic, "研究院") && !strings.HasPrefix(topic, "研究所") && // i18n-ignore: subjects' names
-			!strings.HasPrefix(topic, "研究生") && !strings.HasPrefix(topic, "修复器") && !strings.HasPrefix(topic, "评审员") { // i18n-ignore: as above
-			topic = prefix.ReplaceAllString(topic, "")
-		}
-	}
-	if kind == titleReview {
-		topic = titleReviewEchoSuffix.ReplaceAllString(topic, "")
-	}
-	return strings.TrimSpace(topic)
-}
-
-var contextBlock = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>`)
-
-var (
-	// A whole tag block a source channel wraps text in (an at mention or font tag from a card, an older node's
-	// injected context block): nothing inside it is part of the title.
-	titleTagBlock = lazyre.New(`(?s)<[a-zA-Z][\w-]*[^>]*>.*?</[a-zA-Z][\w-]*>`)
-	// Markdown punctuation that is only syntax at the start of a line: an ATX heading, a quote, a list bullet and
-	// the clock a scheduled task opens with. The same character mid-line is text: C#, A*, #3471, a>b (#3869). The
-	// anchored group repeats, so a whole prefix chain (">>>", "> - x", "- # x") goes in one linear-time match.
-	titleLineHead = lazyre.New(`(?m)^[ \t]*(?:[ \t]{0,3}#{1,6}[ \t]+|[ \t]*>+[ \t]?|[ \t]*[-*+][ \t]+|[ \t]*⏰)+`)
-	// A paired inline wrap is unwrapped and the text inside is kept; a lone marker is not a wrap and stays.
-	titleCodeWrap = lazyre.New("`([^`\n]+)`")
-	titleBoldWrap = lazyre.New(`\*\*([^*\n]+)\*\*`)
-)
-
-// cleanTitleNoise drops the tag blocks and markdown wrapping a title comes with, without deleting characters that
-// are part of the text (# in C#, * in A*, a #-number, > in a>b, a path fragment): line syntax is only taken at the
-// start of a line, inline markers only when they pair around text.
-func cleanTitleNoise(s string) string {
-	s = titleTagBlock.ReplaceAllString(s, " ")
-	s = titleCodeWrap.ReplaceAllString(s, "$1")
-	s = titleBoldWrap.ReplaceAllString(s, "$1")
-	return titleLineHead.ReplaceAllString(s, "")
-}
-
-// titleTopic is at most maxTitleTopic characters of s on one line: a task's name, or the fallback from the first
-// message (without the tags and markdown around what the user wrote).
-func titleTopic(s string) string {
-	s = strings.Join(strings.Fields(cleanTitleNoise(s)), " ")
-	s = strings.Trim(s, "，。,.：:；; ")
-	return cutRunes(s, maxTitleTopic)
-}
-
-func cutRunes(s string, n int) string {
-	if r := []rune(s); len(r) > n {
-		return strings.TrimSpace(string(r[:n]))
-	}
-	return s
-}

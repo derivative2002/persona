@@ -1,13 +1,25 @@
-export const DEFAULT_LIVE_THROTTLE_MS = 600;
-export const DEFAULT_LIVE_HEARTBEAT_MS = 5000;
+import { normalizeStepStatus, normalizeStepType } from "./errors.js";
+
+const DEFAULT_LIVE_THROTTLE_MS = 600;
+const DEFAULT_LIVE_HEARTBEAT_MS = 5000;
 
 export interface LiveStepLike {
   type?: string;
   step_index?: number;
+  status?: string;
+  error?: unknown;
+  content?: unknown;
   output_tokens?: number | string;
   usage?: {
     output_tokens?: number | string;
   };
+}
+
+/** A model request agy is retrying on its own: its error without agy's "API error (attempt N):" prefix, and the
+ *  attempt now running. agy does not say how many attempts it will make, so there is no maximum. */
+export interface LiveRetry {
+  error: string;
+  attempt: number;
 }
 
 export interface LivePayload {
@@ -17,6 +29,8 @@ export interface LivePayload {
   tokens_down?: number;
   thinking?: boolean;
   paused?: boolean;
+  retry_error?: string;
+  retry_attempt?: number;
 }
 
 export interface TurnLiveTrackerOptions {
@@ -36,6 +50,7 @@ export interface TurnLiveTracker {
   onChunk(kind: string, text: string): void;
   onToolStart(toolCallId?: string): void;
   onToolEnd(toolCallId?: string): void;
+  retry(next: LiveRetry | null): boolean;
   calibrate(realTotal: number): boolean;
   syncWatch(): boolean;
   end(): void;
@@ -83,13 +98,49 @@ export function turnOutputTokensFromSteps(steps: readonly LiveStepLike[] | undef
   let total = 0;
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
-    if (!step || step.type !== "PLANNER_RESPONSE") continue;
+    if (!step || normalizeStepType(step.type) !== "PLANNER_RESPONSE") continue;
     const idx = typeof step.step_index === "number" && Number.isInteger(step.step_index) ? step.step_index : i;
     if (idx <= baseMax) continue;
-    const out = Number(step.output_tokens ?? step.usage?.output_tokens ?? 0);
+    const topOut = step.output_tokens !== "" && step.output_tokens != null ? Number(step.output_tokens) : NaN;
+    const nestedOut = step.usage?.output_tokens !== "" && step.usage?.output_tokens != null ? Number(step.usage.output_tokens) : NaN;
+    const out = Number.isFinite(topOut) && topOut > 0 ? topOut : nestedOut;
     if (Number.isFinite(out) && out > 0) total += Math.floor(out);
   }
   return total;
+}
+
+// agy's transcript records each failed model request it retries as an ERROR_MESSAGE whose error reads
+// "API error (attempt 1): stream reading error: unexpected EOF"; the retry follows a few seconds later.
+const AGY_RETRY_RE = /^API error \(attempt (\d+)\):[ \t]*([\s\S]*)$/;
+
+function failedStatus(status: unknown): boolean {
+  const norm = normalizeStepStatus(status);
+  return norm === "ERROR" || norm === "CANCELLED" || norm === "CANCELED";
+}
+
+/** The retry agy is in after the turn's newest steps (those past `baseMax`), or null. An ERROR_MESSAGE with agy's
+ *  retry prefix starts one; the failed model step written with it does not end it; any other step does (the retry
+ *  produced something), and so does an error without the prefix (agy gave up). */
+export function turnRetryFromSteps(steps: readonly LiveStepLike[] | undefined | null, baseMax = -1): LiveRetry | null {
+  if (!Array.isArray(steps) || !steps.length) return null;
+  let retry: LiveRetry | null = null;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step) continue;
+    const idx = typeof step.step_index === "number" && Number.isInteger(step.step_index) ? step.step_index : i;
+    if (idx <= baseMax) continue;
+    const type = normalizeStepType(step.type);
+    if (type === "ERROR_MESSAGE") {
+      const text = typeof step.error === "string" && step.error ? step.error : typeof step.content === "string" ? step.content : "";
+      const m = AGY_RETRY_RE.exec(text.trim());
+      const failed = m ? Number(m[1]) : 0;
+      retry = m && Number.isSafeInteger(failed) && failed >= 1 ? { error: (m[2] ?? "").trim(), attempt: failed + 1 } : null;
+      continue;
+    }
+    if (type === "PLANNER_RESPONSE" && failedStatus(step.status)) continue;
+    retry = null;
+  }
+  return retry;
 }
 
 export function createTurnLiveTracker({
@@ -106,6 +157,7 @@ export function createTurnLiveTracker({
   let thinking = false;
   let paused = false;
   let verb = "";
+  let retrying: LiveRetry | null = null;
   let hasActivity = false;
   let hasEmitted = false;
   let closed = false;
@@ -147,7 +199,11 @@ export function createTurnLiveTracker({
     if (verb) payload.verb = verb;
     if (elapsedS > 0) payload.elapsed_s = elapsedS;
     if (tokensDown > 0) payload.tokens_down = tokensDown;
-    if (thinking) payload.thinking = true;
+    if (retrying) {
+      // A retry keeps the counters; it is not thinking while it waits for the model again (docs/protocol "Live status").
+      payload.retry_error = retrying.error;
+      payload.retry_attempt = retrying.attempt;
+    } else if (thinking) payload.thinking = true;
     if (paused) payload.paused = true;
     return payload;
   }
@@ -183,7 +239,8 @@ export function createTurnLiveTracker({
 
   function scheduleEmit(): void {
     if (closed || !hasActivity || !isWatching()) return;
-    const wait = Math.max(0, lastEmitMs + throttleMs - now());
+    const elapsed = now() - lastEmitMs;
+    const wait = elapsed < 0 || elapsed >= throttleMs ? 0 : throttleMs - elapsed;
     if (wait === 0) {
       emitNow();
       return;
@@ -214,7 +271,8 @@ export function createTurnLiveTracker({
       hasActivity = true;
       const wasPaused = paused;
       const nextThinking = kind === "thought";
-      const phaseChanged = wasPaused || thinking !== nextThinking || !hasEmitted;
+      const phaseChanged = wasPaused || thinking !== nextThinking || !hasEmitted || retrying !== null;
+      retrying = null;
       activeTools.clear();
       paused = false;
       thinking = nextThinking;
@@ -230,7 +288,8 @@ export function createTurnLiveTracker({
       if (closed) return;
       hasActivity = true;
       activeTools.add(toolCallId || "__tool__");
-      const changed = !paused || thinking || verb !== "Working";
+      const changed = !paused || thinking || verb !== "Working" || retrying !== null;
+      retrying = null;
       paused = true;
       thinking = false;
       verb = "Working";
@@ -240,6 +299,16 @@ export function createTurnLiveTracker({
       if (closed) return;
       if (toolCallId) activeTools.delete(toolCallId);
       else activeTools.clear();
+    },
+    retry(next: LiveRetry | null): boolean {
+      if (closed) return false;
+      const error = next && typeof next.error === "string" ? next.error.trim() : "";
+      const attempt = next && Number.isSafeInteger(next.attempt) && next.attempt > 0 ? next.attempt : 0;
+      const value = attempt > 0 ? { error: error || "API Error", attempt } : null;
+      if (value?.error === retrying?.error && value?.attempt === retrying?.attempt) return false;
+      retrying = value;
+      if (value) hasActivity = true;
+      return emitNow();
     },
     calibrate(realTotal: number): boolean {
       if (closed || !Number.isFinite(realTotal) || realTotal <= 0) return false;

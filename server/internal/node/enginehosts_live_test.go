@@ -1,4 +1,4 @@
-//go:build enginehostslive
+//go:build enginehostslive && (!node_shard || node_launcher)
 
 package node
 
@@ -25,7 +25,7 @@ import (
 const liveRounds = 40
 
 func latencyNode(home string, hs ...host.Host) *Node {
-	n := &Node{home: home, paths: map[string]string{}, agents: map[string]host.Agent{}, panes: map[string]string{},
+	n := &Node{home: home, paths: map[string]string{}, agents: map[string]host.Agent{},
 		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
 	n.hosts = host.NewRegistry(hs...)
 	return n
@@ -40,7 +40,7 @@ func TestEngineHostsLiveLatency(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	hc := herdr.New()
-	hh := &herdrHost{c: hc}
+	hh := newTestHerdrHost(hc, nil)
 	if hh.Version(ctx) == "" {
 		t.Fatal("herdr not running: nothing to measure")
 	}

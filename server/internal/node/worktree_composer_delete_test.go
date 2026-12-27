@@ -1,3 +1,5 @@
+//go:build !node_shard || node_extgate
+
 package node
 
 import (
@@ -6,11 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
-var composerTestCapabilities = []string{"worktree.open-existing-branch.v2-request.v1", "worktree.create.exact-name.v1", "worktree.set.folder-parent.v1",
-	"worktree.remove-branch-policy.v1", "worktree.archive-failure-blocking.v1", "folder-workspace.unique-id-mutation.v1"}
+func composerTestCapabilities() []string {
+	return []string{"worktree.open-existing-branch.v2-request.v1", "worktree.create.exact-name.v1", "worktree.set.folder-parent.v1",
+		"worktree.remove-branch-policy.v1", "worktree.archive-failure-blocking.v1", "folder-workspace.unique-id-mutation.v1"}
+}
 
 type deleteFixture struct {
 	*orcaWorktreeFixture
@@ -70,7 +76,7 @@ func TestWorktreeDeletionKeepsBranchesAndRequiresActualCompletion(t *testing.T) 
 		return map[string]any{"removed": true}
 	})
 	res, err := w.confirm(t, token, map[string]any{"force": true})
-	if err != nil || res["removed"] != true || res["state"] != "removed" || !branchExists(t.Context(), w.repo, "disposable") {
+	if err != nil || res["removed"] != true || res["state"] != "removed" || !localws.BranchExists(t.Context(), w.repo, "disposable") {
 		t.Fatalf("completed removal: %v %v", res, err)
 	}
 	if _, err := w.confirm(t, token, nil); err == nil {
@@ -82,6 +88,13 @@ func TestWorktreeDeletionKeepsBranchesAndRequiresActualCompletion(t *testing.T) 
 	}
 }
 
+func TestWorktreeMutationsUseTheLocalInstance(t *testing.T) {
+	w := deletionNode(t)
+	orcaisotest.CheckWorkspaceTargets(t, w.o, w.main, w.child, func(method string, p map[string]any) (map[string]any, error) {
+		return request(t, w.n, method, p)
+	})
+}
+
 func TestWorktreeDeletionRefusesStaleOrUnsafePreview(t *testing.T) {
 	for _, scenario := range []string{"instance", "host", "branch", "filesystem", "dirty", "dirty-content", "head", "main", "children", "ambiguous", "expired"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -91,6 +104,8 @@ func TestWorktreeDeletionRefusesStaleOrUnsafePreview(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			now := time.Now()
+			w.n.workspaceState.SetDeletePreviewClock(func() time.Time { return now })
 			token := w.preview(t)
 			switch scenario {
 			case "instance":
@@ -121,9 +136,7 @@ func TestWorktreeDeletionRefusesStaleOrUnsafePreview(t *testing.T) {
 			case "ambiguous":
 				w.o.SetWorktrees(w.main, w.child, w.child)
 			case "expired":
-				composerDeletions.Lock()
-				composerDeletions.previews[token].created = time.Now().Add(-11 * time.Minute)
-				composerDeletions.Unlock()
+				now = now.Add(11 * time.Minute)
 			}
 			if scenario != "children" && scenario != "ambiguous" {
 				w.o.SetWorktrees(w.main, w.child)
@@ -162,7 +175,7 @@ func TestWorktreeDeletionRequiresSafetyCapabilitiesAndInstance(t *testing.T) {
 		t.Run(missing, func(t *testing.T) {
 			w := deletionNode(t)
 			caps := []string{}
-			for _, cap := range composerTestCapabilities {
+			for _, cap := range composerTestCapabilities() {
 				if cap != missing {
 					caps = append(caps, cap)
 				}
@@ -186,6 +199,8 @@ func TestWorktreeDeletionUnknownAndBackgroundOnlyReconcile(t *testing.T) {
 	for _, outcome := range []string{"background", "timeout", "false-completion", "catalog-only", "archive-failure"} {
 		t.Run(outcome, func(t *testing.T) {
 			w := deletionNode(t)
+			now := time.Now()
+			w.n.workspaceState.SetDeletePreviewClock(func() time.Time { return now })
 			token := w.preview(t)
 			w.o.Handle("worktree.rm", func(p map[string]any) any {
 				switch outcome {
@@ -237,6 +252,8 @@ func TestWorktreeDeletionFolderUnregisterKeepsDirectory(t *testing.T) {
 				w.o.Handle("repo.show", func(p map[string]any) any { return map[string]any{"repo": map[string]any{"kind": "folder"}} })
 			}
 			w.o.SetWorktrees(w.main, w.child)
+			now := time.Now()
+			w.n.workspaceState.SetDeletePreviewClock(func() time.Time { return now })
 			token := w.preview(t)
 			method := "worktree.rm"
 			if scoped {
@@ -282,7 +299,7 @@ func TestWorktreeDeletionExplicitBranchDeletionAndMainCheckoutGuard(t *testing.T
 		return map[string]any{"removed": true, "branchDeleted": true}
 	})
 	res, err := w.confirm(t, token, map[string]any{"delete_branch": true})
-	if err != nil || res["removed"] != true || res["branch_deleted"] != true || branchExists(t.Context(), w.repo, "disposable") {
+	if err != nil || res["removed"] != true || res["branch_deleted"] != true || localws.BranchExists(t.Context(), w.repo, "disposable") {
 		t.Fatalf("branch deletion result: %v %v", res, err)
 	}
 }
@@ -305,8 +322,8 @@ func TestWorktreeDeletionOfAFolderProjectsWorktree(t *testing.T) {
 	if err != nil || res["removed"] != true || res["state"] != "removed" {
 		t.Fatalf("delete: %v %v", res, err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) || !branchExists(t.Context(), w.repo, "task/todo_9") {
-		t.Fatalf("after: %v, branch kept %v", err, branchExists(t.Context(), w.repo, "task/todo_9"))
+	if _, err := os.Stat(path); !os.IsNotExist(err) || !localws.BranchExists(t.Context(), w.repo, "task/todo_9") {
+		t.Fatalf("after: %v, branch kept %v", err, localws.BranchExists(t.Context(), w.repo, "task/todo_9"))
 	}
 	if w.o.Count("worktree.rm") != 0 || w.o.Count("repo.rm") != 1 {
 		t.Fatalf("worktree.rm %d, repo.rm %d", w.o.Count("worktree.rm"), w.o.Count("repo.rm"))

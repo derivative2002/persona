@@ -10,10 +10,14 @@ import pty
 import re
 import select
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL = ROOT / 'scripts/deploy/install.sh'
@@ -76,7 +80,8 @@ class PersonaInstallTests(unittest.TestCase):
     def run_install(self, home, initial='fresh', extra=None, corrupt=False, link=None,
                     node=False, answers=None, legacy_artifacts=False, script=INSTALL, system=None, programs=(), release='1', args=(),
                     github_latest=False, no_python=False, release_tag=None):
-        target = {'Darwin': 'darwin', 'Linux': 'linux'}[system or platform.system()] + '-' + {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64'}[platform.machine()]
+        machine = 'aarch64' if system == 'HarmonyOS' else platform.machine()
+        target = {'Darwin': 'darwin', 'Linux': 'linux', 'HarmonyOS': 'linux'}[system or platform.system()] + '-' + {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64'}[machine]
         name = (FORMER_NAME + 'd-' if legacy_artifacts else 'personad-') + target
         with tempfile.TemporaryDirectory() as directory:
             downloads = Path(directory)
@@ -123,7 +128,7 @@ class PersonaInstallTests(unittest.TestCase):
                 if system:  # install.sh takes this system's branch, whichever machine runs the tests
                     uname = downloads / 'commands' / 'uname'
                     uname.parent.mkdir()
-                    uname.write_text(f'#!/bin/sh\ncase "$1" in -s) echo {system} ;; -m) echo {platform.machine()} ;; esac\n')
+                    uname.write_text(f'#!/bin/sh\ncase "$1" in -s) echo {system} ;; -m) echo {machine} ;; esac\n')
                     uname.chmod(0o755)
                     env['PATH'] = f'{uname.parent}:{env["PATH"]}'
                 if github_latest:
@@ -166,6 +171,55 @@ exec /usr/bin/curl -fsSL "http://127.0.0.1:{server.server_port}/$path" -o "$4"
                 server.server_close()
                 thread.join(timeout=5)
 
+    def test_harmony_uses_brew_for_missing_herdr(self):
+        if any(os.access(path, os.X_OK) for path in ('/opt/homebrew/bin/herdr', '/usr/local/bin/herdr', '/usr/bin/herdr', '/bin/herdr')):
+            self.skipTest('herdr already installed in a system directory')
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            tools = home / '.harmonybrew/bin'
+            tools.mkdir(parents=True)
+            (tools / 'selfsign').write_text('#!/bin/sh\nexit 0\n')
+            (tools / 'brew').write_text('#!/bin/sh\n[ "$*" = "install herdr" ] || exit 1\n'
+                                        'cp "$HOME/.harmonybrew/bin/selfsign" "$HOME/.harmonybrew/bin/herdr"\n')
+            for command in ('brew', 'selfsign'):
+                (tools / command).chmod(0o755)
+            result = self.run_install(home, system='HarmonyOS', link=LINK_FIXTURE, node=True, no_python=True,
+                                      extra={'PERSONA_ROLE': 'node', 'PERSONA_PAIR': 'fixture', 'PERSONA_SKIP_HERDR': '0'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(os.access(tools / 'herdr', os.X_OK))
+            self.assertIn('herdr: installed', result.stdout + result.stderr)
+
+    def test_harmony_installer_signs_verified_downloads_before_publishing(self):
+        for signer in ('selfsign', 'binary-sign-tool', 'missing', 'failed'):
+            with self.subTest(signer=signer), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                tools = home / '.harmonybrew/bin'
+                tools.mkdir(parents=True)
+                tool = tools / ('selfsign' if signer == 'failed' else signer)
+                tool.write_text('#!/bin/sh\necho "$*" >> "$HOME/signed"\n' +
+                                ('exit 1\n' if signer == 'failed' else 'exit 0\n'))
+                tool.chmod(0o755)
+                dest = home / '.persona/bin'
+                dest.mkdir(parents=True)
+                (dest / 'personad').write_text('previous')
+                result = self.run_install(home, system='HarmonyOS', link=LINK_FIXTURE, node=True, no_python=True,
+                                          extra={'PERSONA_ROLE': 'node', 'PERSONA_PAIR': 'fixture'})
+                if signer in ('missing', 'failed'):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('brew install ohos-selfsign', result.stderr)
+                    self.assertFalse((dest / 'persona-node').exists())
+                    self.assertEqual((dest / 'personad').read_text(), 'previous')
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (home / 'signed').read_text().splitlines()
+                self.assertEqual(len(calls), 3)
+                for call, program in zip(calls, ('persona-node', 'personad', 'persona-link')):
+                    self.assertTrue(call.endswith('/' + program + '-linux-arm64'), call)
+                    if signer == 'binary-sign-tool':
+                        self.assertEqual(call.split(), ['sign', '-selfSign', '1', '-inFile', call.split()[-1],
+                                                        '-outFile', call.split()[-1]])
+                self.assertEqual((home / 'link-calls').read_text().strip(), 'install --pair fixture')
+
     def test_new_install_and_repeated_upgrade_create_only_canonical_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -195,6 +249,31 @@ exec /usr/bin/curl -fsSL "http://127.0.0.1:{server.server_port}/$path" -o "$4"
                 self.assertTrue(url.startswith(pinned), url)
             self.assertTrue(any(url.endswith('/SHA256SUMS') for url in calls))
             self.assertTrue(any('/personad-' in url for url in calls))
+
+    def test_existing_hub_takes_over_the_pinned_release_only_after_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / '.persona'
+            binary = state / 'bin/personad'
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'previous')
+            config = state / 'hub.json'
+            original = json.dumps({'database_url': 'postgres://localhost/example', 'token': 'fixture'})
+            config.write_text(original)
+            for corrupt in (True, False):
+                result = self.run_install(home, github_latest=True, release='1.2.3', programs=HUB_PROGRAMS,
+                                          args=('--hub',), extra={'PERSONA_ROLE': ''}, corrupt=corrupt)
+                self.assertEqual(config.read_text(), original)
+                calls = home / 'personad-calls'
+                if corrupt:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(calls.exists())
+                    self.assertEqual(binary.read_bytes(), b'previous')
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls.read_text().splitlines().count('hub setup'), 1)
+                for program in HUB_PROGRAMS:
+                    self.assertIn('release 1.2.3', (binary.parent / program).read_text())
 
     def test_github_latest_with_a_trailing_slash_is_also_pinned(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -419,7 +498,7 @@ printf 'catalog placeholders preserved in all languages\n'
                 core.mkdir()
                 command = ('set -e\nCORE=' + json.dumps(str(core)) + '\n' + helper +
                            '\ncore_step build false\nprintf "full-release-continues\\n"\n')
-                result = subprocess.run(['bash', '-c', command], env={'PATH': '/usr/bin:/bin',
+                result = subprocess.run([host_bash.bash(), '-c', command], env={'PATH': '/usr/bin:/bin',
                                         'PERSONA_PUBLISH_CORE': publish_core}, capture_output=True, text=True, timeout=10)
                 if publish_core == '1':
                     self.assertNotEqual(result.returncode, 0)
@@ -437,7 +516,7 @@ printf 'catalog placeholders preserved in all languages\n'
         render = next(line for line in publisher.splitlines() if '--render-installer' in line)
         update_url = 'https://releases.example.test/owner/project/releases/latest/download'
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(['bash', '-c', render], cwd=ROOT,
+            result = subprocess.run([host_bash.bash(), '-c', render], cwd=ROOT,
                                     env=dict(os.environ, OUT=directory,
                                              PERSONA_PUBLISH_URL='https://site.example.test', UPDATE_URL=update_url),
                                     capture_output=True, text=True, timeout=10)
@@ -449,7 +528,7 @@ printf 'catalog placeholders preserved in all languages\n'
     def test_tag_publication_sets_publish_version_from_the_tag(self):
         publisher = (ROOT / 'scripts/release/publish.sh').read_text()
         assignment = next(line for line in publisher.splitlines() if line.startswith('VERSION='))
-        result = subprocess.run(['bash', '-c', assignment + '\nprintf "%s" "$VERSION"'],
+        result = subprocess.run([host_bash.bash(), '-c', assignment + '\nprintf "%s" "$VERSION"'],
                                 env={'PATH': '/usr/bin:/bin', 'VERSION': 'wrong-version',
                                      'PERSONA_RELEASE_VERSION': '1.2.3'},
                                 capture_output=True, text=True, timeout=10)
@@ -472,12 +551,12 @@ printf 'catalog placeholders preserved in all languages\n'
             served.write_text(json.dumps({'build': 202611110749, 'commit': 'fixture-commit'}))
             env = {'PATH': '/usr/bin:/bin', 'OUT': str(root / 'out'), 'BUILD': '202611110749',
                    'COMMIT': 'fixture-commit', 'host_bin': str(host), 'CALLS': str(root / 'calls')}
-            result = subprocess.run(['bash', '-c', block], env=env, capture_output=True, text=True, timeout=10)
+            result = subprocess.run([host_bash.bash(), '-c', block], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('release verify', (root / 'calls').read_text())
             (root / 'calls').unlink()
             env['COMMIT'] = 'different-commit'
-            result = subprocess.run(['bash', '-c', block], env=env, capture_output=True, text=True, timeout=10)
+            result = subprocess.run([host_bash.bash(), '-c', block], env=env, capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((root / 'calls').exists())
 
@@ -498,7 +577,7 @@ printf 'catalog placeholders preserved in all languages\n'
                          'persona-hub-linux-amd64', 'persona-manager-linux-amd64'):
                 (binaries / name).write_bytes(('fixture ' + name).encode())
             command = 'set -eu\nOUT=release-fixture\nVERSION=fixture\nRETRY_SAME_BUILD=0\n' + publisher[start:end]
-            result = subprocess.run(['bash', '-c', command], cwd=root,
+            result = subprocess.run([host_bash.bash(), '-c', command], cwd=root,
                                     env={'HOME': str(root), 'PATH': '/usr/bin:/bin'},
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -591,6 +670,17 @@ printf 'catalog placeholders preserved in all languages\n'
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('the node service stays on personad', result.stderr)
             self.assertTrue((home / '.persona/bin/persona-node').exists())
+
+    def test_linux_installs_sandbox_init_beside_the_server_or_node(self):
+        for role in ('hub', 'node'):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                result = self.run_install(home, system='Linux', programs=['persona-sandbox-init'],
+                                          extra={'PERSONA_ROLE': role}, node=True, link=LINK_FIXTURE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                directory = home / '.persona/bin'
+                self.assertTrue(os.access(directory / 'persona-sandbox-init', os.X_OK))
+                self.assertTrue((directory / ('personad' if role == 'hub' else 'persona-node')).is_file())
 
     def test_hub_gets_its_own_programs_with_personad(self):
         # The computer that runs the hub gets persona-hub and persona-manager with personad, the same release, on a new

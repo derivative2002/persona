@@ -10,11 +10,16 @@
 // Single source of truth for visibility across the desktop sidebar, collapsed rail, phone drawer, and Settings ›
 // General › Sidebar pages: everyday built-in pages (`TOP_PAGES`) stay in the list by default; extension pages whose
 // manifest names an active group stay in that group while fewer than EXTENSION_CAP extension pages are in the list;
-// every other page (other built-in pages, Settings, feature-module pages, and ungrouped extension pages) waits under
+// every other eligible page (Settings, feature-module pages, and ungrouped extension pages) waits under
 // More until switched on or moved into a group. Settings remains reachable from More, the assistant menu, ⌘K, and the
 // mobile tab bar. More appears only while it holds pages.
+//
+// The edits only Settings and its layout editor make (ordering, moving, turning a page on, the user's groups, putting
+// back a reset) and inList are in lib/sidebar-page-more.ts, which loads with them.
 import { useSyncExternalStore } from "react";
 import { feedCacheScope, scopedKey } from "./feed-cache";
+import { isExtensionPage, sidebarPageEnabled } from "./sidebar-eligibility";
+export { sidebarPageEnabled } from "./sidebar-eligibility";
 import { isProtectedNavPage } from "./sidebar-display";
 
 const KEY = "sidebar.pages";
@@ -36,8 +41,6 @@ export type PageGroup = { id: string; title?: string };
 export type SidebarPrefs = { order: string[]; shown: string[]; hidden: string[]; more?: boolean; groups?: PageGroup[]; assign?: Record<string, string>; removed?: string[] };
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
-
-const isExtensionPage = (k: string) => k.startsWith("p:");
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : []);
 
@@ -102,14 +105,48 @@ export function ordered(keys: readonly string[], order: readonly string[]): stri
   return out;
 }
 
-/** A page entry (or bare key) accepted by `inList`. */
-export type SidebarPageLike = string | { k: string; group?: { id: string; title: string }; top?: boolean };
+const LEGACY_HEALTH_PAGE_KEY = "health";
+const HEALTH_EXTENSION_PAGE_KEY = "p:health/home";
 
-/** Whether each page is in the sidebar list rather than waiting under More: explicit hidden/shown choices win, then a
- *  page assigned to a valid group stays in the list, then `TOP_PAGES`, then extension pages whose manifest names an
- *  active group while fewer than `EXTENSION_CAP` extension pages are in the list (counted in the order shown). */
-export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): Set<string> {
-  const items: { k: string; group?: { id: string; title: string }; top?: boolean }[] = pages.map((p) => (typeof p === "string" ? { k: p } : p));
+/** Project legacy built-in "health" sidebar placement onto standalone "p:health/home" at read time without mutating
+ *  stored prefs (preserving N-1 compatibility with native clients that still read "health"). Explicit "p:health/home"
+ *  choices always take precedence over the legacy fallback. */
+export function projectLegacyHealthPrefs(keys: readonly string[], prefs: SidebarPrefs): SidebarPrefs {
+  if (!keys.includes(HEALTH_EXTENSION_PAGE_KEY) || keys.includes(LEGACY_HEALTH_PAGE_KEY)) return prefs;
+  const hasOrder = prefs.order.includes(LEGACY_HEALTH_PAGE_KEY) && !prefs.order.includes(HEALTH_EXTENSION_PAGE_KEY);
+  const hasExplicitVisibility = prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY);
+  const inheritShown = !hasExplicitVisibility && prefs.shown.includes(LEGACY_HEALTH_PAGE_KEY);
+  const inheritHidden = !hasExplicitVisibility && !inheritShown && prefs.hidden.includes(LEGACY_HEALTH_PAGE_KEY);
+  const inheritAssign = prefs.assign?.[HEALTH_EXTENSION_PAGE_KEY] === undefined && prefs.assign?.[LEGACY_HEALTH_PAGE_KEY] !== undefined;
+  if (!hasOrder && !inheritShown && !inheritHidden && !inheritAssign) return prefs;
+  return {
+    ...prefs,
+    ...(hasOrder ? { order: prefs.order.map((k) => (k === LEGACY_HEALTH_PAGE_KEY ? HEALTH_EXTENSION_PAGE_KEY : k)) } : {}),
+    ...(inheritShown ? { shown: [...prefs.shown, HEALTH_EXTENSION_PAGE_KEY] } : {}),
+    ...(inheritHidden ? { hidden: [...prefs.hidden, HEALTH_EXTENSION_PAGE_KEY] } : {}),
+    ...(inheritAssign ? { assign: { ...prefs.assign, [HEALTH_EXTENSION_PAGE_KEY]: prefs.assign![LEGACY_HEALTH_PAGE_KEY]! } } : {}),
+  };
+}
+
+/** Project a legacy built-in "health" sidebar omission onto standalone "p:health/home" at read time so upgraded users
+ *  who previously hid Health do not see the replacement extension page reappear unexpectedly (nor see a duplicate
+ *  dormant "health" row once "p:health/home" is installed). If the user has an explicit "p:health/home" placement
+ *  (shown or hidden) or already omits "p:health/home", the explicit state wins. */
+export function projectLegacyHealthOmitted(keys: readonly string[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+  if (!omitted?.size || !omitted.has(LEGACY_HEALTH_PAGE_KEY)) return omitted;
+  if (!keys.includes(HEALTH_EXTENSION_PAGE_KEY) || keys.includes(LEGACY_HEALTH_PAGE_KEY)) return omitted;
+  const next = new Set(omitted);
+  next.delete(LEGACY_HEALTH_PAGE_KEY);
+  const hasExplicit = prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY);
+  if (!hasExplicit) next.add(HEALTH_EXTENSION_PAGE_KEY);
+  return next;
+}
+
+/** A page entry (or bare key) accepted by `inList`. */
+export type SidebarPageLike = string | { k: string; modulePage?: boolean; group?: { id: string; title: string }; top?: boolean };
+
+function listedPages(items: readonly Exclude<SidebarPageLike, string>[], rawPrefs: SidebarPrefs): Set<string> {
+  const prefs = projectLegacyHealthPrefs(items.map((p) => p.k), rawPrefs);
   const ids = new Set(pageGroups(items, prefs).map((g) => g.id));
   const shown = new Set(prefs.shown);
   const hidden = new Set(prefs.hidden);
@@ -134,11 +171,13 @@ export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): 
 
 /** The pages split as the sidebar draws them: the list, then what waits under More, both in the user's order; `keys`:
  *  every page's key in that order (what a move hands to `placePage`). */
-export function arrangePages<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs): { shown: T[]; more: T[]; keys: string[] } {
-  const byKey = new Map(pages.map((p) => [p.k, p]));
-  const keys = ordered(pages.map((p) => p.k), prefs.order);
+export function arrangePages<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], rawPrefs: SidebarPrefs): { shown: T[]; more: T[]; keys: string[] } {
+  const prefs = projectLegacyHealthPrefs(pages.map((p) => p.k), rawPrefs);
+  const eligible = pages.filter((p) => sidebarPageEnabled(p, prefs));
+  const byKey = new Map(eligible.map((p) => [p.k, p]));
+  const keys = ordered(eligible.map((p) => p.k), prefs.order);
   const all = keys.map((k) => byKey.get(k)!);
-  const listed = inList(all, prefs);
+  const listed = listedPages(all, prefs);
   return { shown: all.filter((p) => listed.has(p.k)), more: all.filter((p) => !listed.has(p.k)), keys };
 }
 
@@ -159,7 +198,10 @@ export function pageGroups(pages: readonly { group?: { id: string; title: string
 }
 
 /** The pages split into their groups, in order, and what waits under More (drawn at the end of Pages). */
-export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], rawPrefs: SidebarPrefs, rawOmitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+  const pageKeys = pages.map((p) => p.k);
+  const prefs = projectLegacyHealthPrefs(pageKeys, rawPrefs);
+  const omitted = projectLegacyHealthOmitted(pageKeys, rawPrefs, rawOmitted);
   const { shown, more, keys } = arrangePages(pages, prefs);
   const groups = pageGroups(pages, prefs);
   const ids = new Set(groups.map((g) => g.id));
@@ -272,13 +314,6 @@ export function setPageShown(k: string, on: boolean) {
   save((p) => ({ ...p, shown: on ? [...p.shown.filter((x) => x !== k), k] : p.shown.filter((x) => x !== k), hidden: on ? p.hidden.filter((x) => x !== k) : [...p.hidden.filter((x) => x !== k), k] }));
 }
 
-/** A page the user has just turned on in Settings (Messages, Starred, the workflow board, a feature module's page)
- *  goes in the list on top, where they see it, unless they already put it somewhere (under More or in a group):
- *  their own placement wins (the owner, 2026-12-01). */
-export function showTurnedOnPage(k: string) {
-  save((p) => p.shown.includes(k) || p.hidden.includes(k) || p.assign?.[k] !== undefined ? p : { ...p, shown: [...p.shown, k] });
-}
-
 /** The most keys the hub takes in a list (server/internal/assistant/navigation.go sidebarPagesMost). */
 const MOST_KEYS = 256;
 
@@ -302,11 +337,6 @@ export function keepAbsent(order: readonly string[], next: readonly string[]): s
   out.push(...now.slice(i));
   let spare = MOST_KEYS - now.length;
   return out.length <= MOST_KEYS ? out : out.filter((k) => present.has(k) || spare-- > 0);
-}
-
-/** The whole order, as the list now has it (`keys`: every page there is now); a page not there now keeps its place. */
-export function setPageOrder(keys: readonly string[]) {
-  save((p) => ({ ...p, order: keepAbsent(p.order, keys) }));
 }
 
 /** Where `placePage` puts a page: next to page `near` (before it, or `after` it), and in group `group` ("" the list's
@@ -336,17 +366,6 @@ export function placePage(keys: readonly string[], k: string, place: PagePlace) 
   });
 }
 
-/** Moves `k` one place up (-1) or down (+1) among `keys` (the order shown). */
-export function movePage(keys: readonly string[], k: string, by: -1 | 1) {
-  const i = keys.indexOf(k);
-  const j = i + by;
-  if (i < 0 || j < 0 || j >= keys.length) return;
-  placePage(keys, k, { near: keys[j], after: by === 1 });
-}
-
-/** Puts back choices as they were (a removed group's Undo). */
-export const restoreSidebarPrefs = (p: SidebarPrefs) => save(() => p);
-
 /** Back to the defaults: order, list, More and groups as if nothing had been chosen. Returns the choices it replaced,
  *  for an Undo (`undoSidebarReset`). */
 export function resetSidebarPrefs(): SidebarPrefs {
@@ -371,49 +390,6 @@ const listed = (ids: readonly string[], p: SidebarPrefs): PageGroup[] => {
   if (!order.includes("")) order.unshift("");
   return ordered(ids, order).map((id) => p.groups?.find((g) => g.id === id) ?? { id });
 };
-
-/** Fill the saved slots of the visible groups. Groups from other assistants keep their slots and metadata. */
-function withPageGroups(p: SidebarPrefs, visible: PageGroup[]): SidebarPrefs {
-  const stored = p.groups ?? [];
-  const order = stored.map((g) => g.id);
-  if (!order.includes("")) order.unshift(""); // Pages is first until explicitly moved.
-  const byId = new Map([...stored, ...visible].map((g) => [g.id, g]));
-  const groups = keepAbsent(order, visible.map((g) => g.id)).map((id) => byId.get(id) ?? { id });
-  return { ...p, groups };
-}
-
-/** Makes a group of the user's own at the end, named `title`; its id. */
-export function addPageGroup(ids: readonly string[], title: string): string {
-  const id = `u:${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
-  save((p) => withPageGroups(p, [...listed(ids, p), { id, title: title.trim() }]));
-  return id;
-}
-
-/** Names group `id` `title` (a blank one gives an extension's group its own name back). */
-export function renamePageGroup(ids: readonly string[], id: string, title: string) {
-  save((p) => {
-    const name = title.trim();
-    const groups = listed(ids, p).map((g) => {
-      if (g.id !== id) return g;
-      const { title: _previous, ...group } = g;
-      return name ? { ...group, title: name } : group;
-    });
-    return withPageGroups(p, groups);
-  });
-}
-
-/** Moves group `id` one place up (-1) or down (+1). */
-export function movePageGroup(ids: readonly string[], id: string, by: -1 | 1) {
-  const near = ids[ids.indexOf(id) + by];
-  if (!ids.includes(id) || near === undefined) return;
-  save((p) => {
-    const groups = listed(ids, p);
-    const moved = groups.find((g) => g.id === id)!;
-    const rest = groups.filter((g) => g.id !== id);
-    rest.splice(rest.findIndex((g) => g.id === near) + (by === 1 ? 1 : 0), 0, moved);
-    return withPageGroups(p, rest);
-  });
-}
 
 /** Removes group `id`: its pages go back to where they would be without it (their extension's group, else Pages). An
  *  extension's group stays away until Reset. Pages cannot be removed. */
@@ -460,3 +436,6 @@ export function useSidebarPrefs(): SidebarPrefs {
 }
 
 export const useSidebarOmitted = () => useSyncExternalStore(subscribe, getSidebarOmitted, getSidebarOmitted);
+
+// For lib/sidebar-page-more.ts only: the Settings half, which loads with Settings rather than with the first screen.
+export { listedPages, save, listed };

@@ -8,6 +8,7 @@ import type { UIPush } from "../../lib/extension-ui";
 import { useExtensionPlaceLookup, useExtensionSlot } from "../../lib/extension-slots";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { navigate, routeAt, stripExtensionState, type Route } from "../../lib/router";
+import { isExtensionPanel, toggleExtensionPanel, usePanel } from "../../lib/panel";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Loading } from "../../ui/atoms";
@@ -21,8 +22,9 @@ export { NavPageIcon, type NavPageIconProps } from "./NavPageIcon";
 
 // The extension page is its own chunk (#1794): App.tsx reaches this file for the sidebar's and the nav page's icons and
 // titles, and the first screen draws no extension UI. A page, a card and a section (ExtensionPlaces.tsx) each wait under
-// their own Suspense (the page keeps its top bar) with the Loading that ExtensionUI shows while it asks for its view.
-export const ExtensionUI = lazyPage(() => import("../settings/ExtensionView").then((m) => m.ExtensionUI), { routes: ["extension"] });
+// their own Suspense (the page keeps its top bar) with the Loading that ExtensionUI shows while it asks for its view. Not
+// a `page`: the side panel (ExtensionSidePanel.tsx) draws it beside the conversation.
+export const ExtensionUI = lazyPage(() => import("../settings/ExtensionView").then((m) => m.ExtensionUI), { routes: ["extension"], page: false });
 
 /** A nav_page's icon from the fixed vocabulary, as one of the web's icons: the glyph a row draws for the name (#16281),
  *  and `map`; unknown: the extension's. */
@@ -49,6 +51,10 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   const slotManager = picked ?? undefined;
   const findPlace = useExtensionPlaceLookup(slotManager);
   const navPages = useExtensionSlot("nav_page", slotManager);
+  // the extension's side panel page (side_panel): this page offers to open it beside whatever page comes next
+  const sidePanel = useExtensionSlot("side_panel", slotManager).find((p) => p.extension === extension && p.id !== ui);
+  const panel = usePanel();
+  const panelOpen = !!sidePanel && isExtensionPanel(panel, extension, sidePanel.id);
   const place = findPlace(extension, ui);
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "offline");
   const [n, setN] = useState(0);
@@ -100,11 +106,13 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   const name = owned ? undefined : nameBesideTitle(place?.extension_name, title);
   // one heading, under which a Dashboards page adds its ownership line
   const heading = <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{title}</h1>;
-  // Custom bundles and links to a Dashboards page use the full page route.
+  // Custom bundles and full-page links to a Dashboards page use the full page route; sheets stay in-place overlays.
   const openPage = useCallback(
     (p: UIPush) => {
       if (!p.ui || p.ui === ui) return false;
-      if (pages ? p.state : !findPlace(extension, p.ui)?.web_bundle) return false;
+      const isBundle = Boolean(findPlace(extension, p.ui)?.web_bundle);
+      if (p.presentation === "sheet" && !isBundle) return false;
+      if (pages ? p.state : !isBundle) return false;
       navigate(pageRoute(extension, p.ui, p.state));
       return true;
     },
@@ -156,8 +164,16 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
         ) : (
           heading
         )}
-        {name && <span className="hidden min-w-0 truncate text-[12px] text-ink-3 sm:inline">{name}</span>}
+        {name && <span className="hidden min-w-0 truncate text-label text-ink-3 sm:inline">{name}</span>}
         <span className="flex-1" />
+        {sidePanel && (
+          <IconButton
+            icon="sidebar"
+            label={t(panelOpen ? "extensions-extensionslots.side_panel_close" : "extensions-extensionslots.side_panel_open")}
+            pressed={panelOpen}
+            onClick={() => toggleExtensionPanel(extension, sidePanel.id, slotManager)}
+          />
+        )}
         <IconButton icon="retry" label={t("extensions-extensionslots.redraw")} onClick={() => setN((x) => x + 1)} />
       </header>
       <div
@@ -170,7 +186,7 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
           className={cx(
             "flex flex-col",
             fullViewport
-              ? "min-h-0 w-full flex-1 p-2 sm:p-3"
+              ? "min-h-0 w-full flex-1"
               : cx("mx-auto px-4 py-6 sm:px-8", wide ? "max-w-[1680px]" : "max-w-[880px]"),
           )}
         >

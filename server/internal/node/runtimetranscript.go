@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
+	"time"
+	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -28,6 +32,74 @@ func (h *runtimeConn) setEarlier(m map[string][]string) {
 	h.mu.Lock()
 	h.earlier = m
 	h.mu.Unlock()
+}
+
+// setBackgroundHeld replaces the background tasks this runtime still holds for its sessions with transcripts.
+func (h *runtimeConn) setBackgroundHeld(m map[string][]string) {
+	h.mu.Lock()
+	h.held = m
+	h.mu.Unlock()
+}
+
+// backgroundHeldOf is the background tasks the runtime answering for session id still holds for it, as its last list
+// said (background_held); ok is false when that row said nothing, and for a session no runtime answers for now.
+func (b *runtimeRegistry) backgroundHeldOf(id string) (held []string, ok bool) {
+	if b == nil || id == "" {
+		return nil, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.owner[id]
+	if h == nil {
+		return nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	held, ok = h.held[id]
+	return held, ok
+}
+
+// backgroundHeldMost is the most task ids one row's background_held keeps.
+const backgroundHeldMost = 64
+
+// cleanBackgroundHeld is ids without blanks, ids no background task has, repeats and those past backgroundHeldMost;
+// never nil, as a row that said [] holds none.
+func cleanBackgroundHeld(ids []string) []string {
+	out := make([]string, 0, min(len(ids), backgroundHeldMost))
+	for _, id := range ids {
+		if len(out) == backgroundHeldMost {
+			break
+		}
+		if id = strings.TrimSpace(id); id != "" && len(id) <= 128 && !strings.ContainsFunc(id, unicode.IsSpace) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// endUnheldBackground ends the background commands and Monitors of s, a runtime session whose turn is over, that the
+// runtime no longer holds (#31310): Stop in T3 Code ended them with the session that ran them, and the transcript,
+// which has no notification for them, still has them running. at is their last sign of life: the row's last update.
+func endUnheldBackground(s *proto.Session, held []string, at time.Time) {
+	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || len(s.Background) == 0 {
+		return
+	}
+	gone := map[proto.BackgroundTaskID]time.Time{}
+	for _, t := range s.Background {
+		if t.ID == "" || t.Kind != proto.BackgroundTaskKindShell && t.Kind != proto.BackgroundTaskKindMonitor ||
+			slices.Contains(held, string(t.ID)) {
+			continue
+		}
+		end := at
+		if !t.StartedAt.IsZero() && end.Before(t.StartedAt) {
+			end = t.StartedAt
+		}
+		if out := lastOutput([]proto.BackgroundTask{t}); out.After(end) {
+			end = out
+		}
+		gone[t.ID] = end
+	}
+	endGone(s, gone)
 }
 
 // earlierOf is the Claude sessions the conversation of session id ran in before its transcript, newest first, as the
@@ -116,8 +188,8 @@ func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
 }
 
 // t3codeThreadOf is the T3 Code thread live claude c runs (a thread on Claude): the T3 Code bridge's one row naming c's
-// Claude session as its transcript, when c is a child of the running T3 server. "" otherwise, two rows included: a
-// claude elsewhere that resumed the session (in a terminal, or under a thread's own claude) speaks for itself.
+// Claude session as its transcript, when the running T3 server started c directly or through its launcher.
+// Return "" for ambiguous rows or a Claude elsewhere resuming the session, including a nested Claude.
 func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) string {
 	if n.runtimes == nil || c.SessionID == "" {
 		return ""
@@ -139,7 +211,7 @@ func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) strin
 		return ""
 	}
 	st, ok := t3codeServerOf(t3codeHome())
-	if p, err := parent(c.pid); !ok || err != nil || p != st.PID {
+	if !ok || !st.LaunchedClaude(c.pid, parent, updateProcessArgv, processExecutable) {
 		return ""
 	}
 	return rows[0]
@@ -190,6 +262,8 @@ func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method
 			_, _ = call("session.unwatch", map[string]any{"session_id": p.SessionID})
 		}
 		return okResult(nil), nil, true
+	case method == proto.MethodSessionSwarm:
+		return proto.EmptySwarmBoard(p.SessionID), nil, true
 	case method == "session.info":
 		info, err := n.sessionInfo(ctx, p.SessionID)
 		if err != nil || sub {
@@ -274,7 +348,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if err != nil {
 		return ""
 	}
-	m := n.meta(p, st)
+	m := n.metaOfRow(p, st, s)
 	if s.Title == "" || s.Title == "Claude Code" {
 		s.Title = m.title
 	}
@@ -289,17 +363,19 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if words := snippet(m.lastText); words != "" {
 		s.LastText = words
 	}
+	m.putQuietEnd(s)
 	s.Rev = st.Size()
 	if u := lastUsed(m, st); u.After(s.UpdatedAt) {
 		s.UpdatedAt = u.UTC()
 	}
 	m.putActivity(s)
 	s.WokeByTask = m.wake
-	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
-		s.Queued = m.queue
-	}
+	runtimeextras.TranscriptQueue(s, m.queue)
 	own := s.Background
-	n.setBackground(s, m) // as for a pane's session: its workflows, and the background tasks not shown as them
+	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
+	if held, ok := n.runtimes.backgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)
+		endUnheldBackground(s, held, s.UpdatedAt)
+	}
 	// Paseo's native inventory can name the same Claude task as the transcript. Keep the transcript's richer
 	// details (including its local output file), and add only work it does not already describe.
 	seen := make(map[proto.BackgroundTaskID]bool, len(s.Background)+len(own))

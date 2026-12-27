@@ -19,6 +19,7 @@ Starts scripts/mock/mock_hub.py on a free port with a HOME of its own (MOCK_EXTE
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -30,6 +31,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "mock"))
+import mock_process  # noqa: E402
 
 
 def free_port():
@@ -43,6 +46,7 @@ class MockHubManagersTests(unittest.TestCase):
     def setUpClass(cls):
         cls.port = free_port()
         cls.home = tempfile.mkdtemp(prefix="mock-managers-")
+        cls.addClassCleanup(shutil.rmtree, cls.home, ignore_errors=True)
         env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
         env.update(HOME=cls.home, PORT=str(cls.port), MOCK_EXTENSIONS="1", MOCK_MANAGER_NAS="1", MOCK_ADD_COMPUTER="1",
                    MOCK_ADD_COMPUTER_JOIN="0", MOCK_CHANNELS="1")
@@ -60,11 +64,7 @@ class MockHubManagersTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.proc.terminate()
-        try:
-            cls.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            cls.proc.kill()
+        mock_process.stop(cls.proc, timeout=10)
 
     def call(self, method, path, body=None, content_type="application/json", manager=None):
         headers = {"Authorization": "Bearer mock", "Content-Type": content_type}

@@ -19,6 +19,7 @@ import { isRecordingInProgress, useLiveRecordingRunning } from "../../views/know
 import { t } from "../../i18n";
 import { hasMaterial, meetingRunning } from "./meeting-thread";
 import { RecordingAsks } from "./RecordingAsks";
+import { RecordingCompanionReview } from "./RecordingCompanionReview";
 import { MeetingAttendance, MeetingPrivate, RecordingConversation, useRecordingMeeting } from "./RecordingConversation";
 import { RecordingDayRecap } from "./RecordingDayRecap";
 import { RecordingHandoffDialog, RecordingHandoffRow, useRecordingHandoff, type MeetingHandoff } from "./RecordingHandoff";
@@ -132,6 +133,8 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
         <RecordingConversation detail={d} rec={rec} meeting={meeting} auth={auth} current={current} manager={manager} />
         {/* A room meeting's questions are in its thread; a #2981 meeting's stay here. */}
         {!meeting.roomMeeting && <RecordingAsks detail={d} rec={rec} auth={auth} current={current} />}
+        {/* Owner-private real-time explanations & direct private Q&As from the meeting. */}
+        <RecordingCompanionReview detail={d} rec={rec} onJump={jumpToTranscript} />
         <RecordingArtifacts rec={rec} artifacts={artifacts} highlighted={highlighted} />
         <RecordingPhotos rec={rec} photos={meeting.photos} highlighted={highlighted} />
       </>
@@ -243,19 +246,19 @@ function RecordingFacts({ rec, roomMeeting, attendance }: { rec: RecordingView; 
     <section>
       <Card>
         {rows.map(([k, v]) => (
-          <div key={k} className="flex items-center gap-3 px-4 py-2.5 text-[13px]">
+          <div key={k} className="flex items-center gap-3 px-4 py-2.5 text-meta">
             <span className="flex-1 text-ink-2">{k}</span>
             <span className="whitespace-nowrap text-ink tabular-nums">{v}</span>
           </div>
         ))}
         {rec.attendance && !roomMeeting && (
-          <div className="flex items-center gap-3 px-4 py-2.5 text-[13px]">
+          <div className="flex items-center gap-3 px-4 py-2.5 text-meta">
             <span className="flex-1 whitespace-nowrap text-ink-2">{t("recording.recording_attending")}</span>
             <AttendingSession session={rec.attendingSession} />
           </div>
         )}
       </Card>
-      {rec.partial && <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("recording.recording_partial")}</p>}
+      {rec.partial && <p className="mt-1.5 px-1 text-submeta leading-relaxed text-ink-3">{t("recording.recording_partial")}</p>}
     </section>
   );
 }

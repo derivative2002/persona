@@ -1,46 +1,63 @@
 package models
 
 import (
-	"fmt"
-
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ---- which agents take a permission mode and an effort at their start (#7559) ----
-//
-// The hub matches what the node does with a permission mode or effort a start names (node/control.go):
-//   - work agents (proto.WorkAgentTypes: pi, cursor, #8151) start anyway, the two ignored. The hub drops them too:
-//     no default mode, no tier's effort, and one the caller names is left out rather than refused. agy is the
-//     exception: it takes both, in a terminal as at its ACP runtime, and runs in Allow all by default (allowAll).
-//   - traex takes effort, and omp takes neither. Both refuse an explicit permission mode here before starting.
-//   - every other agent keeps what the start sends: Claude Code (--permission-mode, --effort), Codex (its sandbox and
-//     reasoning effort), an agent a runtime starts (paseo, whose bridge maps the mode, #8141), and "" (the hub can't
-//     tell what the launcher runs). The node judges those: nothing is dropped or refused on a guess.
-// For the first two a writable task runs without a mode, and a read-only one relies on the read-only constraint every
-// read-only task's first message carries (prompts.RenderReadonlyTaskConstraint), the same constraint a Claude-family
-// launcher, which starts in bypassPermissions, relies on.
+func StartTakesModes(agent string) bool { return dispatchcap.StartTakesModes(agent) }
 
-// StartTakesModes reports whether a start takes a Persona permission mode.
-// Antigravity (agy) and Cursor run via ACP runtimes and support permission modes and effort.
-func StartTakesModes(agent string) bool {
-	return agent == "agy" || agent == "cursor" || (!proto.IsWorkAgentType(agent) && !proto.IsNoModeAgentType(agent))
+func StartTakesModesFor(agent string, listed proto.PermissionModeSet) bool {
+	return dispatchcap.StartTakesModesFor(agent, listed)
 }
 
-func StartTakesEffort(agent string) bool {
-	return agent == "traex" || StartTakesModes(agent)
-}
-
-// StartModesRefused is the refusal of a permission mode or effort the caller named for a launcher whose agent the node
-// refuses them for (traex, omp); nil when it named none, or for a work agent, which the node starts without them.
-func StartModesRefused(launcher, agent, permission, effort string) error {
-	switch {
-	case !proto.IsNoModeAgentType(agent):
-		return nil
-	case permission != "":
-		return fmt.Errorf("launcher %s runs %s, which takes no permission mode (%s): leave permission out; "+
-			"set readonly true for a task that only reads, and its first message carries the read-only constraint", launcher, agent, permission)
-	case effort != "" && !StartTakesEffort(agent):
-		return fmt.Errorf("launcher %s runs %s, which takes no effort (%s): leave effort out", launcher, agent, effort)
+// A pi companion's advertised modes are capabilities, not grants. In particular a
+// replay must not carry an earlier writable mode across a narrower resolution.
+func (a StartAgent) resolvedMode(mode string, r assistantwire.ResolvedLaunchWire) string {
+	if a.Agent == "pi" {
+		if r.EnforcesReadonly() {
+			return a.StartMode(proto.ModePlan)
+		}
+		if r.Capability == "workspace" && mode == proto.ModeBypass {
+			return ""
+		}
 	}
-	return nil
+	return a.StartMode(mode)
+}
+
+// TaskStartMode settles the final node mode after placement and any launcher switch.
+func (a StartAgent) TaskStartMode(mode, capability string, r assistantwire.ResolvedLaunchWire, caller *string, readonly bool, fallback func() string) string {
+	if !a.TakesModes() {
+		return ""
+	}
+	if a.Agent == "pi" && (readonly || capability == "readonly" || r.Capability == "readonly") {
+		return a.StartMode(proto.ModePlan)
+	}
+	if dispatchcap.IsPlanCapability(capability) {
+		mode = proto.ModePlan
+	}
+	if mode == "" {
+		mode = dispatchcap.TaskWorkspaceMode(capability, r, caller, readonly)
+	}
+	if mode == "" {
+		if a.AllowAll() {
+			mode = proto.ModeBypass
+		} else {
+			mode = fallback()
+		}
+	}
+	if a.Agent == "pi" {
+		if capability == "workspace" && mode == proto.ModeBypass {
+			return ""
+		}
+		return a.resolvedMode(mode, r)
+	}
+	return mode
+}
+
+func StartTakesEffort(agent string) bool { return dispatchcap.StartTakesEffort(agent) }
+
+func StartModesRefused(launcher, agent, permission, effort string) error {
+	return dispatchcap.StartModesRefused(launcher, agent, permission, effort)
 }

@@ -10,6 +10,8 @@ import java.net.UnknownHostException
 import java.security.cert.CertificateException
 import javax.net.ssl.SSLPeerUnverifiedException
 import okhttp3.Response
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 enum class HubError {
     AddressNotFound, ConnectionRefused, Unreachable, Timeout, CertificateMismatch,
@@ -28,7 +30,7 @@ class HubFailure(
     override val code: String? = null,
     val retryable: Boolean = true,
     override val delivered: String? = null,
-    val retryAfterSeconds: Long? = null,
+    override val retryAfterSeconds: Long? = null,
     cause: Throwable? = null,
     /** The input the hub refused (`field` of its error body) and its reason (`message`), when it names one. */
     val field: String? = null,
@@ -39,7 +41,7 @@ class HubFailure(
     val original: String? = null,
     val requestId: String? = null,
     /** Blocking terminal dialog title reported by the node or hub on a `dialog_open` refusal. */
-    val dialog: String? = null,
+    override val dialog: String? = null,
     /** Localized plain-language explanation written by the hub naming the computer, cause, and remedy. */
     val userMessage: String? = null,
     /** Target computer display name reported by the hub error body, when known. */
@@ -47,6 +49,11 @@ class HubFailure(
     override val todoId: String? = null,
     override val todoTitle: String? = null,
     override val todoUrl: String? = null,
+    override val recorded: Boolean = false,
+    /** Target Agent computer reported on a terminal refusal, when known. */
+    override val machineId: String? = null,
+    /** Target Agent session reported on a terminal refusal, when known. */
+    override val sessionId: String? = null,
 ) : IOException(message, cause), persona.core.contracts.api.HubCodedFailure {
     override val rawBody: String? get() = body
     companion object {
@@ -83,14 +90,21 @@ class HubFailure(
                 if (error.contentLength() > MaxErrorBodyBytes)
                     throw HubFailure(HubError.Protocol, status = response.code)
                 error.string()
-            } else runCatching { response.peekBody(MaxErrorBodyBytes).string() }.getOrNull()
+            } else runCatching {
+                response.peekBody(MaxErrorBodyBytes + 1).use { if (it.contentLength() <= MaxErrorBodyBytes) it.string() else null }
+            }.getOrNull()
             val body = raw?.let { runCatching { JsonCodec.decodeFromString<ErrorBody>(it) }.getOrNull() }
+            // A structured refusal may omit display text. Keep its code before classifying the status.
+            val wireCode = body?.code ?: raw?.let {
+                val obj = runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull()
+                (obj?.get("code") as? JsonPrimitive)?.takeIf { code -> code.isString }?.content
+            }
             val path = response.request.url.encodedPath
             val knowledge = path == "/api/v1/kb" || path.startsWith("/api/v1/kb/") || path == "/api/v1/kb-search" ||
                 path == "/api/v1/recordings" || path.startsWith("/api/v1/recordings/")
             // Pre-code hubs returned this exact internal refusal. No substring matching or unrelated routes.
             val code = if (knowledge && response.code == 503 && body?.code == "internal" && body.detail == "the knowledge base is off")
-                "kb_disabled" else body?.code
+                "kb_disabled" else wireCode
             val kind = when {
                 code == "tls_required" -> HubError.TlsRequired
                 // A coded 403 refuses this request (a read-only device, a grant, `declined`, an expired install preview's
@@ -109,10 +123,13 @@ class HubFailure(
                 kind, body?.error ?: "HTTP ${response.code}", response.code, code,
                 retryable = !terminal && (body?.retryable ?: (response.code >= 500 || response.code in setOf(408, 429))),
                 delivered = body?.delivered,
+                recorded = body?.recorded == true,
                 retryAfterSeconds = response.header("Retry-After")?.toLongOrNull()?.coerceAtLeast(0),
                 field = body?.field, detail = body?.message, body = raw, original = body?.detail,
                 requestId = response.header("X-Request-Id"),
                 dialog = body?.dialog?.trim()?.takeIf { it.isNotEmpty() },
+                machineId = body?.machineId?.trim()?.takeIf { it.isNotEmpty() },
+                sessionId = body?.sessionId?.trim()?.takeIf { it.isNotEmpty() },
                 userMessage = body?.userMessage?.trim()?.takeIf { it.isNotEmpty() },
                 machineName = body?.machineName?.trim()?.takeIf { it.isNotEmpty() },
                 todoId = body?.todoId?.trim()?.takeIf { it.isNotEmpty() },

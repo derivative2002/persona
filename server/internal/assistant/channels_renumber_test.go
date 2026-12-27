@@ -21,7 +21,7 @@ import (
 // renumberHub simulates a transcript whose history generation, items, and optional committed_to_seq evolve across an
 // active synthetic turn and its shorter exported transcript.
 type renumberHub struct {
-	Hub
+	Hub            Hub
 	mu             sync.Mutex
 	history        string
 	items          []proto.Item
@@ -32,7 +32,7 @@ type renumberHub struct {
 	interrupted    int
 }
 
-func (h *renumberHub) DeviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error) {
+func (h *renumberHub) deviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error) {
 	if p.Method == "session.interrupt" {
 		h.mu.Lock()
 		h.interrupted++
@@ -135,7 +135,7 @@ func renumberChannelService(t *testing.T, h *renumberHub, sendFn func(map[string
 	st := &memStore{}
 	h.Hub.(*fakeHub).settings = &Settings{MachineID: "server", Main: "s1"}
 	h.Hub.(*fakeHub).setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
-	s := withSettings(t, h.Hub.(*fakeHub), New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, h.Hub.(*fakeHub), New(Options{Hub: &hubOver{Hub: h.Hub, deviceCall: h.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 	return s, &sent
 }
 
@@ -363,7 +363,7 @@ func TestChannelRunAnchorsToCommittedToSeqDuringActiveAgyTurn(t *testing.T) {
 	}
 }
 
-// Progress tracking (locateRun + noteRunItems) and recall (runMessageIn) also recover when a renumbered message
+// Progress tracking (locateRun + noteRunItems) and recall (MessageIn) also recover when a renumbered message
 // lands at seq <= r.Base.
 func TestChannelRunLocateAndRecallAfterSeqRenumber(t *testing.T) {
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
@@ -407,8 +407,8 @@ func TestChannelRunLocateAndRecallAfterSeqRenumber(t *testing.T) {
 	}
 
 	// Recall must also detect that the message is already in the renumbered conversation even if prog.from was 0.
-	if !s.runMessageIn(context.Background(), r) {
-		t.Fatal("runMessageIn returned false for a message located at seq <= r.Base after history change")
+	if !s.transcript(r).MessageIn(context.Background(), r, &s.chans.mu) {
+		t.Fatal("MessageIn returned false for a message located at seq <= r.Base after history change")
 	}
 }
 
@@ -509,7 +509,7 @@ func TestReadTurnRecoversSwitchedLogicalAgyRenumber(t *testing.T) {
 		proto.Session{SessionID: "target-chat", Assistant: true, Agent: "agy", Rev: 102},
 	)
 
-	rd, err := x.s.readTurn(ctx, run)
+	rd, err := x.s.transcript(run).ReadTurn(ctx, run)
 	if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "The return ferry leaves at five." || rd.Last != 13 {
 		t.Fatalf("logical renumbered ReadTurn: %+v err=%v", rd, err)
 	}

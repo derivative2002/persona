@@ -51,9 +51,10 @@ class ModelChangesTest {
         assertEquals(0, lines.count { it is ChatLine.ModelChange })
     }
 
-    @Test fun aContextSizeIsAnotherModel() {
+    @Test fun aContextSizeMarkerDoesNotDuplicateTheDisplayName() {
         val lines = marked(user(), answer("claude-opus-5-5"), user(), answer("claude-opus-5-5[1m]"))
-        assertEquals("Opus 5.5 1M", ModelChanges.replyModelName(lines.filterIsInstance<ChatLine.ModelChange>().single().to))
+        assertEquals(0, lines.count { it is ChatLine.ModelChange })
+        assertEquals("Opus 5.5", ModelChanges.replyModelName("claude-opus-5-5[1m]"))
     }
 
     @Test fun anUnknownModelNeitherMarksNorEndsTheRun() {
@@ -120,8 +121,19 @@ class ModelChangesTest {
     @Test fun namesAsTheChatSaysThem() {
         assertEquals("Sonnet 4.5", ModelChanges.replyModelName("claude-sonnet-4-5-20250929"))
         assertEquals("Haiku 4.5", ModelChanges.replyModelName("us.anthropic.claude-haiku-4-5-20251001-v1:0"))
-        assertEquals("glm-5.1", ModelChanges.replyModelName("vendor/glm-5.1"))
+        assertEquals("GLM 5.1", ModelChanges.replyModelName("vendor/glm-5.1"))
+        assertEquals("Seed Lite", ModelChanges.replyModelName("model_api/seed-lite-20261124-1"))
         assertEquals("deepseek-v3", ModelChanges.bareModel("deepseek-v3"))
         assertEquals("claude-opus-5-5[1m]", ModelChanges.bareModel("claude-opus-5-5-20260101[1m]"))
+        assertEquals("gemini-4-neon", ModelChanges.bareModel("gemini-4-neon-261118"))
+        assertEquals("gemini-4-neon[1m]", ModelChanges.bareModel("gemini-4-neon-261118[1m]"))
+        assertEquals("seed-lite", ModelChanges.bareModel("vendor/seed-lite-261124-1"))
+        assertEquals("model-999999", ModelChanges.bareModel("model-999999"))
+        assertEquals("model-123456", ModelChanges.bareModel("model-123456"))
+        assertEquals("model-260015", ModelChanges.bareModel("model-260015"))
+        assertEquals("model-261301", ModelChanges.bareModel("model-261301"))
+        assertEquals("261118", ModelChanges.bareModel("261118"))
+        assertEquals("-261118", ModelChanges.bareModel("-261118"))
+        assertEquals("Gemini 4 Neon", ModelChanges.replyModelName("gemini-4-neon-261118"))
     }
 }

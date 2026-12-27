@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,20 +33,32 @@ import (
 // shorten the wait and exercise the timeout mapping without waiting two minutes.
 var mcpToolCallTimeout = 2 * time.Minute
 
+// mcpToolsPoint is the contribution point carrying extension MCP tools;
+// DisabledContributions stores its keys as point/id.
+const mcpToolsPoint = "mcp_tools"
+
 // offeredTool is one extension-declared tool the manager currently offers: its installed package, the manifest item
-// and whether coding Agents get it. For a read tool that is the item's agents flag honoured only for an official-market
-// or extension-dev package (the same agentSkillsAllowed rule as skills[].agents); for a write tool it is always false.
+// and whether coding Agents get it. A read tool's agents flag is honoured for official-market packages, standard
+// built-ins shipped in the binary, and extension-dev packages (agentSkillsAllowed). A write tool's flag is always false.
 type offeredTool struct {
 	ext    *extension.Extension
 	item   extension.MCPToolItem
 	agents bool
+	// hostManaged marks a tool the assistant owns by name and definition but routes execution to this runtime.
+	// Such a name is never a manifest contribution, so its assistant definition conflict is expected and its
+	// schema is not emitted by AgentTools.
+	hostManaged bool
 }
+
+// HostToolDecl is the host-managed tool declaration contract; the pure shape lives in the hostmodule contract
+// package so the application layer does not own another exported record.
+type HostToolDecl = hostmodule.HostToolDecl
 
 // offeredTools walks the registry in its order and returns every switched-on mcp_tools item of an enabled,
 // problem-free package whose effective manifest carries the point and that does not declare memory_sources (those
-// packages' text outlets stay behind the memory filter). Read tools carry the effective Agents flag
-// (item.Agents honoured only for an official-market or extension-dev package, the same agentSkillsAllowed rule as
-// skills[].agents); a write tool is offered to the assistant only and its effective Agents flag is forced off even
+// packages' text outlets stay behind the memory filter). Read tools carry the effective Agents flag under
+// agentSkillsAllowed, which trusts standard built-ins shipped in the binary like official-market packages.
+// A write tool is offered to the assistant only and its effective Agents flag is forced off even
 // when the manifest declares agents:true (the declaration stays in the consent digest). A name an earlier extension
 // tool, a connector or the assistant's own tool already takes wins: the extension's tool is dropped and the case
 // logged once while it lasts.
@@ -73,16 +87,39 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 		}{v, ok}
 		return v, ok
 	}
+	// Resolve conflicts against one snapshot per listing. Building it can read settings.
+	var assistantNames map[string]bool
+	assistantOffers := func(name string) bool {
+		if assistantNames == nil {
+			tools := h.assistantToolsNow()
+			assistantNames = make(map[string]bool, len(tools))
+			for _, tool := range tools {
+				assistantNames[tool.Name] = true
+			}
+		}
+		return assistantNames[name]
+	}
 	taken := map[string]bool{}
-	// Snapshots (not List) copies each mutable Record under the registry lock and shares the immutable effective
-	// Manifest, so a concurrent contribution switch (SetContribution writes the record and replaces Manifest under
-	// that lock) cannot race this walk's reads of p.Record/p.Manifest. The returned per-p copy is private to the
-	// walk; the manifest it points at is published immutable.
-	for _, p := range ps.reg.Snapshots() {
-		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || extension.DeclaresMemorySources(p) {
+	// Host-managed declarations win over a same-named manifest contribution: the
+	// composition owns the definition and the shared claim/space authorization,
+	// while the manifest copy exists only so older managers without HostTools can
+	// still discover the tool. Ownership is evaluated for the exact record
+	// snapshot MCPToolOffers walks (never cached from a separate List() call), so
+	// a contribution enabled between the two registry reads cannot leak its
+	// manifest copy as a non-host offer.
+	hostEligible := func(p *extension.Extension) bool {
+		return p != nil && p.Record.Enabled && p.Problem == "" && p.Record.Remote == nil &&
+			p.Record.UsesPublicRuntime() && h.claimedModuleContributes(p.Record.ID)
+	}
+	// MCPToolOffers (not List) yields enabled, problem-free, memory-free entries as Records snapshotted under the
+	// registry lock that share the immutable effective Manifest, so a concurrent contribution switch (SetContribution
+	// writes the record and replaces Manifest under that lock) cannot race this walk's reads. The snapshots and items are
+	// cached until the registry's next write and shared read-only between listings; the manifest is published immutable.
+	for p, items := range ps.reg.MCPToolOffers() {
+		if !h.claimedModuleContributes(p.Record.ID) {
 			continue
 		}
-		for _, item := range p.Manifest.MCPTools() {
+		for _, item := range items {
 			name := string(item.ID)
 			switch {
 			case taken[name]:
@@ -91,13 +128,16 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			case h.connectors != nil && h.connectors.Offers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: a connector tool with that name wins", p.Record.ID, name))
 				continue
-			case slices.ContainsFunc(h.assistantToolsNow(), func(t proto.Tool) bool { return t.Name == name }):
+			case assistantOffers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: an assistant tool with that name wins", p.Record.ID, name))
+				continue
+			case hostEligible(p) && hostContributionEnabled(p, name) && h.hostManagedToolName(p.Record.ID, name):
+				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: the host-managed offer wins", p.Record.ID, name))
 				continue
 			}
 			taken[name] = true
 			agents := item.Agents && agentSkillsAllowed(p, cachedSpec)
-			if item.Access == wire.MCPToolAccessWrite {
+			if item.Access != wire.MCPToolAccessRead {
 				// Write tools never reach coding Agents in v1: every write is gated by the owner's per-use card
 				// (assistant_tools_write.go) on the assistant main-space path. The raw agents flag still binds the
 				// install consent digest; the effective flag here is always false and the contradiction is logged once.
@@ -106,22 +146,84 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 					ps.dataLog("mcp_tools/write_agents/"+name, fmt.Sprintf("plugin %s: write tool %s not given to Agents", p.Record.ID, name))
 				}
 			} else if item.Agents && !agents {
-				ps.dataLog("mcp_tools/agents/"+name, fmt.Sprintf("plugin %s: tool %s not given to Agents: only a package from the official market, or one under extension dev, gives Agents tools", p.Record.ID, name))
+				ps.dataLog("mcp_tools/agents/"+name, fmt.Sprintf("plugin %s: tool %s not given to Agents: only a package from the official market, a standard built-in, or a package under extension dev gives Agents tools", p.Record.ID, name))
 			} else if item.Agents {
 				ps.dataLogged.Delete("mcp_tools/agents/" + name)
 			}
 			out = append(out, offeredTool{ext: p, item: item, agents: agents})
 		}
 	}
+	if h.opts.HostTools != nil {
+		for _, p := range ps.reg.Snapshots() {
+			if !hostEligible(p) {
+				continue
+			}
+			for _, decl := range h.opts.HostTools(p.Record.ID) {
+				name := string(decl.ID)
+				if name == "" || !hostContributionEnabled(p, name) || taken[name] ||
+					(h.connectors != nil && h.connectors.Offers(name)) {
+					continue
+				}
+				access := decl.Access
+				if access != wire.MCPToolAccessRead {
+					access = wire.MCPToolAccessWrite
+				}
+				taken[name] = true
+				out = append(out, offeredTool{
+					ext:         p,
+					item:        extension.MCPToolItem{ID: wire.MCPToolName(name), Access: access},
+					hostManaged: true,
+				})
+			}
+		}
+	}
 	return out
+}
+
+// hostContributionEnabled mirrors the effective manifest for a host-managed offer: a contribution switched off in the
+// extension details must remove its host offer too, even though the host declaration is not read from that manifest.
+// A stored disable key applies only while the installed full manifest still declares the item; a key left behind by an
+// upgrade that removed the item has no effect (docs/extensions/extensions.md "Turning contributions on and off").
+func hostContributionEnabled(p *extension.Extension, name string) bool {
+	if p == nil {
+		return false
+	}
+	if p.Full == nil || !slices.Contains(p.Full.Items(mcpToolsPoint), name) {
+		return true
+	}
+	return !slices.Contains(p.Record.DisabledContributions,
+		extension.ContributionKey(mcpToolsPoint, name))
+}
+
+// hostManagedToolName reports whether extensionID's HostTools declaration owns name. It is the same domain-neutral
+// predicate the registry uses to admit the implementation's legacy manifest declaration and the direct manifest
+// read path uses to avoid serving a host-owned name without its authorization gate.
+func (h *Manager) hostManagedToolName(extensionID, name string) bool {
+	if h.opts.HostTools == nil {
+		return false
+	}
+	for _, decl := range h.opts.HostTools(extensionID) {
+		if string(decl.ID) == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (slot Installation) readTool(name string) (offeredTool, *hubExtension) {
 	if slot.provider == nil || slot.provider.Manifest == nil || extension.DeclaresMemorySources(slot.provider) || !slot.provider.Record.UsesPublicRuntime() || slot.provider.Record.Remote != nil {
 		return offeredTool{}, nil
 	}
-	runtime := slot.host.aliasRuntime(slot.provider.Record)
-	if runtime == nil || slot.host.extensions.reg.SettingsMoved(slot.provider.Record.ID, slot.epoch) {
+	// A host-managed name executes behind the shared claim/space gate through
+	// CallTool; never serve its legacy manifest copy through the direct read
+	// path (extension review, adapters), where that gate is not applied. Check
+	// ownership before runtime readiness so the name is withheld even while the
+	// slot is not fully reconciled.
+	if slot.host != nil && slot.host.hostManagedToolName(slot.provider.Record.ID, name) {
+		return offeredTool{}, nil
+	}
+	runtime := slot.activeRuntime()
+	if runtime == nil {
 		return offeredTool{}, nil
 	}
 	for _, item := range slot.provider.Manifest.MCPTools() {
@@ -143,7 +245,14 @@ func (slot Installation) ReadTool(ctx context.Context, name string) (proto.Tool,
 func (slot Installation) CallReadTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) proto.ToolResult {
 	tool, runtime := slot.readTool(name)
 	if runtime != nil && (assistant || tool.agents) && slot.host.extensionCallAllowed(ctx, assistant) {
-		return runtime.invokeMCPTool(ctx, asker{machine, session}, tool, args, assistant)
+		res := runtime.invokeMCPTool(ctx, asker{machine, session}, tool, args, assistant)
+		if slot.runtime != nil && !slot.Current(ctx) {
+			return proto.TextResult("extension tool unavailable", true)
+		}
+		if !res.IsError {
+			observeMCPToolWrite(string(tool.ext.Record.ID), string(tool.item.ID), tool.item, tool.item.Access != wire.MCPToolAccessRead, args, slot.host.logf)
+		}
+		return res
 	}
 	return proto.TextResult("extension tool unavailable", true)
 }
@@ -183,11 +292,26 @@ func (h *Manager) ExtensionAssistantTool(name string) bool {
 	return ok
 }
 
+// ExternalDataTool reports whether name is an extension tool currently offered to assistant conversations whose
+// manifest declares external_data: what it returns is third-party content, so the assistant taints the calling turn
+// once it returns (internal/assistant/exttools.TaintsTurn).
+func (h *Manager) ExternalDataTool(name string) bool {
+	t, ok := h.offered(context.Background(), name, true)
+	return ok && t.item.ExternalData
+}
+
 // callMCPTool runs one offered read tool in its extension's program through mcp_tools.call. An on_call program is
 // held and woken (Hold + Wait) before the call; the call itself is bounded by mcpToolCallTimeout. Errors are mapped
 // to model-facing text with the tool name, as connector errors are; nothing here retries.
 func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
-	return h.extensions.get(t.ext.Record.ID).invokeMCPTool(ctx, by, t, args, assistant)
+	if !h.moduleCallAllowed(ctx, t.ext, false) {
+		return proto.TextResult(string(t.item.ID)+": the module provider is not active for this installation", true)
+	}
+	res := h.extensions.get(t.ext.Record.ID).invokeMCPTool(ctx, by, t, args, assistant)
+	if !res.IsError {
+		observeMCPToolWrite(string(t.ext.Record.ID), string(t.item.ID), t.item, t.item.Access != wire.MCPToolAccessRead, args, h.logf)
+	}
+	return res
 }
 
 func (hp *hubExtension) invokeMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
@@ -276,6 +400,90 @@ func (h *Manager) extensionCallAllowed(ctx context.Context, assistant bool) bool
 		return false // extension read tools are offered in the owner main space only
 	}
 	return true
+}
+
+// mcpCallScope is the caller-space policy captured with a tool call. Approval Apply later runs without the node's
+// caller context, so a write card retains the exact policy its call was admitted under and rechecks it before do.
+type mcpCallScope struct {
+	main    bool
+	space   string
+	known   bool
+	session string
+	binding connector.SpaceBinding
+	guest   bool
+	marked  bool
+}
+
+func mcpCallScopeOf(ctx context.Context) mcpCallScope {
+	main, _, _ := connector.ToolCallScopeOf(ctx)
+	space, known, binding, guest, marked := connector.ToolCallSpaceOf(ctx)
+	session, _ := connector.ToolCallSessionOf(ctx)
+	return mcpCallScope{main: main, space: space, known: known, session: session, binding: binding, guest: guest, marked: marked}
+}
+
+func (scope mcpCallScope) allows(t offeredTool, assistant bool) bool {
+	if !scope.marked {
+		return true
+	}
+	if scope.guest {
+		return false
+	}
+	spaceBound := t.ext != nil && len(t.ext.Manifest.TrackKinds()) > 0
+	if !assistant {
+		return !spaceBound
+	}
+	if !scope.known {
+		return false
+	}
+	if scope.main {
+		return !spaceBound
+	}
+	if scope.binding.Space() != "" && scope.binding.Space() != scope.space {
+		return false
+	}
+	return spaceOfferAllows(t, exttools.SpaceBinding(scope.binding))
+}
+
+// scopeAllows additionally admits host-managed builtin-space tools through the composition's neutral policy. The
+// policy only supplements the declarative track-kind rule; it can never widen an ordinary tool's space access.
+func (h *Manager) scopeAllows(ctx context.Context, scope mcpCallScope, t offeredTool, assistant bool) bool {
+	if !scope.marked {
+		return true
+	}
+	if scope.guest {
+		return false
+	}
+	manifestBound := t.ext != nil && len(t.ext.Manifest.TrackKinds()) > 0
+	hostBound := h.hostSpaceTool(t)
+	bound := manifestBound || hostBound
+	if !assistant {
+		return !bound
+	}
+	if !scope.known {
+		return false
+	}
+	if scope.main {
+		return !bound
+	}
+	if scope.binding.Space() != "" && scope.binding.Space() != scope.space {
+		return false
+	}
+	if manifestBound && spaceOfferAllows(t, exttools.SpaceBinding(scope.binding)) {
+		return true
+	}
+	if !hostBound {
+		return false
+	}
+	call := exttools.NewSpaceCall(true, scope.space, scope.known, scope.session, scope.guest, false)
+	return h.hostSpaceAllows(ctx, t, call, exttools.SpaceBinding(scope.binding))
+}
+
+// mcpToolCallAllowed is the atomic dispatch-side half of exttools.SpaceCallAllowed. t is the exact offer resolved for
+// this call, so a registry/rebind race between discovery and execution cannot substitute another installation. A
+// space-kind tool is never a main or coding-Agent tool; in a non-main assistant space the pinned generation, grant,
+// kind and current offer must all match.
+func (h *Manager) mcpToolCallAllowed(ctx context.Context, assistant bool, t offeredTool) bool {
+	return h.scopeAllows(ctx, mcpCallScopeOf(ctx), t, assistant)
 }
 
 // assistantToolsKey is the identity of the offered set the assistant lists: each tool's extension id and version,

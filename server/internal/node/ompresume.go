@@ -1,23 +1,18 @@
 package node
 
-// Resuming a stopped omp (docs/integrations/omp.md): `omp --resume <session file>` in a new herdr tab, then the phone's
-// message once the extension lists the session again. The file comes from omp's sessions on disk (ompdisk.go) or from
-// what herdr's omp integration reported while it ran; a file is never taken from the client, and one that is gone, has
-// an apostrophe (herdr's resume command cannot be said) or lies outside the agent's sessions directory is refused
-// rather than guessed at.
+// Resuming a stopped omp. The session-file safety rule and the typed resume payload live in
+// server/internal/node/agentexec/light (resume.go); this file keeps the Node lookup across disk, herdr-reported and live
+// files and the engine resume orchestration.
 
 import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const ompResumeUnknownNote = "这个 omp 会话找不到会话文件，请在电脑上恢复，这次没有发送。"
 
 // orcaResumeRefusal refuses a resume Orca does not carry out from the phone: an omp session's. Nothing was started or
 // sent; the hub words it in the request's language (apierr, rpc-errors.orca_resume).
@@ -27,13 +22,13 @@ func orcaResumeRefusal(ctx context.Context) error {
 
 // ompKnownFile is the session file of id the node knows about: from the disk scan, else what herdr reported.
 func (n *Node) ompKnownFile(id string) string {
-	if p := n.ompSessionPath(id); p != "" && ompResumePath(n.home, p) {
+	if p := n.ompSessionPath(id); p != "" && light.ResumePath(n.home, p) {
 		return p
 	}
-	if s, ok := n.ompDiskSession(id); ok && ompResumePath(n.home, s.Path) { // a live one's file, for herdr's restore
+	if s, ok := n.ompDiskSession(id); ok && light.ResumePath(n.home, s.Path) { // a live one's file, for herdr's restore
 		return s.Path
 	}
-	if s, ok := n.ompSession(id); ok && ompResumePath(n.home, s.Path) {
+	if s, ok := n.ompSession(id); ok && light.ResumePath(n.home, s.Path) {
 		return s.Path
 	}
 	return ""
@@ -47,39 +42,28 @@ func (n *Node) ompSessionPath(id string) string {
 }
 
 // ompResumeSession is what resuming id needs: the session file and the directory to open the tab in.
-func (n *Node) ompResumeSession(id string) (ompDiskSession, bool) {
+func (n *Node) ompResumeSession(id string) (light.DiskSession, bool) {
 	if s, ok := n.ompSession(id); ok {
-		if !ompResumePath(n.home, s.Path) {
-			return ompDiskSession{}, false
+		if !light.ResumePath(n.home, s.Path) {
+			return light.DiskSession{}, false
 		}
 		if st, err := os.Stat(s.Path); err != nil || st.IsDir() {
-			return ompDiskSession{}, false
+			return light.DiskSession{}, false
 		}
 		return s, true
 	}
 	p := n.ompSessionPath(id)
-	if p == "" || !ompResumePath(n.home, p) {
-		return ompDiskSession{}, false
+	if p == "" || !light.ResumePath(n.home, p) {
+		return light.DiskSession{}, false
 	}
-	s := readOmpSession(p)
+	s := light.ReadSession(p)
 	if s.ID != id || s.Cwd == "" {
-		return ompDiskSession{}, false
+		return light.DiskSession{}, false
 	}
 	if st, err := os.Stat(p); err != nil || st.IsDir() {
-		return ompDiskSession{}, false
+		return light.DiskSession{}, false
 	}
 	return s, true
-}
-
-// ompResumePath says whether path may be run as an omp resume: a .jsonl file under <agent dir>/sessions, without an
-// apostrophe.
-func ompResumePath(home, path string) bool {
-	if path == "" || !strings.HasSuffix(path, ".jsonl") || strings.Contains(path, "'") {
-		return false
-	}
-	root := filepath.Join(ompAgentDir(home), "sessions")
-	rel, err := filepath.Rel(root, filepath.Clean(path))
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // ompResumeSendKey carries what a session.start resuming a session brought besides its prompt (node.go): the images and
@@ -102,18 +86,7 @@ func withOmpResumeSend(ctx context.Context, images []proto.Image, clientMsgID st
 // send (the session is started to be watched).
 func ompResumeParams(ctx context.Context, id, prompt string) json.RawMessage {
 	extra, _ := ctx.Value(ompResumeSendKey{}).(ompResumeSend)
-	if prompt == "" && len(extra.images) == 0 {
-		return nil
-	}
-	m := map[string]any{"session_id": id, "text": prompt}
-	if len(extra.images) > 0 {
-		m["images"] = extra.images
-	}
-	if extra.clientMsgID != "" {
-		m["client_msg_id"] = extra.clientMsgID
-	}
-	b, _ := json.Marshal(m)
-	return b
+	return light.BuildResumeParams(id, prompt, light.ResumeSend{Images: extra.images, ClientMsgID: extra.clientMsgID})
 }
 
 // resumeOmp resumes a stopped omp in herdr and sends the phone's message there. Without a usable session file nothing
@@ -122,7 +95,7 @@ func ompResumeParams(ctx context.Context, id, prompt string) json.RawMessage {
 func (n *Node) resumeOmp(ctx context.Context, id string, params json.RawMessage) (any, error) {
 	s, ok := n.ompResumeSession(id)
 	if !ok {
-		return nil, refusal("omp_resume_unknown", ompResumeUnknownNote, nil)
+		return nil, refusal("omp_resume_unknown", light.ResumeUnknownNote, nil)
 	}
 	if n.defaultKind() == proto.EngineOrca {
 		return nil, orcaResumeRefusal(ctx)

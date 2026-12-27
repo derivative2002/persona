@@ -29,7 +29,7 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	t.Setenv("PI_CODING_AGENT_DIR", "")
 	n.hosts = herdrHosts(herdr.New()) // HERDR_SOCKET_PATH selects the explicitly isolated real server.
 	n.dir = filepath.Join(home, ".persona")
-	n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
+	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
 	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
 	n.cdirs, n.codices = newClaudeDirs(), newCodexRegistry()
 	n.cdirs.scan = func() map[int]procEnv { return nil } // only the explicitly attached herdr, not unrelated processes
@@ -43,7 +43,7 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 		t.Fatalf("listen on PERSONA_RUNTIME_SOCKET: %v", err)
 	}
 	rh.attach(n)
-	t.Cleanup(func() { rh.detach(n) })
+	t.Cleanup(func() { detachTestHub(rh, n) })
 
 	// Do not use waitWithin here: live polling is bounded by ctx and driven only by a ticker/channel, never a fixed sleep.
 	ticker := time.NewTicker(250 * time.Millisecond)

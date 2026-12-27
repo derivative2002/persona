@@ -2,8 +2,10 @@ package persona.feature.inbox
 
 import persona.core.moduleapi.SecondaryAction.*
 import persona.core.moduleapi.SecondaryPlacement
+import persona.feature.inbox.collab.CollabGroupsRoute
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.rememberSecondaryPlacement
+import persona.core.contracts.InboxFolders
 import persona.core.contracts.api.InboxBulkAction
 import persona.core.contracts.api.InboxDoneTarget
 import persona.core.designsystem.text
@@ -21,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import android.content.res.Resources
 import androidx.lifecycle.Lifecycle
@@ -34,7 +37,6 @@ import persona.core.navigation.ExtensionUiRoute
 import persona.core.contracts.api.SUBSCRIPTIONS_UI
 import persona.core.navigation.ConnectionSettingsRoute
 import persona.core.navigation.Navigator
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import persona.core.inbox.*
@@ -45,7 +47,12 @@ private val emptyConversationList = MutableStateFlow(InboxConversationList())
 
 /** [onOpenCard]: the app opens a request card outside any session on Agents (#5610); without it, Agents opens. */
 @Composable
-fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: ((persona.core.navigation.RequestRef) -> Unit)? = null) {
+fun InboxScreen(
+    repository: InboxRepository,
+    navigator: Navigator,
+    onOpenCard: ((persona.core.navigation.RequestRef) -> Unit)? = null,
+    historyApi: persona.core.contracts.api.InboxHistoryApi? = null,
+) {
     // The page lists the current assistant's inbox (docs/assistant/managers.md "Clients"): the hub's list is every
     // manager's, each item with its own, so another assistant's item still opens from a notification or a link.
     val listed by repository.snapshot.collectAsStateWithLifecycle()
@@ -66,7 +73,10 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         .collectAsStateWithLifecycle()
     var filters by remember(repository) { mutableStateOf<InboxPreferences?>(null) }
     val currentFilters = filters ?: savedPreferences
+    val sheets = rememberInboxSheetState()
     val (placement, searchRevealed) = inboxPlacementControls()
+    val collaboration by repository.collaboration.collectAsStateWithLifecycle()
+    val collabRoute = collaboration?.takeIf { it.isCurrent() }?.let { CollabGroupsRoute(it.owner) }
     var revealSearch by searchRevealed
     val showSearch = placement.pinned(InboxSearch) || placement.more(InboxSearch) && revealSearch
     val query = currentFilters.query.takeIf { showSearch }.orEmpty()
@@ -81,6 +91,14 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     // is no longer read. "" until the bar is first moved: the entry follows the stored search text until then. An item
     // opened from outside the list lands it where the item is ([InboxLanding]), from the first frame.
     val landing = LocalInboxLanding.current
+    val initialHistory = landing?.pendingHistory
+    var activeTab by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(if (initialHistory != null) InboxTab.History else InboxTab.Inbox)
+    }
+    val historyFocusState = androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(initialHistory?.focus) }
+    val historyFocusTokenState = androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(initialHistory?.token ?: 0L) }
+    val landedFocusTokenState = remember { mutableStateOf(-1L) }
+    val focusedEntryState = remember { mutableStateOf<String?>(null) }
     var barChosen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(landing?.pending?.choice.orEmpty()) }
     var barSaved by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     val bar = if (barChosen.isEmpty()) InboxBar.entered(query) else InboxBar.State(barChosen, barSaved.ifEmpty { null })
@@ -88,6 +106,12 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     fun moveBar(state: InboxBar.State) { barChosen = state.chosen; barSaved = state.saved.orEmpty() }
     var preferenceError by remember { mutableStateOf(false) }
     val preferenceWrites = remember(repository) { kotlinx.coroutines.sync.Mutex() }
+    val historyManager = assistant.id.takeIf { assistant.roster?.isMulti == true }.orEmpty()
+    val activeWaitingIds = remember(snapshot.interactions) { snapshot.interactions.mapTo(HashSet()) { it.id } }
+    val historyState = rememberInboxHistoryState(
+        repository, historyApi, historyManager, assistant.roster?.defaultId, activeTab, activeWaitingIds,
+        historyFocusState, historyFocusTokenState, landedFocusTokenState, focusedEntryState,
+    )
     fun filter(value: InboxPreferences) {
         // Search text appearing sets the choice aside and shows All; cleared (typed away or by Clear filters), it comes back.
         val nextQuery = value.query.takeIf { showSearch }.orEmpty()
@@ -116,7 +140,15 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         val page = landing?.pendingPage
         val overEntry = landing?.overEntry == true
         val to = landing?.take() ?: return@LaunchedEffect
-        if (to == InboxLanding.ENTERED) { barChosen = ""; barSaved = ""; return@LaunchedEffect }
+        if (to == InboxLanding.ENTERED) {
+            activeTab = InboxTab.Inbox
+            historyState.focus = null
+            historyState.focusedEntryId = null
+            barChosen = ""
+            barSaved = ""
+            return@LaunchedEffect
+        }
+        activeTab = InboxTab.Inbox
         // overEntry follows enter: the fresh bar is Needs you (All only while a search is kept), then the
         // item's choice is picked.
         val moved = if (overEntry) {
@@ -136,31 +168,58 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     }
     val isGlass = PersonaTheme.style == AppStyle.Glass
     val listStates = rememberSaveableStateHolder()
-    var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(repository, snapshot.refreshes) {
-        if (snapshot.refreshes > 0 && snapshot.error == null) error = null
-    }
-    var refreshing by remember { mutableStateOf(false) }
-    // Silent reload skips while one is already running (InboxStore.reload, InboxStore.swift:243–244).
-    var backgroundInFlight by remember { mutableStateOf(false) }
+    val haptics = rememberHaptics()
+    // Tap-driven row motion only (#9600). A hub refresh changes the rows with the flag clear.
+    val listTapMotion = remember { ListTapMotion() }
+    // Optimistic pending state and synchronous guards survive a repository switch, as before.
     val pending = remember { mutableStateMapOf<String, Boolean>() }
-    // Not snapshot state. The second tap in this frame must see it before the list recomposes.
     val inFlight = remember { mutableSetOf<String>() }
+    val errorState = remember { mutableStateOf<String?>(null) }
+    val refreshingState = remember { mutableStateOf(false) }
+    val backgroundInFlightState = remember { mutableStateOf(false) }
+    // Failed completions were keyed by repository: a new repository starts with its own map.
+    val failedCompletions = remember(repository) {
+        mutableStateMapOf<String, Pair<InboxDoneTarget, InboxBulkAction>>()
+    }
+    val actions = InboxActions(
+        repository, scope, res, feedback, haptics, pending, failedCompletions, inFlight,
+        errorState, refreshingState, backgroundInFlightState,
+    )
+    var error by errorState
+    LaunchedEffect(repository, snapshot.refreshes) {
+        if (snapshot.refreshes > 0 && snapshot.error == null) errorState.value = null
+    }
+    val refreshing = refreshingState.value
+    // Silent reload skips while one is already running (InboxStore.reload, InboxStore.swift:243–244).
     // Selection (#2576): a long-press on a row starts it, Back or the bar's ← ends it.
     var selecting by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var picked by androidx.compose.runtime.saveable.rememberSaveable(stateSaver = androidx.compose.runtime.saveable.listSaver<Set<String>, String>(
         { it.toList() }, { it.toSet() })) { mutableStateOf(emptySet<String>()) }
     fun endSelection() { selecting = false; picked = emptySet() }
     androidx.activity.compose.BackHandler(selecting) { endSelection() }
+    LaunchedEffect(landing?.pendingHistory, listActive) {
+        if (!listActive) return@LaunchedEffect
+        val request = landing?.takeHistory() ?: return@LaunchedEffect
+        endSelection()
+        activeTab = InboxTab.History
+        historyState.focus = request.focus
+        historyState.focusToken = request.token
+        historyState.focusedEntryId = null
+    }
     // Picked rows are the assistant's whose inbox showed them: another assistant ends the selection, so nothing it no
     // longer shows is acted on.
     var selectionOf by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(assistant.id) }
+    val folderOwner = assistant.listOwner()
+    val foldersUi = inboxFoldersUiState(repository, assistant.id, folderOwner.id, snapshot.contentSource, connection == ConnectionState.Online)
     LaunchedEffect(assistant.id) { if (selectionOf != assistant.id) { selectionOf = assistant.id; endSelection() } }
     // Named on the history's requests and in the keys of what it read; "" (one manager, or a hub without a roster)
     // names none, as before.
-    val historyManager = assistant.id.takeIf { assistant.roster?.isMulti == true }.orEmpty()
+    val historyController = historyState.controller
+    val historyScroll = historyState.scroll
+    val historyUrlOpener = historyState.urlOpener
+    val focusedEntryId = historyState.focusedEntryId
     // Done's history past the list's few days (#2576): merged in under Done; the list's own copy of an item wins.
-    val history = remember(repository, historyManager) { InboxDoneHistory(repository, scope) }
+    val history = historyState.doneHistory
     val listedIds = remember(snapshot.records) { snapshot.records.mapTo(HashSet()) { it.item.id } }
     val allRecords = if (history.records.isEmpty()) snapshot.records else snapshot.records + history.records.filter { it.item.id !in listedIds }
     val records = allRecords.associateBy { it.item.id }
@@ -170,23 +229,27 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             record.item.copy(doneAt = if (done) java.time.Instant.now().toString() else null)
         } ?: record.item
     })
+    val locale = currentLocale
+    val foldersDerived = deriveInboxFolders(foldersUi.controller, allRecords, items, source, kind, query, currentFilters.folder, locale)
+    val foldersShown = foldersDerived.shown
+    val activeFolder = foldersDerived.activeFolder
     fun list(settings: InboxListSettings): InboxListResult = buildInboxList(
         items = items, interactions = snapshot.interactions, sessions = snapshot.sessions,
         mutes = snapshot.mutes, settings = settings,
     )
     // A choice draws its section open; All folds as the user left it.
-    val listSettings = InboxListSettings(source, kind, query, if (chosen == InboxBar.ALL) expanded.toSet() else expanded.toSet() + chosen)
+    val listSettings = InboxListSettings(source, kind, query, if (chosen == InboxBar.ALL) expanded.toSet() else expanded.toSet() + chosen, activeFolder)
     val result = list(listSettings)
     // In progress: the hub says so (`status`, inbox phase 1), or, from an older hub, the AI twin is drafting a reply.
     fun working(row: InboxRow) = row.type == InboxRowType.Item && records[row.id]?.agentWorking == true
     // A hub that sends `status` calls the section In progress; an older hub's is the AI twin's "Persona is working on it" as before.
     val eventHub = snapshot.records.any { it.item.status != null }
     // The summary speaks for the whole inbox, so it reads the unfiltered list.
-    val overall = if (query.isEmpty() && source.isEmpty() && kind.isEmpty()) result else list(InboxListSettings())
+    val overall = if (query.isEmpty() && source.isEmpty() && kind.isEmpty() && activeFolder.isEmpty()) result else list(InboxListSettings())
     val bySection = inboxDisplayGroups(result, persona.core.contracts.CoreText.plain(res.getString(
         if (eventHub) R.string.inbox_section_working else R.string.inbox_group_working)), ::working)
     // Done's counts from the hub (#3016) only count with no filter or search on, since they count everything.
-    val filtering = query.isNotBlank() || source.isNotEmpty() || kind.isNotEmpty()
+    val filtering = query.isNotBlank() || source.isNotEmpty() || kind.isNotEmpty() || activeFolder.isNotEmpty()
     // The bar's choices and counts over the rows as shown (an older hub's AI-twin rows In progress), and what an empty
     // choice says; the hub's day counts keep Done in it while the list holds no done item.
     val barView = InboxBar.bar(bySection, chosen, listSettings, if (filtering) null else history.days[historyManager]?.sumOf { it.count })
@@ -221,10 +284,10 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         }.filter { it.id.isNotEmpty() }.distinctBy { it.id }.distinctBy { it.label }
     }
     val sources = listOf("" to res.getString(R.string.inbox_all_sources)) + sourceOptions.map { it.id to it.label }
-    var showFilters by remember { mutableStateOf(false) }
-    var filterPage by remember { mutableStateOf<String?>(null) }
-    var handingOff by remember { mutableStateOf<String?>(null) }
-    var composeDraft by remember { mutableStateOf<MailDraft?>(null) }
+    var showFilters by sheets::showFilters
+    var filterPage by sheets::filterPage
+    var handingOff by sheets::handingOff
+    var composeDraft by sheets::composeDraft
     val mailTransport by repository.mailTransport.collectAsStateWithLifecycle()
     val mailAccess = LocalMailAccess.current
     val larkFeatures = LocalLarkFeatures.current
@@ -241,27 +304,13 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         if (!sourceVisibility.mail && kind == "mail") filter(currentFilters.copy(kind = ""))
     }
 
-    val haptics = rememberHaptics()
-    // Tap-driven row motion only (#9600). A hub refresh changes the rows with the flag clear.
-    val listTapMotion = remember { ListTapMotion() }
     /**
      * [pull] drives the list's pull indicator. A background refresh must not: iOS shows that indicator
      * only from `.refreshable` (`InboxView.swift:916`) and a center progress only while the list is empty
      * (`InboxView.swift:917`). The empty list already uses `JLoading` via `loadingFirst`.
      */
     fun refresh(collectNow: Boolean = true, pull: Boolean = true) {
-        if (pull && refreshing) return
-        if (!pull && (backgroundInFlight || refreshing)) return
-        if (pull) refreshing = true else backgroundInFlight = true
-        scope.launch {
-            try { if (collectNow) repository.refreshNow() else repository.refresh(); error = null }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = res.getString(R.string.inbox_refresh_failed) }
-            finally { if (pull) refreshing = false else backgroundInFlight = false }
-        }
-    }
-    val failedCompletions = remember(repository) {
-        mutableStateMapOf<String, Pair<InboxDoneTarget, InboxBulkAction>>()
+        actions.refresh(collectNow, pull)
     }
     // Clean up all / Mark all as seen / Clear all, and their Undo: one request for them all (the hub skips the ones that took new
     // messages since this list), shown at once, then a notice with Undo when something was filed.
@@ -269,75 +318,13 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         targets: List<InboxDoneTarget>, action: InboxBulkAction,
         undoable: Boolean = true, animate: Boolean = false, after: (() -> Unit)? = null,
     ) {
-        val done = action != InboxBulkAction.Reopen
-        val asked = targets.filter { it.id !in inFlight }
-        // An empty ask must not arm: the flag would catch the next hub push.
-        if (asked.isEmpty()) return
-        // The guard is synchronous and not snapshot state, so a second tap in this frame does not
-        // send again. The request still goes out if this screen leaves before the rows move.
-        asked.forEach { inFlight.add(it.id) }
-        fun applyVisual() {
-            asked.forEach { failedCompletions.remove(it.id) }
-            haptics(doneHaptic(done))
-        }
-        fun dropPending() { asked.forEach { pending.remove(it.id); inFlight.remove(it.id) } }
-        suspend fun send() {
-            try {
-                val result = repository.bulk(asked, action, snapshot.contentSource)
-                // The hub could not write some of them: they are back as they were.
-                asked.filter { it.id in result.failed }.forEach { failedCompletions[it.id] = it to action }
-                val notice = if (undoable) bulkNotice(res, result, cleaned = action == InboxBulkAction.Dismiss) else null
-                if (notice != null) {
-                    val changed = result.changed.toSet()
-                    // Done changed the version, but the original owner still owns the item if the default changed.
-                    val back = asked.filter { it.id in changed }.map { it.copy(version = null) }
-                    val undo = if (back.isEmpty()) null else FeedbackAction(res.getString(R.string.inbox_undo)) { markAll(back, InboxBulkAction.Reopen, undoable = false) }
-                    if (undo != null) feedback?.notice(notice, undo) else feedback?.notice(notice)
-                }
-            }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { asked.forEach { failedCompletions[it.id] = it to action } }
-            finally { dropPending() }
-        }
-        // A scope that is already cancelled never runs its launch. Send anyway, and do not leave
-        // the guard set: the screen is gone, so there is nothing to draw.
-        val scopeJob = scope.coroutineContext[kotlinx.coroutines.Job]
-        if (scopeJob != null && !scopeJob.isActive) {
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.NonCancellable).launch { send() }
-            return
-        }
-        if (!animate) {
-            asked.forEach { pending[it.id] = done }
-            applyVisual()
-            after?.invoke()
-            val job = scope.launch { kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { send() } }
-            if (job.isCancelled && !job.isCompleted) {
-                dropPending()
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.NonCancellable).launch { send() }
-            }
-            return
-        }
-        // The large title comes back on this frame, with no spring (InboxView.swift:152-153). The
-        // removal waits until that frame has been laid out, then prepares `exitFade` for one frame
-        // without arming placement yet so a hub push cannot steal the removal's tap (InboxView.swift:632-634).
-        after?.invoke()
-        val job = scope.launch {
-            try {
-                androidx.compose.runtime.withFrameNanos { }
-                androidx.compose.runtime.withFrameNanos { }
-                listTapMotion.prepareExitFade()
-                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-                androidx.compose.runtime.withFrameNanos { }
-                listTapMotion.arm(ListTapMotionKind.State)
-                asked.forEach { pending[it.id] = done }
-                applyVisual()
-            } finally {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { send() }
-            }
-        }
-        if (job.isCancelled && !job.isCompleted) {
-            dropPending()
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.NonCancellable).launch { send() }
+        actions.markAll(targets, action, snapshot.contentSource, undoable, animate, after) {
+            androidx.compose.runtime.withFrameNanos { }
+            androidx.compose.runtime.withFrameNanos { }
+            listTapMotion.prepareExitFade()
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            androidx.compose.runtime.withFrameNanos { }
+            listTapMotion.arm(ListTapMotionKind.State)
         }
     }
     /** Prepares exit fade for one frame, then arms and writes on the next frame so a hub push cannot steal the tap. */
@@ -351,33 +338,15 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         }
     }
     fun markDone(id: String, done: Boolean) {
-        val record = records[id] ?: return
-        if (id in pending) return
-        val action = if (done) InboxBulkAction.Done else InboxBulkAction.Reopen
-        pending[id] = done
-        failedCompletions.remove(id)
-        haptics(doneHaptic(done, single = true))
-        scope.launch {
-            try { repository.setDone(id, done) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { failedCompletions[id] = record.doneTarget() to action }
-            finally { pending.remove(id) }
-        }
+        records[id]?.let { actions.markDone(it, done) }
     }
     // "Mute this repository / chat / sender" from a row's menu (iOS `InboxStore.mute`): what it covers is filed at once.
     fun mute(record: InboxRecord, option: InboxMuteOption) {
-        scope.launch {
-            try {
-                repository.mute(record, option)
-                error = null
-                feedback?.notice(res.getString(R.string.inbox_muted_notice, option.name))
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (feedback?.failure(e) != true) error = res.getString(R.string.inbox_failed_restored) }
-        }
+        actions.mute(record, option)
     }
-    var showMutes by remember { mutableStateOf(false) }
-    var showRules by remember { mutableStateOf(false) }
-    var ruleTarget by remember { mutableStateOf<InboxPolicyTarget?>(null) }
+    var showMutes by sheets::showMutes
+    var showRules by sheets::showRules
+    var ruleTarget by sheets::ruleTarget
     val sectionReader = rememberInboxSectionReader(conversations, conversationList, records)
     if (showMutes) InboxMutesSheet(repository, onDismiss = { showMutes = false })
     if (showRules) InboxRulesSheet(repository, onDismiss = { showRules = false })
@@ -399,7 +368,6 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     fun selectable(row: InboxRow): Boolean = row.type == InboxRowType.Item && !working(row) &&
         rowRecords(row).any { !(pending[it.item.id] ?: it.item.isDone) }
     val zone = java.time.ZoneId.systemDefault()
-    val locale = currentLocale
     val now = java.time.Instant.now()
     // Done's counts from the hub (#3016), per manager ("" the default): only with no filter or search on ([filtering]);
     // then each group shows "n" of what is loaded and Show older pages back from the newest.
@@ -416,9 +384,9 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     val pickedTargets = picked.mapNotNull { records[it] }
         .filterNot { pending[it.item.id] ?: it.item.isDone }.distinctBy { it.item.id }
         .map(InboxRecord::doneTarget)
-    var pickedMenu by remember { mutableStateOf(false) }
-    var jumpMenu by remember { mutableStateOf<InboxJumpMenu?>(null) }
-    var jumpTo by remember { mutableStateOf<String?>(null) }
+    var pickedMenu by sheets::pickedMenu
+    var jumpMenu by sheets::jumpMenu
+    var jumpTo by sheets::jumpTo
     val listIndex = remember { InboxListIndex() }
     fun setFolds(value: List<String>) = filter(currentFilters.copy(folds = value))
     // Done's history: the first page when Done opens, then "Show older".
@@ -444,10 +412,15 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     val sourceScope = source.takeIf { it.isNotEmpty() }?.let { chosenSource ->
         sources.firstOrNull { it.first == chosenSource }?.second ?: res.getString(R.string.inbox_source)
     }
+    val folderScope = when (activeFolder) {
+        "" -> null
+        InboxFolders.UNFILED_FILTER -> res.getString(R.string.inbox_folders_unfiled)
+        else -> activeFolder
+    }
     val scopeText = bulkScope(res, "", sourceScope,
-        if (kind == "agent") res.getString(R.string.inbox_kind_agent) else kindLabel(res, kind), query)
-    var showMore by remember { mutableStateOf(false) }
-    val bulkView = InboxBulkView(snapshot.contentSource, assistant.choice, InboxListSettings(source, kind, query))
+        if (kind == "agent") res.getString(R.string.inbox_kind_agent) else kindLabel(res, kind), query, folderScope)
+    var showMore by sheets::showMore
+    val bulkView = InboxBulkView(snapshot.contentSource, assistant.choice, InboxListSettings(source, kind, query, folder = activeFolder))
     val foldedActions = rememberInboxFoldedActions(repository, bulkView, assistant, foldedOpen, listActive && assistant.offline == null)
     val foldedBusy = foldedActions.busy(snapshot.folded)
     val foldedNotice = if (!foldedKnown && foldedBusy) InboxFoldedState.Loading else snapshot.folded
@@ -463,13 +436,16 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     if (showMore) {
         // Clean up all keeps its scope whatever the bar shows: every open item under the filters and search.
         val bulkCount = if (offerFolded) null else allTargets(displayGroups).size
-        val movedActions = placement.order(listOf(InboxFilters, InboxSearch, InboxSources, InboxSelection))
+        val movedActions = placement.order(listOf(InboxFilters, InboxSearch, InboxSources, InboxSelection, InboxCollaboration))
             .filter(placement::more).mapNotNull { action ->
                 when (action) {
                     InboxFilters -> JAction(stringResource(R.string.inbox_filter), PersonaIcons.filter) { showFilters = true }
                     InboxSearch -> JAction(stringResource(R.string.inbox_search_hint), PersonaIcons.search, checked = revealSearch) {
                         if (revealSearch) filter(currentFilters.copy(query = ""))
                         revealSearch = !revealSearch
+                    }
+                    InboxCollaboration -> collabRoute?.let { route ->
+                        JAction(stringResource(R.string.inbox_collab_title), PersonaIcons.groupChat) { navigator.navigate(route) }
                     }
                     InboxSources -> JAction(stringResource(R.string.inbox_source), PersonaIcons.inbox) { filterPage = "source" }
                     InboxSelection -> JAction(stringResource(R.string.inbox_select_items), PersonaIcons.handledElsewhere) {
@@ -488,6 +464,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             onCleanAll = ::cleanAll,
             onMutes = { showMutes = true },
             onRules = { showRules = true },
+            onFolders = if (foldersUi.controller.supported) ({ foldersUi.showSettings = true }) else null,
         )
     }
     InboxSelectionSheets(
@@ -496,6 +473,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         record = picked.singleOrNull()?.let { records[it] },
         onPickedDismiss = { pickedMenu = false },
         onHandOff = { handingOff = it; endSelection() },
+        onMoveFolder = if (foldersUi.controller.supported) ({ record -> foldersUi.movingRecord = record; endSelection() }) else null,
         onMute = { record, option -> mute(record, option); endSelection() },
         onRule = { record, option -> ruleTarget = InboxPolicyTarget.of(record, option); endSelection() },
         jumpMenu = jumpMenu,
@@ -523,7 +501,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
     // One remembered list per filter, and in it one scroll per choice of the section bar (#9053). The query, the folds
     // and the choice stay out of the key: a new key recreates the page, so typing would drop the search field's focus
     // (and the keystroke), folding a section would jump to the top, and a search moving the bar to All would do both.
-    listStates.SaveableStateProvider(listOf(source, kind).toString()) {
+    listStates.SaveableStateProvider(listOf(source, kind, activeFolder).toString()) {
         val scrolls = InboxBar.CHOICES.map { rememberLazyListState() }
         // A search keeps the scroll of the choice it set aside, so the list stays put while typing.
         val scroll = scrolls[InboxBar.CHOICES.indexOf(if (query.isEmpty()) chosen else bar.saved ?: chosen).coerceAtLeast(0)]
@@ -540,12 +518,36 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             jumpTo = null
         }
         BindListTapMotion(listTapMotion)
+        val isHistory = activeTab == InboxTab.History && !selecting
+        val viewSwitchOptions = listOf(
+            JSegment(stringResource(R.string.inbox_title)),
+            JSegment(stringResource(R.string.inbox_tab_history)),
+        )
+        val viewSwitch: (@Composable (Boolean) -> Unit)? = if (selecting) null else ({ compact ->
+            JSegmented(
+                options = viewSwitchOptions,
+                selected = if (activeTab == InboxTab.History) 1 else 0,
+                onSelect = { index ->
+                    val next = if (index == 1) InboxTab.History else InboxTab.Inbox
+                    if (next != activeTab) {
+                        activeTab = next
+                        if (next == InboxTab.Inbox) {
+                        historyState.focusedEntryId = null
+                        } else {
+                            historyController.refresh(pull = false)
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("inbox-view-switch"),
+                compact = compact,
+            )
+        })
         JListPage(
             modifier = Modifier.inboxToastDock(LocalToastDock.current, LocalInboxListVisible.current),
             title = if (selecting) androidx.compose.ui.res.pluralStringResource(R.plurals.inbox_selected_count, picked.size, picked.size)
-                else stringResource(R.string.inbox_title),
+                else stringResource(if (isHistory) R.string.inbox_tab_history else R.string.inbox_title),
             // An offline assistant's nothing is not "all caught up": the empty state says it is offline instead.
-            summary = if (selecting || assistant.offline != null && snapshot.records.isEmpty() && snapshot.interactions.isEmpty()) null
+            summary = if (isHistory || selecting || assistant.offline != null && snapshot.records.isEmpty() && snapshot.interactions.isEmpty()) null
                 else inboxSummary(res, overall, ::working),
             subtitle = if (selecting) foldedPicked.takeIf { it > 0 }?.let { androidx.compose.ui.res.pluralStringResource(R.plurals.inbox_picked_folded, picked.size, picked.size, it) }
                 else inboxTitle(shownConnection).takeIf { shownConnection != ConnectionState.Online },
@@ -553,9 +555,12 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             onTitleClick = if (selecting || shownConnection == ConnectionState.Online) null else connectionDetails,
             onBack = if (selecting) ({ endSelection() }) else null,
             largeTitle = !selecting,
-            state = scroll, refreshing = refreshing, onRefresh = { refresh() },
-            listScroll = listTapScroll(listTapMotion),
-            actions = if (selecting) ({
+            state = if (isHistory) historyScroll else scroll,
+            refreshing = if (isHistory) historyController.refreshing else refreshing,
+            onRefresh = if (isHistory) ({ historyController.refresh(pull = true) }) else ({ refresh() }),
+            listScroll = if (isHistory) null else listTapScroll(listTapMotion),
+            titleContent = viewSwitch,
+            actions = if (isHistory) ({}) else if (selecting) ({
                 // Select all: the rows shown now; then Deselect all takes them back out.
                 JTextButton(stringResource(if (allPicked) R.string.inbox_deselect_all else R.string.inbox_select_all), {
                     picked = if (allPicked) picked - visiblePickable.toSet() else picked + visiblePickable
@@ -575,11 +580,24 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                 }
                 // The dot is color only: TalkBack hears the active filter in the description (#3729).
                 val filtered = source.isNotEmpty() || kind.isNotEmpty()
-                if (placement.pinned(InboxFilters)) JIconButton(PhIcons.FunnelSimple, stringResource(if (filtered) R.string.inbox_filter_on else R.string.inbox_filter),
-                    { showFilters = true }, badge = filtered)
+                placement.order(listOf(InboxFilters, InboxCollaboration)).filter(placement::pinned).forEach { action ->
+                    if (action == InboxFilters) JIconButton(PhIcons.FunnelSimple,
+                        stringResource(if (filtered) R.string.inbox_filter_on else R.string.inbox_filter),
+                        { showFilters = true }, badge = filtered)
+                    else if (collabRoute != null) JIconButton(PersonaIcons.groupChat, stringResource(R.string.inbox_collab_title),
+                        { navigator.navigate(collabRoute) })
+                }
                 JIconButton(PhIcons.DotsThree, stringResource(R.string.inbox_more), { showMore = true })
             }),
         ) {
+          if (isHistory) {
+            inboxHistoryItems(
+                controller = historyController,
+                focusedEntryId = focusedEntryId,
+                navigator = navigator,
+                openUrl = historyUrlOpener,
+            )
+          } else {
           listIndex.positions.clear()
           val tapScope = ListTapLazyScope(this, listTapMotion, scroll)
           val keyed = KeyedListScope(tapScope, listIndex.positions)
@@ -592,9 +610,16 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                     onGrouping = { filter(currentFilters.copy(grouping = it)) },
                     onSelectSource = { next -> animateChange { filter(currentFilters.copy(source = next)) } },
                     onSelectKind = { next -> animateChange { filter(currentFilters.copy(kind = next)) } },
-                    onClearAll = { animateChange { filter(currentFilters.copy(source = "", kind = "")) } },
+                    onClearAll = { animateChange { filter(currentFilters.copy(source = "", kind = "", folder = "")) } },
                     onQuery = { filter(currentFilters.copy(query = it)) },
                 )
+                if (foldersShown) {
+                    Spacer(Modifier.height(Tokens.Space.xs))
+                    InboxFolderBar(
+                        snapshot = foldersDerived.barSnapshot,
+                        onPick = { next -> animateChange { filter(currentFilters.copy(folder = next)) } },
+                    )
+                }
             }
             // New items waiting outside the list for triage (#1773): one line over the first item until triage is ok.
             InboxTriageText.banner(res, snapshot.triage)?.let { banner -> item("triage") { InboxTriageNotice(banner) } }
@@ -624,7 +649,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             // still draws Done below it; a chosen section with nothing says so in its own words, the counts right above.
             val incompleteChoice = offerFolded && (chosen == InboxBar.NOISE || chosen == InboxBar.ALL)
             barView.empty?.takeIf { !loadingFirst && (!incompleteChoice || failedEmpty) }?.let { empty -> item("empty") {
-                val filtered = query.isNotEmpty() || source.isNotEmpty() || kind.isNotEmpty()
+                val filtered = query.isNotEmpty() || source.isNotEmpty() || kind.isNotEmpty() || activeFolder.isNotEmpty()
                 when {
                     // The hub's list leaves out an assistant that is offline: its inbox is not empty, it is out of reach.
                     // With items kept, a search or filter that finds none is "no match", not offline.
@@ -641,7 +666,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                         action = {
                             JButton(stringResource(R.string.inbox_filter_clear), {
                                 // Clear Filters / Clear Search (InboxView.swift:768).
-                                animateChange { filter(currentFilters.copy(source = "", kind = "", query = "")) }
+                                animateChange { filter(currentFilters.copy(source = "", kind = "", query = "", folder = "")) }
                             }, kind = JButtonKind.Secondary)
                         },
                     )
@@ -684,7 +709,10 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
                     InboxItemRow(record, repository, navigator, composers, position, done, record.item.id in pending, onlineSince,
                         onDone = { markDone(record.item.id, !done) }, onHandOff = { handingOff = record.item.id },
                         onMute = { option -> mute(record, option) }, onRule = { ruleTarget = InboxPolicyTarget.of(record, it) },
-                        selection = selection)
+                        selection = selection,
+                        activeFolder = activeFolder,
+                        foldersVisible = foldersShown,
+                        onMoveFolder = if (foldersUi.controller.supported) ({ foldersUi.movingRecord = record }) else null)
                 }
             }
             val sections: (String, List<InboxGroup>) -> Unit = { prefix, shownGroups -> shownGroups.forEach { group ->
@@ -779,8 +807,10 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             tapScope.commit()
           }
           listIndex.counted = keyed.counted
+          }
         }
     }
+    InboxFoldersSheets(foldersUi, foldersDerived.knownFolders, folderOwner.id, snapshot.contentSource)
     handingOff?.let { id -> records[id] }?.let { record ->
         InboxHandOffSheet(repository, record, navigator, onDismiss = { handingOff = null })
     }
@@ -802,6 +832,7 @@ private fun InboxSelectionSheets(
     record: InboxRecord?,
     onPickedDismiss: () -> Unit,
     onHandOff: (String) -> Unit,
+    onMoveFolder: ((InboxRecord) -> Unit)? = null,
     onMute: (InboxRecord, InboxMuteOption) -> Unit,
     onRule: (InboxRecord, InboxMuteOption) -> Unit,
     jumpMenu: InboxJumpMenu?,
@@ -820,6 +851,12 @@ private fun InboxSelectionSheets(
         JActionSheet(title = record?.item?.title.orEmpty(), onDismiss = onPickedDismiss, actions = buildList {
             if (record?.isAssistantRow != true) {
                 add(JAction(res.getString(R.string.inbox_hand_to_ai), PhIcons.Robot) { onHandOff(pickedId) })
+            }
+            if (record != null && onMoveFolder != null) {
+                val moveLabel = record.item.folder?.takeIf { it.isNotEmpty() }
+                    ?.let { res.getString(R.string.inbox_folders_move_from, it) }
+                    ?: res.getString(R.string.inbox_folders_move_menu)
+                add(JAction(moveLabel, PersonaIcons.folder) { onMoveFolder(record) })
             }
             if (record != null) addAll(muteAndRuleActions(res, record, { onMute(record, it) }, { onRule(record, it) }))
         })
@@ -869,6 +906,7 @@ private fun InboxMoreSheet(
     onCleanAll: () -> Unit,
     onMutes: () -> Unit,
     onRules: () -> Unit,
+    onFolders: (() -> Unit)? = null,
 ) {
     val res = LocalResources.current
     val cleanupLabel = bulkCount?.let { bulkLabel(res, it, scopeText) } ?: stringResource(
@@ -892,6 +930,9 @@ private fun InboxMoreSheet(
             JAction(res.getString(R.string.inbox_mutes_title), PhIcons.Prohibit, separatorBefore = true) { onMutes() },
             JAction(res.getString(R.string.inbox_rules_title), PhIcons.Target) { onRules() },
         ) + listOfNotNull(
+            onFolders?.let { openFolders ->
+                JAction(res.getString(R.string.inbox_folders_settings_menu), PersonaIcons.folder) { openFolders() }
+            },
             // source subscriptions (#2041); Inbox Sources once the hub says so (#5278)
             if (subscriptionsShown) {
                 val label = res.getString(if (inboxSourcesShown) R.string.inbox_sources else R.string.inbox_subscriptions)

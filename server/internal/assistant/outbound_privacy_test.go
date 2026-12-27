@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,7 +90,7 @@ func TestAgentInterruptPrivacyConfirmation(t *testing.T) {
 				}
 			}
 			if tc.closed {
-				if err := e.s.failTodo(ctx, e.todo.ID, "Task closed"); err != nil {
+				if err := e.s.ownerDoneTodo(ctx, e.todo.ID, "Task closed"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -169,10 +168,12 @@ func TestOutboundPrivacyScreenAtMessageSend(t *testing.T) {
 		{name: "technical candidate", text: "Test the bank transfer flow with 20 dollars of fake funds.", answer: `{"categories":[]}`, modelCalls: 1},
 		{name: "national ID", text: "My national ID number is 11010519491231002X.", answer: `{"categories":["legal_id"]}`, needsCard: true, modelCalls: 1},
 		{name: "phone", text: "My personal phone is +1 (202) 555-0142.", answer: `{"categories":["legal_id"]}`, needsCard: true, modelCalls: 1},
-		{name: "failed model", text: "The patient's medical diagnosis is in this message.", down: true, needsCard: true, modelCalls: 1},
-		{name: "model timeout", text: "Here is the prescription.", delay: 10 * time.Second, needsCard: true, modelCalls: 1},
-		{name: "uncertain model", text: "Here is the prescription.", answer: `{"categories":["uncertain"]}`, needsCard: true, modelCalls: 1},
-		{name: "missing verdict", text: "Here is the prescription.", answer: `{}`, needsCard: true, modelCalls: 1},
+		{name: "failed model", text: "The patient's medical diagnosis is in this message.", down: true, needsCard: false, modelCalls: 1},
+		{name: "model timeout", text: "Here is the prescription.", delay: 10 * time.Second, needsCard: false, modelCalls: 1},
+		{name: "uncertain model", text: "Here is the prescription.", answer: `{"categories":["uncertain"]}`, needsCard: false, modelCalls: 1},
+		{name: "missing verdict", text: "Here is the prescription.", answer: `{}`, needsCard: false, modelCalls: 1},
+		{name: "off mode", mode: privacyOff, text: "Here is the prescription."},
+		{name: "model timeout hard card redline", text: "Please check 4111111111111111.", delay: 10 * time.Second, needsCard: true, modelCalls: 1},
 		{name: "rules only", mode: privacyRules, text: "My personal phone is +1 (202) 555-0142.", needsCard: true},
 		{name: "model only", mode: privacyModel, text: "I am worried about my health.", answer: `{"categories":["health"]}`, needsCard: true, modelCalls: 1},
 	} {
@@ -237,10 +238,6 @@ func TestOutboundPrivacyScreenAtMessageSend(t *testing.T) {
 	}
 }
 
-func TestOutboundPrivacyPrompt(t *testing.T) {
-	golden(t, "info_tag.outbound", prompts.RenderInfoTag(prompts.InfoTag{Outbound: true}))
-}
-
 func TestOutboundPrivacyUsesIndependentTimeoutBudget(t *testing.T) {
 	if outboundPrivacyTimeout != 30*time.Second {
 		t.Fatalf("outboundPrivacyTimeout = %s, want 30s for the synchronous send gate", outboundPrivacyTimeout)
@@ -255,44 +252,54 @@ func TestOutboundPrivacyUsesIndependentTimeoutBudget(t *testing.T) {
 	if err := s.models().SaveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-cli"}); err != nil {
 		t.Fatal(err)
 	}
-	devs := &runDevs{text: `{"categories":[]}`}
+	devs := &viaDevs{run: true, text: `{"categories":[]}`}
 	s.devs = devs
 
 	if confirm := s.outboundPrivacyNeedsOwner(ctx, "Test the bank transfer flow with 20 dollars of fake funds."); confirm {
 		t.Fatal("clean model verdict should clear outbound send")
 	}
-	if len(devs.saw) != 1 {
-		t.Fatalf("model.run calls = %d, want 1", len(devs.saw))
+	if len(devs.runs) != 1 {
+		t.Fatalf("model.run calls = %d, want 1", len(devs.runs))
 	}
 	wantMinMS := (outboundPrivacyTimeout - 5*time.Second).Milliseconds()
 	wantMaxMS := outboundPrivacyTimeout.Milliseconds()
-	if got := devs.saw[0].TimeoutMS; got < wantMinMS || got > wantMaxMS {
+	if got := devs.runs[0].TimeoutMS; got < wantMinMS || got > wantMaxMS {
 		t.Fatalf("outboundPrivacyNeedsOwner TimeoutMS = %d, want between %d and %d",
 			got, wantMinMS, wantMaxMS)
 	}
 
-	// Timeout still fails closed (requires owner confirmation).
+	// Ordinary-text timeout fails open, while hard PII redlines remain blocked; "off" mode bypasses screening.
 	devs.err = context.DeadlineExceeded
-	if confirm := s.outboundPrivacyNeedsOwner(ctx, "Here is the prescription."); !confirm {
-		t.Fatal("timed-out outbound privacy check must fail closed")
+	if s.outboundPrivacyNeedsOwner(ctx, "Here is the prescription.") {
+		t.Fatal("timed-out ordinary outbound privacy check must fail open")
+	}
+	if !s.outboundPrivacyNeedsOwner(ctx, "Please check 4111111111111111.") || !s.outboundPrivacyNeedsOwner(ctx, "Resident ID 11010519491231002X.") {
+		t.Fatal("redline: hard payment card and Resident ID must stay blocked on model timeout")
+	}
+	ch, err := s.setOutboundPrivacy(ctx, json.RawMessage(`"off"`))
+	if err != nil {
+		t.Fatalf("setOutboundPrivacy(off) failed: %v", err)
+	}
+	if _, err := ch.apply(ctx); err != nil {
+		t.Fatalf("apply off failed: %v", err)
+	}
+	if s.outboundPrivacyNeedsOwner(ctx, "Please check 4111111111111111.") {
+		t.Fatal("off mode must bypass outbound privacy screening")
 	}
 }
 
 func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		caller         string
-		leaders        bool
-		worker         proto.Session
-		args           map[string]any
-		expectDirectOK bool
+		name, caller string
+		leaders      bool
+		worker       proto.Session
+		args         map[string]any
 	}{
 		{
-			name:           "main delegates to unlinked managed worker",
-			caller:         "conv1",
-			worker:         proto.Session{SessionID: "worker-unlinked", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true},
-			args:           map[string]any{"machine": "mac", "session_id": "worker-unlinked", "text": "Audit API quota, secrets rotation, and release ownership."},
-			expectDirectOK: true,
+			name:   "main delegates to unlinked managed worker",
+			caller: "conv1",
+			worker: proto.Session{SessionID: "worker-unlinked", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true},
+			args:   map[string]any{"machine": "mac", "session_id": "worker-unlinked", "text": "Audit API quota, secrets rotation, and release ownership."},
 		},
 		{
 			name:    "direction leader delegates new task to managed worker",
@@ -304,15 +311,13 @@ func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.
 				"text": "Investigate billing alerts and auth token rotation.",
 				"task": map[string]any{"title": "Quota audit", "done_when": []string{"report verified"}},
 			},
-			expectDirectOK: true,
 		},
 		{
-			name:           "direction leader delegates to Persona-started agy runtime worker",
-			caller:         "lead1",
-			leaders:        true,
-			worker:         proto.Session{SessionID: "agy-worker-1", Agent: "agy", SourceKind: proto.SourceRuntime, StartedByPersona: true, Capabilities: &proto.SessionCapabilities{Send: true}, Cwd: "/code/app", Status: proto.StatusIdle},
-			args:           map[string]any{"machine": "mac", "session_id": "agy-worker-1", "text": "Review key rotation and budget caps for test suite."},
-			expectDirectOK: true,
+			name:    "direction leader delegates to Persona-started agy runtime worker",
+			caller:  "lead1",
+			leaders: true,
+			worker:  proto.Session{SessionID: "agy-worker-1", Agent: "agy", SourceKind: proto.SourceRuntime, StartedByPersona: true, Capabilities: &proto.SessionCapabilities{Send: true}, Cwd: "/code/app", Status: proto.StatusIdle},
+			args:    map[string]any{"machine": "mac", "session_id": "agy-worker-1", "text": "Review key rotation and budget caps for test suite."},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,6 +331,9 @@ func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.
 			e.f.mu.Unlock()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
+			if ok, _, err := e.s.outboundGate().ConfirmTo(ctx, "server", tc.caller, "mac", tc.worker.SessionID, false, "a2a_send", "Delegate work", "summary", nil); !ok || err != nil {
+				t.Fatalf("local handoff: %v %v", ok, err)
+			}
 			res, err := e.s.runTool(ctx, "server", tc.caller, "agent_send", standingJSON(t, tc.args))
 			e.f.mu.Lock()
 			modelCalls, sends := len(e.f.infoTagAsked), len(e.f.agentSent)
@@ -342,6 +350,7 @@ func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.
 	}
 }
 
+// The gate's rules on their own are outboundonce's tests; these run them on the Service's sessions, spaces and to-dos.
 func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *testing.T) {
 	t.Run("isolated health track stays gated", func(t *testing.T) {
 		e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) {
@@ -353,7 +362,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		e.sessions("mac", healthWorker)
 		e.f.setSessions("mac", healthWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, healthWorker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", healthWorker.SessionID) {
 			t.Fatal("same-space Redact/Health track must never be exempted")
 		}
 	})
@@ -366,79 +375,41 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		e.sessions("mac", healthWorker)
 		e.f.setSessions("mac", healthWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, healthWorker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", healthWorker.SessionID) {
 			t.Fatal("cross-space Redact target must never be exempted")
 		}
 	})
 
-	t.Run("external non-Persona runtime stays gated", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		extWorker := proto.Session{
-			SessionID: "ext-runtime-1", SourceKind: proto.SourceRuntime, StartedByPersona: false,
-			Cwd: "/code/app", Status: proto.StatusIdle,
-		}
-		e.sessions("mac", extWorker)
-		e.f.setSessions("mac", extWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, extWorker) {
-			t.Fatal("external non-Persona runtime target must never be exempted")
-		}
-	})
-
 	t.Run("private just-me turn stays gated", func(t *testing.T) {
-		needsRecordingModule(t) // Just me is the recording module's
 		e := newRouteEnv(t, nil, true)
+		startRecording(e.s) // Just me is the recording module's
 		worker := proto.Session{SessionID: "worker-jm", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true}
 		e.sessions("mac", worker)
 		e.f.setSessions("mac", worker)
-		e.s.justMeSent("server", "lead1")
-		e.s.justMeStarted("server", "lead1", true, false)
-		if !e.s.justMeNow("server", "lead1") {
+		e.s.meetingHooks().JustMeSent("server", "lead1")
+		e.s.meetingHooks().JustMeStarted("server", "lead1", true, false)
+		if !e.s.meetingHooks().JustMeNow("server", "lead1") {
 			t.Fatal("fixture did not activate Just me turn")
 		}
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
 			t.Fatal("private Just me turn must never be exempted")
 		}
 	})
 
-	t.Run("different manager stays gated", func(t *testing.T) {
+	t.Run("OwnFollowUp during Just me turn stays gated", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
-		otherWorker := proto.Session{
-			SessionID: "other-mgr-worker", Manager: "other-manager", Cwd: "/code/app",
-			Status: proto.StatusIdle, StartedByPersona: true,
-		}
-		e.sessions("mac", otherWorker)
-		e.f.setSessions("mac", otherWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, otherWorker) {
-			t.Fatal("worker owned by another manager must never be exempted")
-		}
-	})
-
-	t.Run("non-supervisor side chat stays gated", func(t *testing.T) {
-		e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) {
-			rows[1].SessionID = "side-chat"
-		})
-		worker := proto.Session{SessionID: "worker-side", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true}
-		e.sessions("mac", worker)
-		e.f.setSessions("mac", worker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "side-chat", Device{ID: "mac"}, worker) {
-			t.Fatal("non-supervisor side chat must not bypass confirmOutbound")
-		}
-	})
-
-	t.Run("ownedAgentFollowUp during Just me turn stays gated", func(t *testing.T) {
-		needsRecordingModule(t) // Just me is the recording module's
-		e := newRouteEnv(t, nil, true)
+		startRecording(e.s) // Just me is the recording module's
 		worker := e.agents[0]
-		e.s.justMeSent("server", "lead1")
-		e.s.justMeStarted("server", "lead1", true, false)
-		if !e.s.justMeNow("server", "lead1") {
+		e.s.meetingHooks().JustMeSent("server", "lead1")
+		e.s.meetingHooks().JustMeStarted("server", "lead1", true, false)
+		if !e.s.meetingHooks().JustMeNow("server", "lead1") {
 			t.Fatal("fixture did not activate Just me turn")
 		}
-		if e.s.ownedAgentFollowUp(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("ownedAgentFollowUp must never bypass confirmOutbound during Just me turn")
+		if e.s.outboundGate().OwnFollowUp(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("OwnFollowUp must never bypass the outbound gate during Just me turn")
 		}
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("sameOwnerInternalAgentSend must never bypass confirmOutbound during Just me turn")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("WorkspaceSend must never bypass the outbound gate during Just me turn")
 		}
 		e.s.noInfoTag = false
 		e.f.fakeModel(t)
@@ -456,7 +427,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}()
 		card, ok := awaitCard(e.s)
 		if !ok || card.ToolName != "agent_send" {
-			t.Fatalf("expected confirmOutbound privacy card during Just me turn, got ok=%v card=%+v", ok, card)
+			t.Fatalf("expected the outbound gate's privacy card during Just me turn, got ok=%v card=%+v", ok, card)
 		}
 		if _, err := e.s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
 			t.Fatal(err)
@@ -501,63 +472,47 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		e.s.todos.activeBySession[[2]string{"mac", worker.SessionID}] = "todo_from_health"
 		e.s.todos.mu.Unlock()
 
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("worker linked to Health-originated task must not bypass confirmOutbound via sameOwnerInternalAgentSend")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("worker linked to Health-originated task must not bypass the outbound gate via WorkspaceSend")
 		}
-		if e.s.ownedAgentFollowUp(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("worker linked to Health-originated task must not bypass confirmOutbound via ownedAgentFollowUp")
+		if e.s.outboundGate().OwnFollowUp(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("worker linked to Health-originated task must not bypass the outbound gate via OwnFollowUp")
 		}
 	})
 
 	t.Run("outward reader, noted Health space, and spoofed home machine stay gated", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
 		worker := e.agents[0]
-		if e.s.sameOwnerInternalAgentSend(withOutwardReader(t.Context()), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("outwardReader context must never bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(withOutwardReader(t.Context()), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("outwardReader context must never bypass the outbound gate")
 		}
-		if e.s.ownedAgentFollowUp(withOutwardReader(t.Context()), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("ownedAgentFollowUp with outwardReader context must never bypass confirmOutbound")
+		if e.s.outboundGate().OwnFollowUp(withOutwardReader(t.Context()), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("OwnFollowUp with outwardReader context must never bypass the outbound gate")
 		}
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "rogue-box", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("spoofed home machine must never bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "rogue-box", "lead1", "mac", worker.SessionID) {
+			t.Fatal("spoofed home machine must never bypass the outbound gate")
 		}
 		e.s.noteConversationSpaces(t.Context(), []db.ConversationSpace{
 			{MachineID: "mac", SessionID: worker.SessionID, Space: SpaceHealth},
 		})
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("noted Health space target must never bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("noted Health space target must never bypass the outbound gate")
 		}
-		if e.s.ownedAgentFollowUp(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("ownedAgentFollowUp to noted Health space target must never bypass confirmOutbound")
+		if e.s.outboundGate().OwnFollowUp(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("OwnFollowUp to noted Health space target must never bypass the outbound gate")
 		}
 	})
 }
 
 func TestOutboundPrivacyAllowsAuthorizedBotEngineeringIDsEvenWhenModelDown(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		text      string
-		needsCard bool
-		modelCall int
+		name, text string
+		needsCard  bool
+		modelCall  int
 	}{
-		{
-			name:      "authorized bot message with snowflake and task IDs passes with model down",
-			text:      "Please review MR !42 for thread 7001234567890123456 and task 19000012345678901.",
-			needsCard: false,
-			modelCall: 0,
-		},
-		{
-			name:      "bare Luhn payment card fails closed when model down",
-			text:      "Please check 4111111111111111.",
-			needsCard: true,
-			modelCall: 1,
-		},
-		{
-			name:      "bare valid 18-digit Resident ID fails closed when model down",
-			text:      "Please check 110101199001010015.",
-			needsCard: true,
-			modelCall: 1,
-		},
+		{"authorized bot message with snowflake and task IDs passes with model down", "Please review MR !42 for thread 7001234567890123456 and task 19000012345678901.", false, 0},
+		{"bare Luhn payment card fails closed when model down", "Please check 4111111111111111.", true, 1},
+		{"bare valid 18-digit Resident ID fails closed when model down", "Please check 110101199001010015.", true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, st, transport, _ := outboundTestHub(t)
@@ -587,8 +542,7 @@ func TestOutboundPrivacyAllowsAuthorizedBotEngineeringIDsEvenWhenModelDown(t *te
 					t.Fatal(err)
 				}
 			}
-			err := <-done
-			if !tc.needsCard && err != nil {
+			if err := <-done; !tc.needsCard && err != nil {
 				t.Fatalf("authorized engineering ID message failed: %v", err)
 			}
 			h.f.mu.Lock()

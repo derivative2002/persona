@@ -22,11 +22,13 @@ import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AutoCompactBounds
 import persona.core.contracts.api.HubCodedFailure
 import persona.core.contracts.api.isAssistantConfigurationConflict
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.ConversationTagFilters
+import persona.core.contracts.api.PermissionTier
 import persona.core.contracts.api.StandingMemoryBytes
 
 class AssistantSetupTest {
@@ -453,5 +455,257 @@ class AssistantSetupTest {
         assertTrue(isAssistantConfigurationConflict(AssistantRefused(ASSISTANT_CONFIGURATION_CONFLICT_CODE, "changed")))
         assertFalse(isAssistantConfigurationConflict(other409))
         assertFalse(isAssistantConfigurationConflict(IllegalStateException("network")))
+    }
+
+    @Test fun autoCompactFieldsDecodeBoundsAndSerializeSparselyIncludingZero() {
+        // Older hub omits all 8 fields safely.
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("manager", "assistant") })
+        assertNull(older.mainCompactWindow)
+        assertNull(older.idleAutoCompact)
+        assertNull(older.idleAutoCompactMinutes)
+        assertNull(older.idleAutoCompactTokens)
+        assertNull(older.agyIdleAutoCompact)
+        assertNull(older.agyIdleAutoCompactMinutes)
+        assertNull(older.agyIdleAutoCompactTokens)
+        assertNull(older.idleReleaseMinutes)
+        assertFalse(older.hasAutoCompactSettings)
+
+        // Current hub with main_compact_window unset omits it while returning the other 7 effective fields.
+        val unsetMain = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("manager", "assistant")
+            put("idle_auto_compact", true)
+            put("idle_auto_compact_minutes", 30)
+            put("idle_auto_compact_tokens", 300_000)
+            put("agy_idle_auto_compact", true)
+            put("agy_idle_auto_compact_minutes", 10)
+            put("agy_idle_auto_compact_tokens", 200_000)
+            put("idle_release_minutes", 20)
+        })
+        assertNull(unsetMain.mainCompactWindow)
+        assertTrue(unsetMain.hasAutoCompactSettings)
+        assertEquals(true, unsetMain.idleAutoCompact)
+        assertEquals(30, unsetMain.idleAutoCompactMinutes)
+        assertEquals(300_000, unsetMain.idleAutoCompactTokens)
+        assertEquals(true, unsetMain.agyIdleAutoCompact)
+        assertEquals(10, unsetMain.agyIdleAutoCompactMinutes)
+        assertEquals(200_000, unsetMain.agyIdleAutoCompactTokens)
+        assertEquals(20, unsetMain.idleReleaseMinutes)
+
+        // Full payload including explicit main_compact_window = 0.
+        val full = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("main_compact_window", 0)
+            put("idle_auto_compact", false)
+            put("idle_auto_compact_minutes", 45)
+            put("idle_auto_compact_tokens", 500_000)
+            put("agy_idle_auto_compact", false)
+            put("agy_idle_auto_compact_minutes", 15)
+            put("agy_idle_auto_compact_tokens", 250_000)
+            put("idle_release_minutes", 35)
+        })
+        assertEquals(0, full.mainCompactWindow)
+        assertEquals(false, full.idleAutoCompact)
+        assertEquals(45, full.idleAutoCompactMinutes)
+        assertEquals(500_000, full.idleAutoCompactTokens)
+        assertEquals(false, full.agyIdleAutoCompact)
+        assertEquals(15, full.agyIdleAutoCompactMinutes)
+        assertEquals(250_000, full.agyIdleAutoCompactTokens)
+        assertEquals(35, full.idleReleaseMinutes)
+
+        // Bounds match server validation.
+        assertEquals(400_000, AutoCompactBounds.DEFAULT_MAIN_COMPACT_WINDOW)
+        assertTrue(AutoCompactBounds.isValidMainCompactWindow(0))
+        assertFalse(AutoCompactBounds.isValidMainCompactWindow(99_999))
+        assertTrue(AutoCompactBounds.isValidMainCompactWindow(100_000))
+        assertTrue(AutoCompactBounds.isValidMainCompactWindow(10_000_000))
+        assertFalse(AutoCompactBounds.isValidMainCompactWindow(10_000_001))
+
+        assertEquals(30, AutoCompactBounds.DEFAULT_IDLE_AUTO_COMPACT_MINUTES)
+        assertEquals(10, AutoCompactBounds.DEFAULT_AGY_IDLE_AUTO_COMPACT_MINUTES)
+        assertFalse(AutoCompactBounds.isValidIdleMinutes(0))
+        assertTrue(AutoCompactBounds.isValidIdleMinutes(1))
+        assertTrue(AutoCompactBounds.isValidIdleMinutes(1_440))
+        assertFalse(AutoCompactBounds.isValidIdleMinutes(1_441))
+        assertTrue(AutoCompactBounds.isValidAgyIdleMinutes(1))
+        assertTrue(AutoCompactBounds.isValidAgyIdleMinutes(1_440))
+        assertFalse(AutoCompactBounds.isValidAgyIdleMinutes(0))
+
+        assertEquals(300_000, AutoCompactBounds.DEFAULT_IDLE_AUTO_COMPACT_TOKENS)
+        assertEquals(200_000, AutoCompactBounds.DEFAULT_AGY_IDLE_AUTO_COMPACT_TOKENS)
+        assertFalse(AutoCompactBounds.isValidIdleTokens(9_999))
+        assertTrue(AutoCompactBounds.isValidIdleTokens(10_000))
+        assertTrue(AutoCompactBounds.isValidIdleTokens(10_000_000))
+        assertFalse(AutoCompactBounds.isValidIdleTokens(10_000_001))
+        assertTrue(AutoCompactBounds.isValidAgyIdleTokens(10_000))
+        assertTrue(AutoCompactBounds.isValidAgyIdleTokens(10_000_000))
+        assertFalse(AutoCompactBounds.isValidAgyIdleTokens(9_999))
+
+        assertEquals(20, AutoCompactBounds.DEFAULT_IDLE_RELEASE_MINUTES)
+        assertFalse(AutoCompactBounds.isValidIdleReleaseMinutes(4))
+        assertTrue(AutoCompactBounds.isValidIdleReleaseMinutes(5))
+        assertTrue(AutoCompactBounds.isValidIdleReleaseMinutes(55))
+        assertFalse(AutoCompactBounds.isValidIdleReleaseMinutes(56))
+
+        // Sparse updates omit null fields and explicitly serialize main_compact_window = 0.
+        assertTrue(JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject.isEmpty())
+        val zeroReset = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(mainCompactWindow = 0)).jsonObject
+        assertEquals(setOf("main_compact_window"), zeroReset.keys)
+        assertEquals(0, zeroReset.getValue("main_compact_window").jsonPrimitive.int)
+        assertEquals("""{"main_compact_window":0}""", JsonCodec.encodeToString(AssistantConfigUpdate(mainCompactWindow = 0)))
+
+        val sparse = JsonCodec.encodeToJsonElement(
+            AssistantConfigUpdate(
+                idleAutoCompact = false,
+                agyIdleAutoCompactMinutes = 25,
+                idleReleaseMinutes = 30,
+            ),
+        ).jsonObject
+        assertEquals(setOf("idle_auto_compact", "agy_idle_auto_compact_minutes", "idle_release_minutes"), sparse.keys)
+        assertEquals(false, sparse.getValue("idle_auto_compact").jsonPrimitive.boolean)
+        assertEquals(25, sparse.getValue("agy_idle_auto_compact_minutes").jsonPrimitive.int)
+        assertEquals(30, sparse.getValue("idle_release_minutes").jsonPrimitive.int)
+    }
+
+    @Test fun acceptLandingGuardsDecodeStrictlyDefaultOffAndWriteSparseUpdates() {
+        // Older hub omitting all three fields decodes safely to null with effective default false.
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.acceptGoalLandingCheck)
+        assertNull(older.acceptUnlandedFollowupRequired)
+        assertNull(older.handoffRequiresStructure)
+        assertFalse(older.acceptGoalLandingCheckEnabled)
+        assertFalse(older.acceptUnlandedFollowupRequiredEnabled)
+        assertFalse(older.handoffRequiresStructureEnabled)
+
+        // Explicit nulls and malformed non-boolean payloads degrade cleanly to null / false.
+        val malformed = JsonCodec.decodeFromJsonElement<AssistantConfig>(
+            buildJsonObject {
+                put("accept_goal_landing_check", kotlinx.serialization.json.JsonNull)
+                put("accept_unlanded_followup_required", "true")
+                put("handoff_requires_structure", 1)
+            },
+        )
+        assertNull(malformed.acceptGoalLandingCheck)
+        assertNull(malformed.acceptUnlandedFollowupRequired)
+        assertNull(malformed.handoffRequiresStructure)
+        assertFalse(malformed.acceptGoalLandingCheckEnabled)
+        assertFalse(malformed.acceptUnlandedFollowupRequiredEnabled)
+        assertFalse(malformed.handoffRequiresStructureEnabled)
+
+        // Supporting hub reporting explicit false/true decodes each switch independently.
+        val modern = JsonCodec.decodeFromJsonElement<AssistantConfig>(
+            buildJsonObject {
+                put("accept_goal_landing_check", true)
+                put("accept_unlanded_followup_required", false)
+                put("handoff_requires_structure", true)
+            },
+        )
+        assertEquals(true, modern.acceptGoalLandingCheck)
+        assertEquals(false, modern.acceptUnlandedFollowupRequired)
+        assertEquals(true, modern.handoffRequiresStructure)
+        assertTrue(modern.acceptGoalLandingCheckEnabled)
+        assertFalse(modern.acceptUnlandedFollowupRequiredEnabled)
+        assertTrue(modern.handoffRequiresStructureEnabled)
+
+        // Each update writes only its own JSON key (sparse update, never clears sibling fields).
+        for ((update, key, expected) in listOf(
+            Triple(AssistantConfigUpdate(acceptGoalLandingCheck = true), "accept_goal_landing_check", true),
+            Triple(AssistantConfigUpdate(acceptGoalLandingCheck = false), "accept_goal_landing_check", false),
+            Triple(AssistantConfigUpdate(acceptUnlandedFollowupRequired = true), "accept_unlanded_followup_required", true),
+            Triple(AssistantConfigUpdate(acceptUnlandedFollowupRequired = false), "accept_unlanded_followup_required", false),
+            Triple(AssistantConfigUpdate(handoffRequiresStructure = true), "handoff_requires_structure", true),
+            Triple(AssistantConfigUpdate(handoffRequiresStructure = false), "handoff_requires_structure", false),
+        )) {
+            val encoded = JsonCodec.encodeToJsonElement(update).jsonObject
+            assertEquals(setOf(key), encoded.keys)
+            assertEquals(expected, encoded.getValue(key).jsonPrimitive.boolean)
+        }
+
+        val empty = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("accept_goal_landing_check" in empty)
+        assertFalse("accept_unlanded_followup_required" in empty)
+        assertFalse("handoff_requires_structure" in empty)
+    }
+
+    @Test fun permissionTierFieldsDecodeStrictlyFilterSelectableTiersAndWriteSparsely() {
+        // Pre-unification manager omitting all permission_tier fields.
+        val legacy = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(legacy.permissionTier)
+        assertNull(legacy.permissionTierExplicit)
+        assertNull(legacy.permissionTiers)
+        assertFalse(legacy.supportsPermissionTier)
+        assertNull(legacy.effectivePermissionTier)
+
+        // Malformed wire types degrade safely to null rather than crashing config reads.
+        val malformed = JsonCodec.decodeFromJsonElement<AssistantConfig>(
+            buildJsonObject {
+                put("permission_tier", 123)
+                put("permission_tier_explicit", "true")
+                put("permission_tiers", "default")
+            },
+        )
+        assertNull(malformed.permissionTier)
+        assertNull(malformed.permissionTierExplicit)
+        assertNull(malformed.permissionTiers)
+        assertFalse(malformed.supportsPermissionTier)
+
+        // Current 4-tier manager advertising permission_tiers explicitly.
+        val modern = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"acceptEdits","permission_tier_explicit":true,"permission_tiers":["default","acceptEdits","auto","bypassPermissions"]}""",
+        )
+        assertTrue(modern.supportsPermissionTier)
+        assertEquals(PermissionTier.AcceptEdits, modern.effectivePermissionTier)
+        assertEquals(true, modern.permissionTierExplicit)
+        assertEquals(PermissionTier.ALL, modern.selectablePermissionTiers)
+
+        // Older 3-tier manager omitting permission_tiers and permission_tier_explicit hides acceptEdits.
+        val olderThreeTier = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"auto"}""",
+        )
+        assertTrue(olderThreeTier.supportsPermissionTier)
+        assertEquals(PermissionTier.Auto, olderThreeTier.effectivePermissionTier)
+        assertNull(olderThreeTier.permissionTierExplicit)
+        assertEquals(PermissionTier.LEGACY_THREE, olderThreeTier.selectablePermissionTiers)
+
+        // Intermediate 4-tier manager emitting permission_tier_explicit without permission_tiers keeps all 4 tiers.
+        val intermediate = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"default","permission_tier_explicit":false}""",
+        )
+        assertEquals(false, intermediate.permissionTierExplicit)
+        assertEquals(PermissionTier.ALL, intermediate.selectablePermissionTiers)
+
+        // Unrecognized future tier is preserved explicitly as PermissionTier.Unknown, never coerced to Default.
+        val future = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"supervised_sandbox","permission_tier_explicit":true,"permission_tiers":["default","acceptEdits","auto","bypassPermissions","supervised_sandbox"]}""",
+        )
+        assertEquals(PermissionTier.Unknown("supervised_sandbox"), future.effectivePermissionTier)
+        assertEquals(PermissionTier.ALL, future.selectablePermissionTiers)
+
+        // Known legacy aliases decode deterministically without silent escalation.
+        assertEquals(PermissionTier.Default, PermissionTier.fromWire("default"))
+        assertEquals(PermissionTier.Default, PermissionTier.fromWire("plan"))
+        assertEquals(PermissionTier.Default, PermissionTier.fromWire("guided"))
+        assertEquals(PermissionTier.Default, PermissionTier.fromWire("model_led"))
+        assertEquals(PermissionTier.AcceptEdits, PermissionTier.fromWire("acceptEdits"))
+        assertEquals(PermissionTier.AcceptEdits, PermissionTier.fromWire("acceptedits"))
+        assertEquals(PermissionTier.Auto, PermissionTier.fromWire("auto"))
+        assertEquals(PermissionTier.FullAccess, PermissionTier.fromWire("bypassPermissions"))
+        assertEquals(PermissionTier.FullAccess, PermissionTier.fromWire("autonomous"))
+        assertEquals(PermissionTier.Unknown("futureTier"), PermissionTier.fromWire("futureTier"))
+
+        // Sparse updates never mix legacy permission fields and only attach confirm_autonomous for Full access.
+        val editBody = JsonCodec.encodeToJsonElement(
+            PermissionTier.updateFor(PermissionTier.AcceptEdits, confirmFullAccess = false),
+        ).jsonObject
+        assertEquals(setOf("permission_tier"), editBody.keys)
+        assertEquals("acceptEdits", editBody.getValue("permission_tier").jsonPrimitive.content)
+
+        val fullBody = JsonCodec.encodeToJsonElement(
+            PermissionTier.updateFor(PermissionTier.FullAccess, confirmFullAccess = true),
+        ).jsonObject
+        assertEquals(setOf("permission_tier", "confirm_autonomous"), fullBody.keys)
+        assertEquals("bypassPermissions", fullBody.getValue("permission_tier").jsonPrimitive.content)
+        assertEquals(true, fullBody.getValue("confirm_autonomous").jsonPrimitive.boolean)
+
+        val empty = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("permission_tier" in empty)
     }
 }

@@ -55,7 +55,7 @@
   .bar .mode-on:hover,.row .send:hover:not(:disabled){background:var(--ext-action-hover)}
   .bar .count{background:var(--ext-accent-tint);color:var(--ext-accent-ink);border-radius:var(--ext-radius-pill);
        padding:2px 8px;font-size:11.5px;font-weight:700;white-space:nowrap}
-  .composer{position:fixed;z-index:2147483647;width:min(360px,calc(100vw - 24px));
+  .composer{position:fixed;z-index:2147483647;width:min(360px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow-y:auto;box-sizing:border-box;
        border-radius:var(--ext-radius-card);padding:12px;display:flex;flex-direction:column;gap:9px}
   .composer h4{margin:0;font-size:13.5px;font-weight:700}
   .composer img{width:100%;max-height:190px;object-fit:contain;border-radius:var(--ext-radius-control);border:var(--ext-border);background:var(--ext-inset)}
@@ -111,7 +111,7 @@
     el.textContent = text;
     // Prefer the top-left just above the highlight; flip below near the viewport top.
     const bw = el.offsetWidth || 120;
-    let x = Math.min(Math.max(6, rect.x), innerWidth - bw - 6);
+    let x = Math.min(Math.max(6, rect.x), Math.max(6, innerWidth - bw - 6));
     let y = rect.y - 24;
     if (y < 6) y = rect.y + rect.height + 4;
     el.style.left = `${x}px`;
@@ -304,11 +304,19 @@
       commitElements(picked.length ? picked : (currentEl ? [currentEl] : []));
     }
   }
+  function clearSpacePassthrough() {
+    if (!spaceDown) return;
+    spaceDown = false;
+    shadow?.querySelector(".veil")?.classList.remove("passthrough");
+  }
   function onKeyUp(e) {
-    if (e.code === "Space") {
-      spaceDown = false;
-      shadow.querySelector(".veil")?.classList.remove("passthrough");
-    }
+    if (e.code === "Space") clearSpacePassthrough();
+  }
+  function onWindowBlur() {
+    clearSpacePassthrough();
+  }
+  function onVisibilityChange() {
+    if (document.hidden || document.visibilityState === "hidden") clearSpacePassthrough();
   }
   function isTyping(t) {
     return t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
@@ -343,8 +351,8 @@
   }
 
   function startAnnotation() {
-    if (active) return;
-    if (typeof chrome === "undefined" || !chrome.runtime?.id || !logic()) return;
+    if (active) return true;
+    if (typeof chrome === "undefined" || !chrome.runtime?.id || !logic()) return false;
     active = true;
     mode = "inspect";
     currentEl = null;
@@ -388,16 +396,27 @@
     document.addEventListener("wheel", onWheel, { capture: true, passive: false });
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("keyup", onKeyUp, true);
+    document.addEventListener("visibilitychange", onVisibilityChange, true);
+    if (typeof globalThis.addEventListener === "function") {
+      globalThis.addEventListener("blur", onWindowBlur);
+    }
+    return true;
   }
 
   function stopAnnotation() {
+    if (!active) return;
     active = false;
+    spaceDown = false;
     document.removeEventListener("mousemove", onMove, true);
     document.removeEventListener("mousedown", onDown, true);
     document.removeEventListener("mouseup", onUp, true);
     document.removeEventListener("wheel", onWheel, { capture: true });
     document.removeEventListener("keydown", onKeyDown, true);
     document.removeEventListener("keyup", onKeyUp, true);
+    document.removeEventListener("visibilitychange", onVisibilityChange, true);
+    if (typeof globalThis.removeEventListener === "function") {
+      globalThis.removeEventListener("blur", onWindowBlur);
+    }
     currentEl = null;
     picked = [];
     drag = null;
@@ -439,10 +458,13 @@
     try {
       const img = await loadImage(dataUrl);
       const dpr = globalThis.devicePixelRatio || 1;
-      const sx = Math.max(0, Math.round(rect.x * dpr));
-      const sy = Math.max(0, Math.round(rect.y * dpr));
-      const sw = Math.min(img.width - sx, Math.max(1, Math.round(rect.width * dpr)));
-      const sh = Math.min(img.height - sy, Math.max(1, Math.round(rect.height * dpr)));
+      const sx = Math.max(0, Math.min(img.width, Math.round(rect.x * dpr)));
+      const sy = Math.max(0, Math.min(img.height, Math.round(rect.y * dpr)));
+      const ex = Math.max(0, Math.min(img.width, Math.round((rect.x + rect.width) * dpr)));
+      const ey = Math.max(0, Math.min(img.height, Math.round((rect.y + rect.height) * dpr)));
+      const sw = ex - sx;
+      const sh = ey - sy;
+      if (sw <= 0 || sh <= 0) return null;
       const canvas = document.createElement("canvas");
       canvas.width = sw;
       canvas.height = sh;
@@ -474,34 +496,36 @@
     const capturedUrl = location.href;
     const viewport = () => JSON.stringify([location.href, scrollX, scrollY, innerWidth, innerHeight, devicePixelRatio]);
     const geometry = viewport();
-    const shotPromise = (async () => {
+    const hasRect = Boolean(rect) && Number.isFinite(rect.x) && Number.isFinite(rect.y);
+    const hasCropRect = hasRect && Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0;
+    const shotPromise = !hasCropRect ? Promise.resolve(null) : (async () => {
       const currentHost = host;
       const restoreDrafts = globalThis.PersonaDrafts.hideForCapture();
       if (currentHost) currentHost.style.setProperty("visibility", "hidden", "important");
       try {
         await new Promise((r) => setTimeout(r, 60));
-        if (document.hidden || geometry !== viewport()) return null;
+        if (host !== currentHost || document.hidden || geometry !== viewport()) return null;
         const full = await requestScreenshot();
-        if (document.hidden || geometry !== viewport()) return null;
+        if (host !== currentHost || document.hidden || geometry !== viewport()) return null;
         return await cropScreenshot(full, rect);
       } finally {
         restoreDrafts();
         currentHost?.style.removeProperty("visibility");
       }
     })();
-    const origin = { x: rect.x + scrollX, y: rect.y + scrollY };
+    const origin = hasRect ? { x: rect.x + scrollX, y: rect.y + scrollY } : null;
     const anchor = {
       rect: () => location.href !== capturedUrl ? null : els.length
-        ? els.every((el) => el.isConnected) && logic().unionRect(els.map((el) => el.getBoundingClientRect()))
-        : new DOMRect(origin.x - scrollX, origin.y - scrollY, rect.width, rect.height),
+        ? (els.every((el) => el.isConnected) ? logic().unionRect(els.map((el) => el.getBoundingClientRect())) : null)
+        : (origin ? new DOMRect(origin.x - scrollX, origin.y - scrollY, rect.width, rect.height) : null),
       visit: () => els.length
-        ? els[0].isConnected && els[0].scrollIntoView({ block: "nearest" })
-        : scrollTo({ top: Math.max(0, origin.y - innerHeight / 3), left: scrollX }),
+        ? els[0].isConnected && els[0].scrollIntoView?.({ block: "nearest" })
+        : (origin ? scrollTo({ top: Math.max(0, origin.y - innerHeight / 3), left: scrollX }) : undefined),
     };
-    openComposer({ target, targets, anchor, kind, shotPromise, capturedUrl });
+    openComposer({ rect: hasRect ? rect : null, target, targets, anchor, kind, shotPromise, capturedUrl });
   }
 
-  function openComposer({ target, targets, anchor, kind, shotPromise, capturedUrl }) {
+  function openComposer({ rect = lastRect, target, targets, anchor, kind, shotPromise, capturedUrl }) {
     // Replace any prior composer.
     shadow?.querySelector(".composer")?.remove();
     const box = document.createElement("div");
@@ -533,6 +557,23 @@
     box.querySelector(".destination").append(destination.section);
     box.querySelector(".meta").textContent = meta;
     let resolvedShot = null;
+    const ta = box.querySelector("textarea");
+    const err = box.querySelector(".err");
+    const placeNear = () => {
+      if (!box.isConnected) return;
+      const vw = innerWidth, vh = innerHeight;
+      const pos = logic().computeComposerPosition({
+        rect,
+        panelWidth: box.offsetWidth || 360,
+        panelHeight: box.offsetHeight || 300,
+        viewportWidth: vw,
+        viewportHeight: vh,
+      });
+      box.style.left = `${pos.left}px`;
+      box.style.top = `${pos.top}px`;
+    };
+    shadow.appendChild(box);
+    placeNear();
     // Attach the crop whenever capture finishes; send awaits it if still pending.
     if (shotPromise) {
       shotPromise.then((s) => {
@@ -540,22 +581,13 @@
         if (s && box.isConnected && !box.querySelector("img")) {
           const img = document.createElement("img");
           img.alt = "";
+          img.addEventListener("load", placeNear);
           img.src = s.dataUrl;
           box.insertBefore(img, box.querySelector(".meta"));
+          placeNear();
         }
       }).catch(() => {});
     }
-    const ta = box.querySelector("textarea");
-    const err = box.querySelector(".err");
-    const placeNear = () => {
-      const vw = innerWidth, vh = innerHeight;
-      const w = 360, h = 300;
-      let left = Math.min(Math.max(12, (lastRect?.x ?? vw / 2) + 12), vw - w - 12);
-      let top = Math.min(Math.max(70, (lastRect?.y ?? 120) + (lastRect?.height ?? 0) + 12), vh - h - 12);
-      box.style.left = `${left}px`; box.style.top = `${top}px`;
-    };
-    placeNear();
-    shadow.appendChild(box);
     setTimeout(() => ta.focus(), 30);
 
     box.querySelector(".cancel").addEventListener("click", () => { box.remove(); stopAnnotation(); });
@@ -589,7 +621,7 @@
       if (!box.isConnected) return;
       if (res?.ok) {
         stopAnnotation();
-        globalThis.dispatchEvent(new CustomEvent("persona:annotation-sent"));
+        globalThis.__personaAnnotationSent();
       } else {
         sendBtn.disabled = false;
         sendBtn.textContent = i18n("popoverRetry", "Retry");

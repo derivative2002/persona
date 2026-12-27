@@ -6,7 +6,10 @@
 import { api, apiBlob, ApiError, credentialOwner, enc } from "../../lib/api";
 import { uuid } from "../../lib/format";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
+import { apiOp, isTransient } from "../../lib/ops";
+import { invalidateDomainDetailCache } from "../../lib/domain-detail-cache";
 import type { Manager, ManagerList } from "../../lib/managers";
+import { TASK_INCLUDE_OWNER_ROWS } from "../../lib/todo-domain-wire";
 import type { AssistantInfo } from "../../lib/types";
 import type {
   TaskAcceptInput,
@@ -65,6 +68,8 @@ export interface TasksListReadOptions {
   manager?: string;
   /** Optional server-side tab filter (`active` | `needs_you` | `closed`); older servers safely ignore it. */
   filter?: TaskListApiFilter;
+  /** Owner-facing lists include standalone questions and concerns. Task pickers use the default projection. */
+  includeOwnerRows?: boolean;
   limit?: number;
   cursor?: string;
   /** The words the managers search titles and notes by (`q`); only where `tasksSearchOnHub` says they take it. */
@@ -199,6 +204,7 @@ export async function listTasks(opts: TasksListReadOptions = {}): Promise<TasksL
   if (opts.limit !== undefined) query.limit = String(opts.limit);
   if (opts.cursor) query.cursor = opts.cursor;
   if (opts.search?.trim()) query.q = opts.search.trim();
+  if (opts.includeOwnerRows) query.include = TASK_INCLUDE_OWNER_ROWS;
   const headers: Record<string, string> = { ...(managerHeaders(opts.manager) ?? {}) };
   if (opts.etag) headers["If-None-Match"] = opts.etag;
 
@@ -323,13 +329,54 @@ export function readTaskImageBlob(
 // ── Core Task write operations ───────────────────────────────────────────────
 
 // The hub keeps a receipt for a create or an answer under its X-Persona-Op-Id and takes only a bare UUID there.
-export async function createTask(input: TaskCreateInput, manager?: string, opId = uuid()): Promise<TaskWriteReply> {
-  const headers: Record<string, string> = { ...(managerHeaders(manager) ?? {}), "X-Persona-Op-Id": opId };
-  return api<TaskWriteReply>("/tasks", {
-    method: "POST",
-    headers,
-    json: { title: input.title, ...(input.notes !== undefined ? { notes: input.notes } : {}) },
-  });
+export interface TaskCreateRetry {
+  /** Uncertain creates by immutable draft-and-credential signature; one draft settling never clears another's operation id. */
+  pending?: Record<string, string>;
+  /** The credential partition `pending` belongs to; signing out or pairing again starts it over. */
+  owner?: string;
+}
+
+export async function createTask(input: TaskCreateInput, manager?: string, opId = uuid(), retry?: TaskCreateRetry): Promise<TaskWriteReply> {
+  const owner = credentialOwner();
+  const headers = managerHeaders(manager);
+  // A hub receipt is stored per principal, so ids from a replaced credential are never retried under the new one.
+  if (retry && retry.owner !== owner) {
+    retry.owner = owner;
+    delete retry.pending;
+  }
+  const signature = JSON.stringify([owner, [...new Headers(headers)], input.title, input.notes ?? null]);
+  const id = retry?.pending?.[signature] ?? opId;
+  try {
+    const result = await apiOp<TaskWriteReply>("/tasks", {
+      method: "POST",
+      headers: { ...headers, "X-Persona-Op-Id": id },
+      json: { title: input.title, ...(input.notes !== undefined ? { notes: input.notes } : {}) },
+      opId: id,
+      isAuthContextCurrent: authFence(owner),
+    });
+    if (retry) {
+      if (retry.owner === owner && credentialOwner() !== owner) {
+        delete retry.pending;
+        delete retry.owner;
+      } else if (retry.pending?.[signature] === id) {
+        delete retry.pending[signature];
+      }
+    }
+    return result;
+  } catch (e) {
+    if (retry) {
+      if (retry.owner === owner && credentialOwner() !== owner) {
+        delete retry.pending;
+        delete retry.owner;
+      } else if (!isTransient(e)) {
+        if (retry.pending?.[signature] === id) delete retry.pending[signature];
+      } else if (retry.owner === owner) {
+        // A late failure from a replaced credential must not seed the new owner's map.
+        (retry.pending ??= {})[signature] = id;
+      }
+    }
+    throw e;
+  }
 }
 
 export async function editTask(id: string, patch: TaskEditInput, manager?: string): Promise<TaskWriteReply> {
@@ -397,11 +444,15 @@ export async function dismissTaskDecision(
   reviewAt: string,
   manager?: string,
 ): Promise<TaskDecisionDismissalReply> {
-  return api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-dismiss`, {
+  const reply = await api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-dismiss`, {
     method: "POST",
     headers: managerHeaders(manager),
     json: { review_at: reviewAt },
   });
+  // Dismissal lives outside the task row and does not move updated_at; drop the enriched detail cache so the
+  // following backbone refresh reads the new decision_review instead of the cached pre-write detail (#38691 P2).
+  invalidateDomainDetailCache(id);
+  return reply;
 }
 
 export async function undoDismissTaskDecision(
@@ -410,11 +461,13 @@ export async function undoDismissTaskDecision(
   dismissalId: string,
   manager?: string,
 ): Promise<TaskDecisionDismissalReply> {
-  return api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-undo-dismiss`, {
+  const reply = await api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-undo-dismiss`, {
     method: "POST",
     headers: managerHeaders(manager),
     json: { review_at: reviewAt, dismissal_id: dismissalId },
   });
+  invalidateDomainDetailCache(id);
+  return reply;
 }
 
 export async function doneCheckTask(id: string, apply = true, manager?: string): Promise<TaskDoneCheckReply> {

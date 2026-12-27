@@ -53,6 +53,8 @@ class HttpAgentCreationService(
             .apply { if (!host.isNullOrEmpty()) addQueryParameter("host", host) }.build()
         val body = read(request().url(url).build())
         // Additions to New Agent's answer are independently optional: an unreadable one costs none of the launchers.
+        val default = try { JsonCodec.decodeFromJsonElement<LauncherDefault?>(body["default"] ?: JsonNull) }
+            catch (_: IllegalArgumentException) { null }
         val unavailable = try { JsonCodec.decodeFromJsonElement<List<UnavailableLauncher>>(body["unavailable"] ?: JsonArray(emptyList())) }
             catch (_: IllegalArgumentException) { emptyList() }
         val tiers = try { JsonCodec.decodeFromJsonElement<List<PickerTier>>(body["tiers"] ?: JsonArray(emptyList())) }
@@ -62,7 +64,7 @@ class HttpAgentCreationService(
         val opens = try { JsonCodec.decodeFromJsonElement<DefaultOpens?>(body["default_opens"] ?: JsonNull) }
             catch (_: IllegalArgumentException) { null }
         return AssistantLaunchers(JsonCodec.decodeFromJsonElement(body["launchers"] ?: JsonArray(emptyList())),
-            unavailable = unavailable, tiers = tiers, tiersProfile = profile, defaultOpens = opens)
+            default = default, unavailable = unavailable, tiers = tiers, tiersProfile = profile, defaultOpens = opens)
     }
     override suspend fun directories(machineId: String, path: String): AgentDirectories = JsonCodec.decodeFromJsonElement(read(
         request("api", "v1", "machines", machineId, "dirs")
@@ -70,9 +72,12 @@ class HttpAgentCreationService(
     ))
     override suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult {
         UUID.fromString(operationId)
+        val isResume = !request.resumeSessionId.isNullOrBlank()
         // An empty launcher follows the hub's "New Agent" model configuration (docs/assistant/model-config.md).
-        require(request.machineId.isNotBlank() && request.cwd.isNotBlank())
+        // A resume request may omit cwd because the node restores it from the stopped session.
+        require(request.machineId.isNotBlank() && (request.cwd.isNotBlank() || isResume))
         val body = compatibleRequestBody("/api/v1/sessions", JsonCodec.encodeToString(request).toRequestBody("application/json".toMediaType()))!!
+        var definiteResumeRefusal: HubFailure? = null
         // A lost response must be reconciled through operation(), never by posting again.
         val result = try {
             outcome(read(request("api", "v1", "sessions").apply { ProtocolCompatibility.operationHeaders(operationId).forEach { (name, value) -> header(name, value) } }.post(body).build(), startHttp))
@@ -81,15 +86,30 @@ class HttpAgentCreationService(
         } catch (failure: HubFailure) {
             // The manager refused the provider on this computer before anything started (docs/integrations/launchers.md
             // "Device scope and on-demand delivery"): its words, in the request's language, are the answer.
-            if (failure.status == 409 && failure.code in ScopeRefusals && failure.message.isNotBlank())
-                AgentStartResult.Rejected(CoreText.plain(failure.message)) else AgentStartResult.Unknown
+            if (failure.status == 409 && failure.code in ScopeRefusals && failure.message.isNotBlank()) {
+                AgentStartResult.Rejected(CoreText.plain(failure.message))
+            } else {
+                if (isResume && isDefiniteResumeRefusal(failure)) definiteResumeRefusal = failure
+                AgentStartResult.Unknown
+            }
         } catch (_: Exception) {
             AgentStartResult.Unknown
         }
         if (result != AgentStartResult.Unknown) return result
-        return try { operation(operationId) }
+        val reconciled = try { operation(operationId) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { AgentStartResult.Unknown }
+        if (reconciled != AgentStartResult.Unknown) return reconciled
+        val refusal = definiteResumeRefusal ?: return AgentStartResult.Unknown
+        val message = refusal.message.takeIf { it.isNotBlank() && !it.startsWith("HTTP ") }
+            ?.let(CoreText::plain) ?: CoreText.of(Key.StartRejected)
+        return AgentStartResult.Rejected(message)
+    }
+
+    private fun isDefiniteResumeRefusal(failure: HubFailure): Boolean {
+        if (failure.delivered == "none") return true
+        if (failure.status == 409 && failure.code != "op_id_reused") return true
+        return failure.status in DefiniteResumeRefusalStatuses && failure.delivered != "unknown"
     }
     override suspend fun operation(operationId: String): AgentStartResult {
         UUID.fromString(operationId)
@@ -211,5 +231,6 @@ class HttpAgentCreationService(
         val ScopeRefusals = setOf("launcher_out_of_scope", "launcher_own_service",
             // a start that asked for ultracode where it can't run (#582): nothing started; the words say why
             "node_outdated", "ultracode_unsupported")
+        val DefiniteResumeRefusalStatuses = setOf(400, 403, 404, 422)
     }
 }

@@ -2,27 +2,18 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
-
-const codexDaemonRestartInterval = time.Minute
 
 // The shared daemon can outlive every task worktree. Codex creates its own home if needed.
 func (n *Node) codexDaemonDir() string {
-	for _, dir := range []string{n.home, n.dir} {
-		if filepath.IsAbs(dir) && dirExists(dir) {
-			return dir
-		}
-	}
-	return ""
+	return codexdaemon.StableDir([]string{n.home, n.dir}, dirExists)
 }
 
 func (n *Node) restartCodexDaemon(ctx context.Context, home string) error {
@@ -34,76 +25,59 @@ func (n *Node) restartCodexDaemon(ctx context.Context, home string) error {
 	if cli == "" {
 		return exec.ErrNotFound
 	}
-	cmd := exec.CommandContext(ctx, cli, "app-server", "daemon", "restart")
-	cmd.Dir = dir
-	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "CODEX_HOME=") {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	cmd.Env = append(cmd.Env, "CODEX_HOME="+home)
-	cmd.WaitDelay = time.Second
-	return cmd.Run()
+	return codexdaemon.RestartDaemon(ctx, cli, dir, home)
 }
 
 // Keep the original refusal on any uncertainty. Reserve even failed attempts so discovery cannot loop.
 func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
-	home = canonicalCodexHome(home, n.home)
-	gone := codexDaemonSocketGone(home)
-	if gone == nil {
-		return nil
-	}
 	r := n.codices
-	if r == nil || ctx.Err() != nil || n.codexHomeHasActiveTurn(home) {
-		return gone
-	}
-	r.mu.Lock()
-	if time.Since(r.daemonRestarts[home]) < codexDaemonRestartInterval {
-		r.mu.Unlock()
-		return gone
-	}
-	if r.daemonRestarts == nil {
-		r.daemonRestarts = map[string]time.Time{}
-	}
-	r.daemonRestarts[home] = time.Now()
-	r.mu.Unlock()
-	// Recheck after reserving: a hook or daemon notification may have arrived during the first scan.
-	if n.codexHomeHasActiveTurn(home) || ctx.Err() != nil {
-		return gone
+	if r == nil {
+		return codexdaemon.SocketGone(canonicalCodexHome(home, n.home), nil)
 	}
 	restart := n.codexDaemonRestart
 	if restart == nil {
 		restart = n.restartCodexDaemon
 	}
-	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := restart(rctx, home); err != nil {
-		n.logf("codex daemon restart: %v", err)
-		return gone
-	}
-	if codexDaemonSocketGone(home) != nil {
-		return gone
-	}
-	// Drop only this home's stale connections; the daemon has disconnected them already.
-	var remotes []*codexRemote
-	r.mu.Lock()
-	for id, c := range r.remotes {
-		if canonicalCodexHome(c.spec.Home, n.home) == home {
-			remotes = append(remotes, c)
-			delete(r.remotes, id)
-			delete(r.retries, id)
-		}
-	}
-	r.mu.Unlock()
-	for _, c := range remotes {
-		c.close()
-	}
-	select {
-	case r.reconnect <- struct{}{}:
-	default:
-	}
-	n.notifyCodex()
-	return nil
+	return codexdaemon.HealSocket(ctx, home, codexdaemon.HealPorts{
+		CanonicalHome: func(h string) string { return canonicalCodexHome(h, n.home) },
+		HasActiveTurn: n.codexHomeHasActiveTurn,
+		ReserveRestart: func(canon string, interval time.Duration) bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if time.Since(r.daemonRestarts[canon]) < interval {
+				return false
+			}
+			if r.daemonRestarts == nil {
+				r.daemonRestarts = map[string]time.Time{}
+			}
+			r.daemonRestarts[canon] = time.Now()
+			return true
+		},
+		Restart:        restart,
+		RestartTimeout: 10 * time.Second,
+		Logf:           n.logf,
+		OnHealed: func(canon string) {
+			// Drop only this home's stale connections; the daemon has disconnected them already.
+			var remotes []*codexRemote
+			r.mu.Lock()
+			for id, c := range r.remotes {
+				if canonicalCodexHome(c.spec.Home, n.home) == canon {
+					remotes = append(remotes, c)
+					delete(r.remotes, id)
+					r.retryBook.Forget(id)
+				}
+			}
+			r.mu.Unlock()
+			for _, c := range remotes {
+				c.close()
+			}
+			select {
+			case r.reconnect <- struct{}{}:
+			default:
+			}
+			n.notifyCodex()
+		},
+	})
 }
 
 // A shared app-server daemon (0.163 and later) that is still running but whose control socket is gone takes no new
@@ -117,46 +91,8 @@ func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
 // flags that keep it in its own process, and not on an app-server of its own). A managed launcher (personad launch)
 // passes its provider with -c and runs in its own process.
 func (n *Node) codexOnSharedDaemon(argv []string) bool {
-	return len(argv) > 0 && argv[0] != n.bin && codexOwnProcess(argv) == "" && !codexOnRemote(argv)
-}
-
-// codexDaemonSocketGone reports a missing control socket target while a daemon PID file names a live process
-// of this user. The error names the fix. Without a daemon or a dangling Codex alias, it returns nil.
-func codexDaemonSocketGone(home string) error {
-	if home == "" {
-		return nil
+	if len(argv) > 0 && filepath.Base(argv[0]) != "codex" && !shellcmd.AssignRe.MatchString(argv[0]) {
+		return false
 	}
-	alias := filepath.Join(home, "app-server-control", "app-server-control.sock")
-	st, err := os.Lstat(alias)
-	if err != nil || st.Mode()&os.ModeSymlink == 0 {
-		return nil // no alias: no 0.163 daemon here, or a plain socket whose absence codex reports itself
-	}
-	if _, err := codexSocketPath(alias); !errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if !codexHasLiveDaemonPID(home) {
-		return nil // no daemon running: codex starts one and makes the socket again
-	}
-	return refusal("codex_daemon_socket_gone",
-		"这台电脑上 Codex 的共享 app-server 还在运行，但它的控制 socket（/tmp/codex-daemon-*）已经不在了（多半是 /tmp 被清理过），新开的 Codex 都连不上它。"+
-			"在这台电脑上运行 `codex app-server daemon restart` 后再试（会断开挂在它上面的 Codex 会话，会话记录还在，可以恢复）。", nil)
-}
-
-func codexHasLiveDaemonPID(home string) bool {
-	state := filepath.Join(home, "app-server-daemon")
-	// Codex writes daemon.pid for a daemon-owned install and app-server.pid for standalone installs.
-	// The check only informs the hint; Codex verifies process identity for lifecycle operations.
-	for _, name := range []string{"daemon.pid", "app-server.pid"} {
-		b, err := os.ReadFile(filepath.Join(state, name))
-		if err != nil {
-			continue
-		}
-		var record struct {
-			PID int32 `json:"pid"`
-		}
-		if json.Unmarshal(b, &record) == nil && osproc.AliveMine(int(record.PID)) {
-			return true
-		}
-	}
-	return false
+	return codexdaemon.OnSharedDaemon(argv, n.bin, codexOwnProcess(argv), codexOnRemote(argv))
 }

@@ -2,10 +2,12 @@
 
 The cases build throwaway trees; one case checks this checkout's committed baseline.
 """
+import atexit
 import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -16,8 +18,20 @@ import docs_english_ratchet as ratchet
 ROOT = Path(__file__).resolve().parents[2]
 
 
+_temp_dirs = []
+
+
+def _cleanup_temp_dirs():
+    for path in _temp_dirs:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_cleanup_temp_dirs)
+
+
 def tree(files, baseline=None):
     root = Path(tempfile.mkdtemp(prefix="docs-english-ratchet-"))
+    _temp_dirs.append(root)
     for rel, text in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +85,7 @@ class CheckTests(unittest.TestCase):
     def test_update_lowers_and_refuses_to_raise(self):
         root = tree({"docs/a.md": "中文\n"}, {"docs/a.md": 2, "docs/gone.md": 1})
         self.assertEqual(self.run_main(root, "--update")[0], 0)
-        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text()), {"docs/a.md": 1})
+        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text(encoding="utf-8")), {"docs/a.md": 1})
         (root / "docs/b.md").write_text("中文\n", encoding="utf-8")
         code, _, err = self.run_main(root, "--update")
         self.assertEqual(code, 1)

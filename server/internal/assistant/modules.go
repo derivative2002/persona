@@ -6,31 +6,30 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The built-in feature modules (docs/architecture/core-and-modules.md): the assistant reaches them only through its
 // kernel (internal/assistant/kernel), which loads those compiled in (internal/modules/all) and switched on.
 
 const modulesKey = db.ModulesSettingKey
-
-// modulesFeature marks a manager that publishes module.<id> feature flags. It is present even with every module off or
-// built out, so clients can distinguish that case from an older manager whose hello has no module flags.
-const modulesFeature = "modules"
 
 // ModuleSwitch is the value of the modules settings row.
 type ModuleSwitch = settings.ModuleSwitch
@@ -49,7 +48,8 @@ func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, lo
 	return settings.StartupSwitch(ctx, st, func(ctx context.Context) (bool, error) {
 		var profile Settings
 		_, err := st.Setting(ctx, settingsKey, &profile)
-		return profile.hasTaskWorkspaceSettings(), err
+		on, _ := profile.hasTaskWorkspaceSettings()
+		return on, err
 	}, logf).Off(mods)
 }
 
@@ -63,19 +63,24 @@ func (host settingsHost) CurrentModuleSnapshot() settings.ModuleSnapshot {
 
 // loadModules seals the Core route bindings and supplies the ports once per Manager.
 func (s *Service) loadModules(mods []modapi.Module, off []string) {
-	s.origins.publishing = webpublishadapt.Bind(webPublishHost{viewsHost{s, s, s, s}}, func() any { return s.ext }, s.appCall)
-	s.moduleChanges = settings.NewModuleChanges(func(_ context.Context, sw ModuleSwitch) error {
-		return s.moduleRuntime.Publish(sw, func(toolsChanged bool) {
+	s.backgroundComponents.briefing = s.newBriefing(briefingadapt.Installed(func() any { return s.ext }))
+	s.origins.publishing = webpublishadapt.Bind(webPublishHost{s, s, s, s}, func() any { return s.ext }, s.appCall).WithExternalReviews(func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded("external-review") })
+	s.moduleChanges.SetPublish(func(ctx context.Context, sw ModuleSwitch) error {
+		before := s.moduleRuntime.Current()
+		return s.moduleRuntime.PublishSettled(sw, func(toolsChanged bool) {
 			if ext, ok := s.ext.(interface{ SyncModules(moduleswitch.Set) }); ok {
 				ext.SyncModules(s.moduleRuntime.Current().Switch())
 			}
 			if toolsChanged {
 				s.mcpChanges.Notify()
 			}
-			if hub, ok := s.hub.(interface{ PublishManagerStatus() }); ok {
+			if !slices.Equal(before.Kernel().Modules(), s.moduleRuntime.Current().Kernel().Modules()) {
+				broadcastSettingsChanged(ctx, s)
+			}
+			if hub, ok := s.currentHub().(interface{ PublishManagerStatus() }); ok {
 				hub.PublishManagerStatus()
 			}
-		})
+		}, schedule.RetireRemovedOwnedModules(ctx, s.schedule, s.logf))
 	})
 	s.moduleChanges.Routes(s.handle, s.managerIdentity, settingsHost{s, s})
 	s.moduleRuntime.Load(mods, off, s.modulePorts(), reservedCoreToolNames(), s.moduleRoute, s.logf)
@@ -97,13 +102,11 @@ func reservedCoreToolNames() map[string]bool {
 	for _, name := range slices.Concat(agentKnowledgeToolNames, toolfold.TaskKernelToolNames) {
 		out[name] = true
 	}
-	for _, name := range append(slices.Clone(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "health_intake", "health_strength", "urgent_call", knowledge.FolderSearchTool, knowledge.FolderReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool,
-		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", expandEventTool, channelroute.ReplyTool) {
+	for _, name := range slices.Concat(append(slices.Clone(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "health_intake", "health_strength", "urgent_call", knowledge.FolderSearchTool, knowledge.FolderReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool, "kb_graph", "kb_relations", "direction_get",
+		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool, expandEventTool, channelroute.ReplyTool, "outbound_doc_prepare"), healthhost.DeviceToolNames()) {
 		out[name] = true
 	}
-	// Names a provider seam serves are not a kernel module's to take: the knowledge-history module's four
-	// kb_history_* tools are declared in its module.json mcp_tools and listed through knowledgeuihost.Tools. In a
-	// build without the seam the list is empty.
+	// Reserve the original history tools before installation discovery.
 	for _, name := range knowledgeuihost.Tools(moduleswitch.Set{}) {
 		out[name] = true
 	}
@@ -126,43 +129,29 @@ func (weekly weeklySettings) PrepareChange(ctx context.Context, raw json.RawMess
 }
 
 func (s *Service) moduleFeatures() []string {
-	return s.moduleChanges.Features(s.runCtx(), s.moduleRuntime.Current().Features())
+	features := s.moduleRuntime.Current().Features()
+	if s.ext == nil && knowledgeuihost.InBuild(s.moduleSwitch) {
+		features = append(features, "module."+knowledgeuihost.ModuleID)
+	} else {
+		features = s.moduleChanges.Features(s.runCtx(), features)
+	}
+	return healthhost.ProjectModuleFeatures(features, s.healthProjection(s.runCtx(), true))
 }
 
-// moduleTools are the loaded modules' MCP definitions. Off modules and unavailable tools contribute none.
 func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
-	var out []proto.Tool
-	for _, tool := range s.moduleKernel(ctx).MCPTools() {
-		if tool.Available != nil && !tool.Available(ctx) {
-			continue
-		}
-		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)})
-	}
+	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx), false)
 	return append(out, s.origins.publishing.Tools(ctx)...)
 }
 
-// runModuleTool dispatches a loaded module's tool; ok is false for an off, unavailable, or unknown tool. The caller's bare machine
-// and session strings become the contract's ID types here, once, and the module's result becomes the text every
-// tool returns.
-func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (out string, err error, ok bool) {
-	if webpublishadapt.IsTool(name) {
-		if _, ok := s.origins.publishing.Tool(ctx, name); !ok {
-			return "", nil, false
-		}
-		tooltelemetry.RecognizeTool(ctx, name)
-		out, err := s.origins.publishing.Call(ctx, machine, self, name, args)
-		return out, err, true
-	}
-	tool, ok := s.moduleKernel(ctx).MCPTool(name)
-	if !ok || (tool.Available != nil && !tool.Available(ctx)) {
-		return "", nil, false
-	}
-	tooltelemetry.RecognizeTool(ctx, name)
-	res, err := tool.Run(ctx, modapi.ToolCall{Machine: wireids.MachineID(machine), Session: wireids.SessionID(self), Args: modapi.ToolArgs(args)})
-	return res.Text, err, true
+func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error, bool) {
+	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, false, machine, self, name, args, s.reactions().Tool)
 }
 
 type moduleValue = settings.ModuleValue
+
+func (host settingsHost) BriefingSetting(ctx context.Context) (modapi.Setting, bool) {
+	return briefingadapt.Setting(briefPromptPort{}), host.s.backgroundComponents.briefing.Enabled(ctx)
+}
 
 // moduleField locates the stored value shared by reads and writes, including while its module is off.
 func moduleField(v *Settings, key string) *moduleValue {
@@ -186,6 +175,10 @@ func moduleStored(v Settings, key string) json.RawMessage {
 	return nil
 }
 
+func (host settingsHost) ReversibleSettingsEnabled(ctx context.Context) bool {
+	return host.s.reversibleSettingsEnabled(ctx)
+}
+
 func (host settingsHost) ReadModuleValue(ctx context.Context, key string) json.RawMessage {
 	return moduleStored(host.s.settings(ctx), key)
 }
@@ -203,27 +196,24 @@ func (host settingsHost) UpdateModuleValue(ctx context.Context, key string, assi
 func unavailableModuleSetting(key string) error { return settings.UnavailableModuleSetting(key) }
 
 // briefingWaits are the wait rules of the routine facts' module for the settings v; false when no module gives the
-// routine facts (the briefing is off or not compiled in).
-func (s *Service) briefingWaits(ctx context.Context, v Settings) (modapi.WaitRules, bool) {
-	f, ok := s.moduleKernel(ctx).ScheduleFacts()
-	if !ok {
+// routine facts (no verified provider is enabled).
+func (s *Service) briefingWaits(ctx context.Context, v Settings) (briefingadapt.WaitRules, bool) {
+	if !s.backgroundComponents.briefing.Enabled(ctx) {
 		return nil, false
 	}
-	return f.Waits(moduleStored(v, f.Setting)), true
+	return briefingadapt.WaitsOf(moduleStored(v, briefingadapt.SettingKey)), true
 }
 
-// briefingOn says whether a module gives the routine facts: without one a routine with facts on opens with none, and
+// briefingOn says whether the program supplies routine facts: without one a routine with facts on opens with none, and
 // a daily report with the north star's lines alone.
 func (s *Service) briefingOn() bool {
-	_, ok := s.moduleRuntime.Current().Kernel().ScheduleFacts()
-	return ok
+	return s.backgroundComponents.briefing.Enabled(s.runCtx())
 }
 
-// briefingRunner returns the loaded briefing module's runtime runner, or false when the module is off or built out.
-func (s *Service) briefingRunner(ctx context.Context) (modapi.ScheduleFactsRunner, bool) {
-	f, ok := s.moduleKernel(ctx).ScheduleFacts()
-	if !ok || f.Runner == nil {
+// briefingRunner admits new work only while the installed program is enabled.
+func (s *Service) briefingRunner(ctx context.Context) (*briefingadapt.Runner, bool) {
+	if !s.backgroundComponents.briefing.Enabled(ctx) {
 		return nil, false
 	}
-	return f.Runner, true
+	return s.backgroundComponents.briefing, true
 }

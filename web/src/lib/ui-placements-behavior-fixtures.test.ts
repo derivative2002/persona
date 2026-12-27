@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { resolveComposerLayout, type ComposerEntry } from "../views/chat/composer-layout/resolve";
+import { normalizeComposerSlot, resolveComposerLayout, type ComposerEntry } from "../views/chat/composer-layout/resolve";
 import {
   CONVERSATION_HEADER_REGION, isHeaderPlacementID, projectConversationHeaderPlacements, resolveConversationHeaderPlacements,
 } from "../views/chat/conversation-header-placements";
 import { MESSAGE_FOOTER_REGION, resolveMessageFooterPlacements } from "../views/chat/message-footer-placements";
 import {
-  NAV_FULLSCREEN, NAV_SIDEBAR_SPACES, NAV_SIDEBAR_USAGE, NAV_THEME, projectSidebarFooter, projectSidebarHeader,
-  SIDEBAR_FOOTER_REGION, SIDEBAR_HEADER_REGION,
+  NAV_FULLSCREEN, NAV_OPEN_SPLIT, NAV_SEARCH_CHATS, NAV_SIDEBAR_SPACES, NAV_SIDEBAR_USAGE, NAV_THEME,
+  projectSidebarFooter, projectSidebarHeader, SIDEBAR_FOOTER_REGION, SIDEBAR_HEADER_REGION,
 } from "../views/sidebar-placements";
 import { arrangeSections, readPrefs, readSidebarOmitted, type SidebarPrefs } from "./sidebar-pages";
 import type { PublicPlacements } from "./ui-placements-client";
@@ -16,16 +16,23 @@ import { projectUIPlacements, type UIPlacementFormFactor } from "./ui-placements
 import {
   uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
   type UIPlacementBucket, type UIPlacementEntry, type UIPlacementEntryChoices, type UIPlacementEntryVariantID, type UIPlacementID,
-  type UIPlacementScope, type UIPlacementSlotID, type UIPlacementVisibility,
+  type UIPlacementRegionID, type UIPlacementScope, type UIPlacementSlotID, type UIPlacementVisibility,
 } from "./ui-placements-wire";
 
 const fixture: {
   web: {
     scopes: UIPlacementScope[];
     slots: UIPlacementSlotID[];
+    composer_slots: {
+      capability: string;
+      query: string;
+      slots: UIPlacementSlotID[];
+      defaults: { region_id: UIPlacementRegionID; id: UIPlacementID; slot: UIPlacementSlotID }[];
+    };
     choices: { id: UIPlacementID; variants: UIPlacementEntryVariantID[] }[];
     entry_choices: Required<Pick<UIPlacementEntryChoices, "region_id" | "id" | "variants" | "visibilities">>[];
     overflow: string[];
+    hidden: string[];
   };
   model: UIPlacementEntry;
   mobile: { scopes: UIPlacementScope[]; variants: UIPlacementEntryVariantID[] };
@@ -36,6 +43,10 @@ const fixture: {
     inComposer: string[]; bottomBar: string[];
   }[];
   mixed: { entry: UIPlacementEntry; after: UIPlacementID[]; steps: { visibility: UIPlacementVisibility; legacy: UIPlacementVisibility }[] };
+  header_upgrade: {
+    previous: UIPlacementBucket; override: UIPlacementBucket; addition: UIPlacementBucket;
+    expected: { pinned: string[]; old_hub_pinned: string[]; more: string[]; hidden: string[] };
+  };
   sidebar: { expected: { pages: SidebarPrefs; sidebar_omitted: string[] }; protected: string; shown: string[]; more: string[] };
 } = JSON.parse(readFileSync(new URL("../../../spec/fixtures/ui-placements/behavior.json", import.meta.url), "utf8"));
 
@@ -95,8 +106,11 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
           const header = projectSidebarHeader(saved, factor);
           expect(header.variants).toMatchObject({ [id]: expected });
           const inBar = visibility === "pinned" && (id !== NAV_THEME || expected === "icon-label");
-          expect(header.barOrder).toEqual(inBar ? [id] : []);
-          expect(header.showThemeInMenu).toBe(id === NAV_THEME && visibility !== "hidden");
+          expect(header.barOrder.includes(id as typeof NAV_THEME)).toBe(inBar);
+          // Unadopted released entries stay at their shipped defaults instead of disappearing in partial buckets.
+          if (id !== NAV_SEARCH_CHATS) expect(header.showSearch).toBe(true);
+          if (id !== NAV_OPEN_SPLIT) expect(header.showSplit).toBe(true);
+          expect(header.showThemeInMenu).toBe(id === NAV_THEME ? visibility !== "hidden" : true);
           expect(header.showFullscreenInMenu).toBe(id === NAV_FULLSCREEN && visibility !== "hidden");
         } else if (region_id === SIDEBAR_FOOTER_REGION && id === NAV_SIDEBAR_SPACES) {
           expect(projectSidebarFooter(saved, factor)).toMatchObject({ spacesVariant: expected, showSpaces: visibility === "pinned" });
@@ -108,6 +122,26 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
       }
     }
   });
+});
+
+it.each(["accepted", "unadopted", "old Hub"])("keeps optional header additions hidden and preserves pin order: %s", (mode) => {
+  const { previous, override, addition, expected } = fixture.header_upgrade;
+  const catalog = [previous, addition];
+  const { layout } = snapshot(mode === "accepted" ? catalog : [previous], [override]);
+  const projected = mode === "old Hub" ? undefined : projectConversationHeaderPlacements(layout, { digest: "upgrade", baseline: catalog });
+  if (projected) {
+    const hidden = projected.regular.entries.filter((entry) => entry.visibility === "hidden");
+    expect(hidden.map(({ id }) => id)).toEqual(mode === "accepted" ? expected.hidden : []);
+    expect(projected.compact.entries.some(({ id }) => expected.hidden.includes(id))).toBe(false);
+  }
+  const offered = catalog.flatMap((bucket) => bucket.entries!).map(({ id }) => {
+    if (!isHeaderPlacementID(id)) throw new Error(`Unregistered header entry: ${id}`);
+    return { id, label: id, onSelect: () => {} };
+  });
+  const header = resolveConversationHeaderPlacements(960, offered, projected);
+  expect(header.toolbar.map(({ key }) => key)).toEqual(mode === "old Hub" ? expected.old_hub_pinned : expected.pinned);
+  expect(header.overflow.map(({ key }) => key)).toEqual(expected.more);
+  expect([...header.hiddenIds]).toEqual(expected.hidden);
 });
 
 describe.each(fixture.web.scopes)("%s Composer behavior", (scope) => {
@@ -131,10 +165,12 @@ describe.each(fixture.web.scopes)("%s Composer behavior", (scope) => {
       const original = resolveComposerLayout(legacy, factor, scene);
       expect(resolveComposerLayout(before, factor, scene)).toEqual(original);
       const saved = resolveComposerLayout(after, factor, scene);
-      expect(ids(saved.inComposer)).toEqual(sample.inComposer);
+      // The dock inventory includes the hidden tail. It must not shift any visible controls.
+      expect(ids(saved.inComposer)).toEqual(sample.inComposer.filter((id) => !fixture.web.hidden.includes(id)));
       expect(ids(saved.bottomBar)).toEqual(scene === "agent" ? sample.bottomBar : ["core/composer.status-source", fixture.edit.id]);
       expect(ids(saved.overflow)).toEqual(fixture.web.overflow);
-      expect(saved.hidden).toEqual([]);
+      expect(ids(saved.hidden)).toEqual(fixture.web.hidden);
+      expect(ids(original.hidden)).toEqual(fixture.web.hidden);
       expect(saved.variants).toEqual({ [fixture.edit.id]: fixture.edit.variant });
       expect(ids(saved.bottomBar)).toEqual(ids(original.bottomBar));
       expect(saved.inComposer).toEqual(original.inComposer);
@@ -148,14 +184,44 @@ describe.each(fixture.web.scopes)("%s Composer behavior", (scope) => {
     for (const { visibility } of fixture.mixed.steps) {
       const entries = fixture.web.choices.map(({ id, variants }) => ({ id, slot, visibility, variant: variants.at(-1) }));
       const source = snapshot(baseline, [{ scope, region_id: actions, entries, order: statusOrder }]);
-      const ordered = fixture.mixed.after.map((key) => entries.find(({ id }) => id === key)!);
-      const saved = negotiated(source, scope, ordered.map((item) => ({ ...webEntry(item.id), ...item })));
+      const ordered = fixture.mixed.after.map((key) => {
+        const match = entries.find(({ id }) => id === key)!;
+        return { ...match, slot: normalizeComposerSlot(match.id, match.slot) };
+      });
+      const saved = negotiated(source, scope, fixture.mixed.after.map((key) => {
+        const match = entries.find(({ id }) => id === key)!;
+        return { ...webEntry(match.id), ...match };
+      }));
       const plan = resolveComposerLayout(saved, factor);
       const groups = { "in-composer": plan.inComposer, "bottom-bar": plan.bottomBar, more: plan.overflow, hidden: plan.hidden };
       for (const [group, items] of Object.entries(groups)) {
         const managed = items.filter((item) => entries.some(({ id }) => id === item.id));
         expect(managed).toEqual(group === (visibility === "pinned" ? slot : visibility) ? ordered : []);
       }
+    }
+  });
+
+  it("maps every web.composer_slots default across in-composer-left, in-composer-right and bottom-bar", () => {
+    const trailingRegion = uIPlacementRegionID("core/composer.trailing-actions");
+    const actionDefaults = fixture.web.composer_slots.defaults.filter((d) => d.region_id === actions);
+    const trailingDefaults = fixture.web.composer_slots.defaults.filter((d) => d.region_id === trailingRegion);
+    const actionEntries = actionDefaults.map((d) => ({ ...webEntry(d.id), slot: d.slot }));
+    const trailingEntries = trailingDefaults.map((d) => ({ ...webEntry(d.id), slot: d.slot }));
+    const source = snapshot([
+      { scope: globalScope, region_id: actions, entries: actionEntries },
+      { scope: globalScope, region_id: trailingRegion, entries: trailingEntries },
+    ]);
+    source.effective = [
+      { scope, region_id: actions, entries: actionEntries },
+      { scope, region_id: trailingRegion, entries: trailingEntries },
+    ];
+    const plan = resolveComposerLayout(source, factor);
+    const actualSlot = new Map<string, string>();
+    for (const entry of [...plan.inComposerLeft, ...plan.inComposerRight, ...plan.bottomBar]) {
+      actualSlot.set(entry.id, entry.slot);
+    }
+    for (const item of fixture.web.composer_slots.defaults) {
+      expect(actualSlot.get(item.id)).toBe(item.slot);
     }
   });
 
@@ -171,7 +237,10 @@ describe.each(fixture.web.scopes)("%s Composer behavior", (scope) => {
       const saved = negotiated(source, scope, [{ ...webEntry(entry.id), ...current }]);
       const plan = resolveComposerLayout(saved, factor);
       expect(original.visibility["core/composer.status-source"]).toBe(legacy);
-      expect([...plan.inComposer, ...plan.overflow, ...plan.hidden]).toContainEqual(current);
+      expect([...plan.inComposer, ...plan.overflow, ...plan.hidden]).toContainEqual({
+        ...current,
+        slot: normalizeComposerSlot(current.id, current.slot),
+      });
     }
   });
 });

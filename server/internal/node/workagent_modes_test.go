@@ -2,10 +2,12 @@ package node
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,33 +18,15 @@ func TestWorkAgentPaneRefusesModes(t *testing.T) {
 		name, row string
 		requests  []map[string]any
 	}{
-		{
-			name: "agy",
-			row:  agyTestRow,
-			requests: []map[string]any{
-				{"session_id": agyTestRow, "permission_mode": "acceptEdits"},
-				{"session_id": agyTestRow, "permission_mode": proto.ModeBypass},
-			},
-		},
-		{
-			name: "cursor",
-			row:  "cursor-w1-p1",
-			requests: []map[string]any{
-				{"session_id": "cursor-w1-p1", "permission_mode": "acceptEdits"},
-				{"session_id": "cursor-w1-p1", "permission_mode": proto.ModeBypass},
-				{"session_id": "cursor-w1-p1", "effort": "high"},
-				{"session_id": "cursor-w1-p1", "model": "other-model"},
-			},
-		},
+		{"agy", agyTestRow, []map[string]any{{"permission_mode": "acceptEdits"}, {"permission_mode": proto.ModeBypass}}},
+		{"cursor", "cursor-w1-p1", []map[string]any{{"permission_mode": "acceptEdits"}, {"permission_mode": proto.ModeBypass},
+			{"effort": "high"}, {"model": "other-model"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
-			if tc.name == "agy" {
-				seedAgents(t, n, f, agyTestAgent(agyTestPane, home, ""))
-			} else {
-				seedAgents(t, n, f, agentOf(cursorAgent, "", proto.StatusIdle, agyTestPane, "w1:t1", "w1", home, "cursor"))
-			}
+			seedAgents(t, n, f, agentOf(tc.name, "", proto.StatusIdle, agyTestPane, "w1:t1", "w1", home, tc.name))
 			for _, params := range tc.requests {
+				params["session_id"] = tc.row
 				_, err := request(t, n, "session.modes", params)
 				if refusalCode(err) != proto.CodeModesUnsupported {
 					t.Fatalf("%v: err %v, want %s", params, err, proto.CodeModesUnsupported)
@@ -50,6 +34,21 @@ func TestWorkAgentPaneRefusesModes(t *testing.T) {
 			}
 			if keys := f.trace("pane.send_keys", "pane.send_input"); len(keys) != 0 {
 				t.Fatalf("keys reached the pane: %v", keys)
+			}
+		})
+	}
+}
+
+// An Esc the terminal refused is an error for the caller, not a stop that worked.
+func TestPaneInterruptReportsRefusedKey(t *testing.T) {
+	for kind, row := range map[string]string{agyAgent: agyTestRow, cursorAgent: "cursor-w1-p1", opencodeAgent: "opencode-w1-p1", "gemini": "gemini-w1-p1"} {
+		t.Run(kind, func(t *testing.T) {
+			n, f, home, _ := piHerdrNode(t)
+			seedAgents(t, n, f, agentOf(kind, "", proto.StatusWorking, agyTestPane, "w1:t1", "w1", home, kind))
+			f.reply("pane.send_keys", herdrFail{Code: "internal", Message: "key refused"})
+			res, err := request(t, n, "session.interrupt", map[string]any{"session_id": row})
+			if err == nil || !strings.Contains(err.Error(), "key refused") || len(f.trace("pane.send_keys")) == 0 {
+				t.Fatalf("answer %v, err %v, keys %v", res, err, f.trace("pane.send_keys"))
 			}
 		})
 	}
@@ -100,23 +99,25 @@ func TestStoppedAgyPaneRowSaysNoCapabilities(t *testing.T) {
 	}
 }
 
-func TestAgyModeFlags(t *testing.T) {
-	for mode, want := range map[string]string{
-		"":               "",
-		"default":        "",
-		"acceptEdits":    " --mode accept-edits",
-		"auto":           " --mode auto",
-		proto.ModePlan:   " --mode plan",
-		proto.ModeBypass: " --dangerously-skip-permissions",
-	} {
-		if got := agyModeFlags(mode); got != want {
-			t.Errorf("agyModeFlags(%q) = %q, want %q", mode, got, want)
-		}
+// An undeclared kind the start gate cannot run keeps its historical wording but
+// is marked with the typed agentexec miss so callers reject it strongly. A known
+// family without a work-agent path keeps the exact plain error.
+func TestUnsupportedAgentTypeTyped(t *testing.T) {
+	err := unsupportedAgentTypeError("grok")
+	if !errors.Is(err, agentexec.ErrUnknownLauncher) {
+		t.Fatalf("error %v does not wrap ErrUnknownLauncher", err)
 	}
-	if got := agyStartMode(""); got != proto.ModeBypass {
-		t.Errorf("default start mode %q", got)
+	var unknown *agentexec.UnknownFamilyError
+	if !errors.As(err, &unknown) || unknown.Agent != "grok" {
+		t.Fatalf("error %v is not the typed UnknownFamilyError", err)
 	}
-	if got := agyStartMode("acceptEdits"); got != "acceptEdits" {
-		t.Errorf("named start mode %q", got)
+	if plain := unsupportedAgentTypeError("claude"); plain.Error() != `unsupported agent type "claude"` ||
+		errors.Is(plain, agentexec.ErrUnknownLauncher) {
+		t.Fatalf("known family must keep the exact plain error: %v", plain)
+	}
+	n := &Node{}
+	if _, err := n.startWorkAgentWithConfig(context.Background(), nil, "", "grok-launcher", "grok",
+		"", "", "", "", "", "", "", nil); !errors.Is(err, agentexec.ErrUnknownLauncher) {
+		t.Fatalf("start rejection %v is not typed", err)
 	}
 }

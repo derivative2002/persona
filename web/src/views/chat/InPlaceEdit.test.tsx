@@ -63,7 +63,7 @@ vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<
 vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/router")>(), useRoute: () => ({ name: "persona" }) }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-const { ChatView } = await import("./ChatView");
+const { ChatView } = await import("../shell/chat/ChatView");
 const { initI18n } = await import("../../i18n");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -447,16 +447,17 @@ describe("in-place bubble editing (#18238)", () => {
     });
   });
 
-  it("supports ↑ quick edit on an offline Assistant conversation, and disables Edit/Rewind when busy, starting, waiting, or queued (#22457)", async () => {
-    const offlineAssistant: Session = {
-      ...captured.session,
-      assistant: true,
-      status: "offline",
-      state: "offline",
-      view: { phase: "idle", reason: { kind: "not_running" }, rank: 42 },
-      capabilities: { read: true, send: true, rewind: true, rewind_code: false, edit_in_place: true },
-    };
-    captured.session = offlineAssistant;
+  const offlineAssistant = (): Session => ({
+    ...captured.session,
+    assistant: true,
+    status: "offline",
+    state: "offline",
+    view: { phase: "idle", reason: { kind: "not_running" }, rank: 42 },
+    capabilities: { read: true, send: true, rewind: true, rewind_code: false, edit_in_place: true },
+  });
+
+  it("supports ↑ quick edit on an offline Assistant conversation (#22457)", async () => {
+    captured.session = offlineAssistant();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
     await flush();
 
@@ -467,33 +468,40 @@ describe("in-place bubble editing (#18238)", () => {
     expect(editTextarea()?.value).toBe("Add dinner spots");
     act(() => buttonByText("取消")!.click());
     await flush();
+  });
 
-    const checkBlocked = async (patch: Partial<Session>, expectedHint: string) => {
-      captured.session = { ...offlineAssistant, ...patch };
-      act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
-      await flush();
-      const bubble = host.querySelectorAll("[data-user-bubble]")[0]!;
-      act(() => void bubble.querySelector("[data-hit-target]")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
-      await flush();
-      const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-      const editItem = items.find((el) => el.textContent?.includes("编辑") && !el.textContent?.includes("编辑并重发"));
-      const rewindItem = items.find((el) => el.textContent?.includes("回退到这里"));
-      expect(editItem?.disabled).toBe(true);
-      expect(editItem?.textContent).toContain(expectedHint);
-      expect(rewindItem?.disabled).toBe(true);
-      expect(rewindItem?.textContent).toContain(expectedHint);
-      act(() => document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
-      await flush();
-    };
+  // One case per state: each re-render and menu round takes a few flushes, about 0.6 s on Windows, where every 0 ms
+  // timer waits for the system's ~15 ms tick; the eight rounds in one case took it past the 5 s limit there (#32593).
+  it.each<[string, Partial<Session>, string]>([
+    ["busy", { state: "working", status: "working", view: { phase: "working", reason: { kind: "turn" }, rank: 30 } }, "进行中"],
+    ["starting", { starting: true }, "进行中"],
+    ["waiting on a terminal dialog", { state: "needs_you", status: "blocked", view: { phase: "needs_you", reason: { kind: "terminal_dialog" }, rank: 11 } }, "需要你"],
+    ["holding a pending interaction", { pending_interactions: 1 }, "需要你"],
+    ["holding a queued message", { queued: ["queued next"] }, "排队中"],
+    ["holding pending input", { pending_input: true }, "排队中"],
+    ["holding an undelivered message", { undelivered: [{ id: "u9", text: "queued", state: "waiting", reason: "queued", at: "2026-12-04T00:00:00Z" }] }, "排队中"],
+    ["switching", { switching: true }, "切换中"],
+  ])("disables Edit and Rewind to here when an offline Assistant conversation turns %s (#22457)", async (_, patch, expectedHint) => {
+    const offline = offlineAssistant();
+    captured.session = offline;
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
 
-    await checkBlocked({ state: "working", status: "working", view: { phase: "working", reason: { kind: "turn" }, rank: 30 } }, "进行中");
-    await checkBlocked({ starting: true }, "进行中");
-    await checkBlocked({ state: "needs_you", status: "blocked", view: { phase: "needs_you", reason: { kind: "terminal_dialog" }, rank: 11 } }, "需要你");
-    await checkBlocked({ pending_interactions: 1 }, "需要你");
-    await checkBlocked({ queued: ["queued next"] }, "排队中");
-    await checkBlocked({ pending_input: true }, "排队中");
-    await checkBlocked({ undelivered: [{ id: "u9", text: "queued", state: "waiting", reason: "queued", at: "2026-12-04T00:00:00Z" }] }, "排队中");
-    await checkBlocked({ switching: true }, "切换中");
+    captured.session = { ...offline, ...patch };
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    const bubble = host.querySelectorAll("[data-user-bubble]")[0]!;
+    act(() => void bubble.querySelector("[data-hit-target]")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    await flush();
+    const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    const editItem = items.find((el) => el.textContent?.includes("编辑") && !el.textContent?.includes("编辑并重发"));
+    const rewindItem = items.find((el) => el.textContent?.includes("回退到这里"));
+    expect(editItem?.disabled).toBe(true);
+    expect(editItem?.textContent).toContain(expectedHint);
+    expect(rewindItem?.disabled).toBe(true);
+    expect(rewindItem?.textContent).toContain(expectedHint);
+    act(() => document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+    await flush();
   });
 
   it("keeps Edit and Rewind to here disabled with Not running on an offline regular Agent session (#22457)", async () => {
@@ -597,8 +605,12 @@ describe("read-only collapsed history branches (#18238)", () => {
 
     expect(branchFetches()).toHaveLength(1);
     expect(String(branchFetches()[0][0])).toContain("/assistant/conversations/hub/c1/branches/br_v1?fold_work=1&lazy_images=1");
-    expect(host.querySelector("[data-history-banner]")?.textContent).toContain("正在查看历史版本（1/2）· 只读");
-    expect(host.querySelector("[data-history-readonly-composer]")?.textContent).toContain("返回当前版本后可继续发送");
+    // Normal read-only review: the top banner stays unmounted so the transcript does not jump; the bottom bar is the single hint (#40309).
+    expect(host.querySelector("[data-history-banner]")).toBeNull();
+    const composer = host.querySelector("[data-history-readonly-composer]")!;
+    expect(composer.textContent).toContain("正在查看历史版本（1/2）· 只读");
+    expect(composer.textContent).toContain("返回当前版本后可继续发送");
+    expect(composer.querySelector("svg")).not.toBeNull();
     // Prefix kept, tail swapped to v1
     expect(host.textContent).toContain("Hi");
     expect(host.textContent).toContain("Plan a 2-day Osaka trip");
@@ -623,6 +635,106 @@ describe("read-only collapsed history branches (#18238)", () => {
     act(() => host.querySelector<HTMLButtonElement>('[data-branch-switcher="bg_single"] button[aria-label="上一版本"]')!.click());
     await flush();
     expect(branchFetches()).toHaveLength(1);
+  });
+
+  const branchGroupItems = () => [
+    { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Hi", ts: "2026-12-01T10:00:00Z" },
+    { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Hello!", ts: "2026-12-01T10:00:05Z" },
+    {
+      id: "u2_v2#0",
+      seq: 6,
+      role: "user",
+      kind: "text",
+      text: "Plan a 3-day Kyoto trip",
+      ts: "2026-12-01T10:02:00Z",
+      branch_group: {
+        group_id: "bg_single",
+        anchor_item_id: "a1#0",
+        current_index: 2,
+        total: 2,
+        versions: [
+          { branch_id: "br_v1", version_index: 1, kind: "edit", preview: "Plan a 2-day Osaka trip", item_count: 3, source: "hub" },
+          { version_index: 2, current: true, item_id: "u2_v2#0", preview: "Plan a 3-day Kyoto trip" },
+        ],
+      },
+    },
+  ];
+
+  const renderBranchChat = async () => {
+    transcript.items = branchGroupItems() as Item[];
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    const pill = host.querySelector('[data-branch-switcher="bg_single"]')!;
+    act(() => pill.querySelector<HTMLButtonElement>('button[aria-label="上一版本"]')!.click());
+  };
+
+  it("keeps the top banner visible while the historical branch is loading", async () => {
+    fetcher.mockImplementation(async (url: string) => {
+      if (String(url).includes("/branches/br_v1")) {
+        // Never settle: the loading state must stay on screen until the response arrives.
+        return new Promise<Response>(() => {});
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await renderBranchChat();
+    await flush();
+
+    const banner = host.querySelector("[data-history-banner]")!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain("正在加载历史版本…");
+    // The bottom bar still carries the unique return-current test id without a duplicate.
+    expect(host.querySelectorAll('[data-testid="return-current"]')).toHaveLength(1);
+  });
+
+  it("shows the top banner with retry on load error and recovers after retry", async () => {
+    let branchCalls = 0;
+    fetcher.mockImplementation(async (url: string) => {
+      if (String(url).includes("/branches/br_v1")) {
+        branchCalls += 1;
+        if (branchCalls === 1) {
+          return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify(archivedBranch), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await renderBranchChat();
+    await flush();
+
+    const banner = host.querySelector("[data-history-banner]")!;
+    expect(banner.textContent).toContain("无法加载历史版本");
+    const retry = buttonByText("重试", banner)!;
+    expect(retry).toBeTruthy();
+    act(() => retry.click());
+    await flush();
+
+    expect(branchCalls).toBe(2);
+    // Recovery lands in the normal state: top banner gone, bottom bar owns the return action.
+    expect(host.querySelector("[data-history-banner]")).toBeNull();
+    expect(host.querySelector("[data-history-readonly-composer]")?.textContent).toContain("正在查看历史版本（1/2）· 只读");
+    expect(host.querySelectorAll('[data-testid="return-current"]')).toHaveLength(1);
+  });
+
+  it("keeps the top banner for the partial-truncation notice", async () => {
+    fetcher.mockImplementation(async (url: string) => {
+      if (String(url).includes("/branches/br_v1")) {
+        return new Response(JSON.stringify({ ...archivedBranch, partial: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await renderBranchChat();
+    await flush();
+
+    const banner = host.querySelector("[data-history-banner]")!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain("部分较早记录已省略。");
+    expect(host.querySelector("[data-history-readonly-composer]")).not.toBeNull();
   });
 
   it("shows bottom disclosure row after a pure rewind and opens the detached tail branch read-only", async () => {
@@ -667,7 +779,8 @@ describe("read-only collapsed history branches (#18238)", () => {
 
     expect(branchFetches()).toHaveLength(1);
     expect(host.querySelector("[data-rewound-tail-row]")).toBeNull();
-    expect(host.querySelector("[data-history-banner]")?.textContent).toContain("正在查看历史版本（1/2）· 只读");
+    expect(host.querySelector("[data-history-banner]")).toBeNull();
+    expect(host.querySelector("[data-history-readonly-composer]")?.textContent).toContain("正在查看历史版本（1/2）· 只读");
     expect(host.textContent).toContain("Rewound question");
     expect(host.textContent).toContain("Rewound answer");
   });

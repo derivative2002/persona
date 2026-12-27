@@ -30,6 +30,9 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 	}
 	var names []string
 	for _, tool := range h.tools {
+		if strings.HasPrefix(tool.Name, "workspace_okr_") {
+			continue // The OKR tools are registered independently of the progress port.
+		}
 		names = append(names, tool.Name)
 		if !slices.Contains(info.MCPTools, tool.Name) {
 			t.Errorf("tool %s is not in the manifest", tool.Name)
@@ -51,7 +54,7 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 
 	call := func(name, args string) string {
 		t.Helper()
-		i := slices.Index(names, name)
+		i := slices.IndexFunc(h.tools, func(tool modapi.MCPTool) bool { return tool.Name == name })
 		res, err := h.tools[i].Run(t.Context(), modapi.ToolCall{Machine: "mac-hub", Session: "progress-1", Args: modapi.ToolArgs(args)})
 		if err != nil {
 			t.Fatal(err)
@@ -136,8 +139,27 @@ func TestProgressAwaySetting(t *testing.T) {
 	}
 }
 
+func TestProgressAwaySettingNullUsesDefault(t *testing.T) {
+	s := progressAwaySetting(testPrompts{})
+	for _, raw := range []string{"null", " null "} {
+		msg := json.RawMessage(raw)
+		if _, err := parseProgressAway(msg); err == nil {
+			t.Errorf("parseProgressAway(%s) succeeded; want error", raw)
+		}
+		if got := progressAwayAfter(msg); got != 2*time.Hour {
+			t.Errorf("progressAwayAfter(%s) = %v; want 2h", raw, got)
+		}
+		if got := string(s.Value(msg)); got != "2" {
+			t.Errorf("Value(%s) = %q; want %q", raw, got, "2")
+		}
+		if got, want := s.Describe(msg, "en"), "en:assistant-settings_tool.progress_away_on{hours=2}"; got != want {
+			t.Errorf("Describe(%s) = %q; want %q", raw, got, want)
+		}
+	}
+}
+
 // refuseTarget is a workspace's manager check that refuses every request, as one for another manager is.
-type refuseTarget struct{ workspaceHTTPPort }
+type refuseTarget struct{}
 
 func (refuseTarget) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
 	http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)

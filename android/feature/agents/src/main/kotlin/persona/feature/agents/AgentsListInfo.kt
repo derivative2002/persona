@@ -3,6 +3,7 @@ package persona.feature.agents
 import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.domain.sort.*
+import persona.core.domain.answer.parseReadOnlyQuestions
 import persona.core.domain.answer.permissionSummary
 import persona.core.contracts.toolDisplayName
 import android.content.res.Resources
@@ -68,8 +69,12 @@ internal fun agentNeedsYouRows(
 ): List<NeedsYouRow> {
     if (settings.query.isNotEmpty() || (settings.quick != AgentQuickFilter.All && settings.quick != AgentQuickFilter.NeedsYou)) return emptyList()
     val shown = { machine: String -> settings.machineFilter.isEmpty() || machine == settings.machineFilter }
-    val cards = needsYouCards(pending.filter { shown(it.machineId) && !closed(it.sessionKey) }, sessions.associateBy { it.key })
-    return needsYouRows(cards, needsYouWaiting(sessions.filter { shown(it.machineId) && !closed(it.key) }))
+    val excluded = sessions.filter { it.isCoveredBotHome(settings.allCoveredBotHomes) }.mapTo(HashSet(), Session::key)
+    val visibleSessions = sessions.filter { shown(it.machineId) && !closed(it.key) && it.key !in excluded }
+    val cards = needsYouCards(pending.filter {
+        shown(it.machineId) && !closed(it.sessionKey) && it.sessionKey !in excluded && it.homeKey !in excluded
+    }, visibleSessions.associateBy { it.key })
+    return needsYouRows(cards, needsYouWaiting(visibleSessions))
 }
 
 internal fun visibleAgentRequests(
@@ -115,12 +120,27 @@ internal fun Interaction.cardTitle(res: Resources): String {
 
 /** Preserve the full supplied summary; use type-specific content when older hubs omit it. */
 internal fun Interaction.cardSummary(res: Resources): String = summary?.takeIf { it.isNotBlank() } ?: when (kind) {
-    "question" -> questions.orEmpty().joinToString("\n\n") { it.question }
-    "permission" -> permissionSummary().let { listOfNotNull(it.text, it.description).joinToString("\n") }
+    "question" -> parseReadOnlyQuestions(this).joinToString("\n\n") { it.question }
+    "permission" -> permissionSummary().let { listOfNotNull(it.text.resolve(res).takeIf(String::isNotBlank), it.description).joinToString("\n") }
     "plan" -> plan.orEmpty()
     "screen" -> listOfNotNull(dialog?.question?.takeIf { it.isNotBlank() }, dialog?.detail?.takeIf { it.isNotBlank() })
         .joinToString("\n").ifBlank { screen.orEmpty() }
     else -> res.getString(R.string.agents_card_open_session)
+}
+
+private val AskWhitespace = Regex("\\s+")
+
+/**
+ * One-line summary for a collapsed request card (#27823, web `interactionAskLine`):
+ * tool approvals (`permission`) and terminal prompts (`screen`) keep commands and globs verbatim with whitespace
+ * folded; questions, plans and forms strip Markdown.
+ */
+internal fun Interaction.oneLineCardSummary(res: Resources): String? = when (kind) {
+    "permission" -> (summary?.takeIf(String::isNotBlank) ?: permissionSummary().text.resolve(res))
+        .replace(AskWhitespace, " ").trim().takeIf(String::isNotEmpty)
+    "screen" -> (dialog?.question?.takeIf(String::isNotBlank) ?: summary?.takeIf(String::isNotBlank) ?: screen.orEmpty())
+        .replace(AskWhitespace, " ").trim().takeIf(String::isNotEmpty)
+    else -> markdownPreview(cardSummary(res)).lineSequence().firstOrNull()
 }
 
 // Compiled once: the preview runs for every line of every row as the list draws.

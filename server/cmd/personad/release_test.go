@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
@@ -120,30 +123,45 @@ func TestReleaseManifestNeedsDirAndOut(t *testing.T) {
 	}
 }
 
-func TestReleaseManifestBetaChannel(t *testing.T) {
+func releaseFixture(t *testing.T, version string) (string, string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the binary is a shell script")
 	}
-	commit, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
 	if err != nil {
 		t.Skip("not in a git checkout:", err)
 	}
 	dir := t.TempDir()
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
-	fmt.Fprintf(zw, "#!/bin/sh\necho 0.7.0-beta.1\necho 'channel release, build 202611170910'\n")
+	fmt.Fprintf(zw, "#!/bin/sh\necho %s\necho 'channel release, build 202611170910'\n", version)
 	zw.Close()
 	if err := os.WriteFile(filepath.Join(dir, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), buf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return dir, strings.TrimSpace(string(commit))
+}
+
+func TestReleaseManifestBetaChannel(t *testing.T) {
+	dir, commit := releaseFixture(t, "0.7.0-beta.1")
 	out := filepath.Join(dir, "latest.json")
 	if err := runRelease([]string{"manifest", "--dir", dir, "--version", "0.7.0-beta.1", "--build", "202611170910",
-		"--commit", strings.TrimSpace(string(commit)), "--channel", "beta", "--out", out}); err != nil {
+		"--commit", commit, "--channel", "beta", "--out", out}); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(out)
 	if err != nil || !strings.Contains(string(body), `"channel": "beta"`) {
 		t.Fatalf("beta manifest: %s, %v", body, err)
+	}
+	// What the release carries is this program's own list, never written by hand.
+	written, err := update.ParseReleaseManifest(body)
+	if err != nil || written.BuiltinExtensions == nil || !slices.Equal(written.BuiltinExtensions, standardBuiltinIDs()) {
+		t.Fatalf("built-in extensions = %#v, want %v (%v)", written.BuiltinExtensions, standardBuiltinIDs(), err)
 	}
 	if err := runRelease([]string{"verify", "--dir", dir, "--manifest", out}); err != nil {
 		t.Fatal(err)
@@ -151,6 +169,26 @@ func TestReleaseManifestBetaChannel(t *testing.T) {
 	t.Run("compiled compatibility", func(t *testing.T) {
 		checkReleaseCompatibility(t, dir, out, body)
 	})
+}
+
+func TestReleaseManifestSupersedesPin(t *testing.T) {
+	dir, commit := releaseFixture(t, "0.26.0")
+	out := filepath.Join(dir, "latest.json")
+	pin := "6db17b5246b53ab56bfcf13290a33c09bcc5ce15"
+	if err := runRelease([]string{"manifest", "--dir", dir, "--version", "0.26.0", "--build", "202611170910",
+		"--commit", commit, "--supersedes", "0.25.0=" + pin, "--out", out}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"supersedes"`) || !strings.Contains(string(body), pin) {
+		t.Fatalf("manifest did not record the pin: %s", body)
+	}
+	if err := runRelease([]string{"verify", "--dir", dir, "--manifest", out}); err != nil {
+		t.Fatalf("verify rejected the generated manifest: %v", err)
+	}
 }
 
 func checkReleaseCompatibility(t *testing.T, dir, out string, body []byte) {
@@ -248,5 +286,199 @@ func TestReleaseManifestAndVerifyRefuseAnotherBuild(t *testing.T) {
 	var ue usageError
 	if err := runRelease([]string{"verify"}); !errors.As(err, &ue) || !strings.Contains(err.Error(), "--dir") {
 		t.Fatalf("verify without --dir: %v", err)
+	}
+}
+
+func TestReleaseWithPlan(t *testing.T) {
+	dir, commit := releaseFixture(t, "0.21.0")
+	planDir := t.TempDir()
+	plan := filepath.Join(planDir, "release-plan.json")
+	previous, err := os.ReadFile("../../internal/upgrade/testdata/release-policy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseline := filepath.Join(planDir, "previous.json")
+	write(baseline, previous)
+	raw := fmt.Sprintf(`{
+		"schema":1, "version":"0.21.0", "channel":"release", "tag":"v0.21.0",
+		"commit":"%s","build":202611170910,"bridge":"required",
+		"previous_stable":{"tag":"v0.20.0","commit":"%s","policy":"previous.json","sha256":"%x"},
+		"supersedes":["0.20.0=%s"]
+	}`, commit, strings.Repeat("a", 40), sha256.Sum256(previous), strings.Repeat("a", 40))
+	write(plan, []byte(raw))
+	out := filepath.Join(dir, "latest.json")
+	manifest := []string{"manifest", "--dir", dir, "--plan", plan, "--build", "202611170910", "--commit", commit, "--out", out, "--notes", "Saved trips."}
+	verify := []string{"verify", "--dir", dir, "--plan", plan}
+	for _, args := range [][]string{{"--channel", "beta"}, {"--version", "0.9.0"}, {"--notes", "vX.Y.Z"}, {"--plan", ""}} {
+		if err := runRelease(append(manifest, args...)); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid plan wrote manifest: %v", err)
+	}
+	if err := runRelease(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRelease(verify); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	notes, _ := fields["notes"].(string)
+	if fields["version"] != "0.21.0" || fields["channel"] != "release" || !strings.HasPrefix(notes, "Using a version older than v0.20.0?") || !strings.HasSuffix(notes, "\n\nSaved trips.") {
+		t.Fatalf("unexpected planned release %s", body)
+	}
+	if pins, ok := fields["supersedes"].([]any); !ok || len(pins) != 1 {
+		t.Fatalf("plan supersedes was not forwarded to the manifest: %v", fields["supersedes"])
+	}
+	for key, bad := range map[string]any{"version": "0.9.0", "channel": "beta", "notes": "Saved trips.", "build": 202611170911, "commit": strings.Repeat("b", 40)} {
+		original := fields[key]
+		fields[key] = bad
+		modified, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(out, modified)
+		if err := runRelease(verify); err == nil {
+			t.Errorf("verified incorrect %s", key)
+		}
+		fields[key] = original
+	}
+	write(out, body)
+	for _, tc := range []struct{ old, replacement string }{
+		{"previous_stable", "absent"}, {"v0.20.0", "v0.20.0-beta.1"}, {"v0.20.0", "v0.21.0"}, {strings.Repeat("a", 40), "short"},
+		{"previous.json", "missing.json"}, {"required", "self"}, {"v0.21.0", "v0.22.0"},
+	} {
+		write(plan, []byte(strings.Replace(raw, tc.old, tc.replacement, 1)))
+		if err := runRelease(verify); err == nil {
+			t.Errorf("accepted %s changed to %s", tc.old, tc.replacement)
+		}
+	}
+	write(plan, []byte(raw))
+	write(baseline, append(previous, '\n'))
+	if err := runRelease(verify); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("changed baseline: %v", err)
+	}
+	write(baseline, previous)
+	write(filepath.Join(dir, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), []byte("changed"))
+	if err := runRelease(verify); err == nil {
+		t.Fatal("verified corrupted download")
+	}
+}
+
+func TestReleaseBetaPlanSuppliesChannel(t *testing.T) {
+	dir, commit := releaseFixture(t, "0.21.0-beta.1")
+	plan := filepath.Join(dir, "release-plan.json")
+	if err := os.WriteFile(plan, []byte(`{"schema":1,"version":"0.21.0-beta.1","channel":"beta","bridge":"required"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "latest.json")
+	if err := runRelease([]string{"manifest", "--dir", dir, "--out", out, "--build", "202611170910", "--commit", commit, "--plan", plan, "--notes", "New search."}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRelease([]string{"verify", "--dir", dir, "--plan", plan}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(out)
+	if err != nil || !bytes.Contains(body, []byte("New search.")) || !bytes.Contains(body, []byte("older than v0.20.0")) {
+		t.Fatalf("beta notes %s: %v", body, err)
+	}
+}
+
+// policy-check is the no-plan gate the independent build workflows run: the embedded ledger must verify
+// against the current snapshot and every verified release must reach HEAD through legal graph edges.
+func TestReleasePolicyCheck(t *testing.T) {
+	if err := runRelease([]string{"policy-check"}); err != nil {
+		t.Fatalf("policy-check: %v", err)
+	}
+	if err := runRelease([]string{"policy-check", "--json"}); err != nil {
+		t.Fatalf("policy-check --json: %v", err)
+	}
+	var ue usageError
+	if err := runRelease([]string{"policy-check", "extra"}); !errors.As(err, &ue) || !strings.Contains(err.Error(), `"extra"`) {
+		t.Fatalf("stray argument: want usageError naming extra, got %v", err)
+	}
+	if err := runRelease([]string{"policy-check", "--bogus"}); err == nil {
+		t.Fatal("unknown flag must fail")
+	}
+}
+
+// check-next keeps the ancestry gate by default but accepts an explicit,
+// verified supersedes attestation for an off-main served pin (#41294).
+func TestReleaseCheckNextSupersedes(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("config", "user.email", "contributor@example.com")
+	git("config", "user.name", "Persona Contributor")
+	os.WriteFile("a.txt", []byte("served"), 0o600)
+	git("add", "a.txt")
+	git("commit", "-q", "-m", "served pin")
+	servedCommit := git("rev-parse", "HEAD")
+
+	// An unrelated orphan root: merge-base reports the served commit as not an ancestor.
+	git("checkout", "-q", "--orphan", "candidate")
+	git("rm", "-q", "-rf", ".")
+	os.WriteFile("b.txt", []byte("candidate"), 0o600)
+	git("add", "b.txt")
+	git("commit", "-q", "-m", "candidate pin")
+	candidateCommit := git("rev-parse", "HEAD")
+
+	ancestors, err := update.EncodeAncestors([]string{servedCommit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := &update.Manifest{
+		Version: "0.25.0", Build: 202612220501, Commit: servedCommit,
+		Channel: "release", Ancestors: ancestors,
+		Files: map[string]update.File{"linux-amd64": {Name: "personad-linux-amd64.gz"}},
+	}
+	body, err := json.Marshal(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	servedPath := filepath.Join(dir, "served.json")
+	if err := os.WriteFile(servedPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	base := []string{"check-next", servedPath, "--build", "202612230118", "--commit", candidateCommit}
+	if err := runRelease(base); err == nil {
+		t.Fatal("default check-next must reject the off-main served pin")
+	}
+	if err := runRelease(append(base, "--version", "0.26.0",
+		"--supersedes", "0.25.0="+servedCommit)); err != nil {
+		t.Fatalf("explicit verified supersedes should allow the pin: %v", err)
+	}
+	// The version is required when the opt-in list is present.
+	if err := runRelease(append(base, "--supersedes", "0.25.0="+servedCommit)); err == nil {
+		t.Fatal("check-next must require --version with --supersedes")
+	}
+	// A mismatched pin stays closed.
+	if err := runRelease(append(base, "--version", "0.26.0",
+		"--supersedes", "0.24.0="+servedCommit)); err == nil {
+		t.Fatal("a version-mismatched supersedes entry must be rejected")
 	}
 }

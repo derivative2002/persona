@@ -183,6 +183,22 @@ struct ReplyTranslationTests {
         #expect(!entry.visible, "nothing came: the original shows, with the reason under it")
     }
 
+    @Test func aSwitchedOffTranslationSaysSoAndIsNoted() async throws {
+        let refusal = APIError(status: 409, message: "Translation is switched off.", fields: ["code": "model_switched_off"])
+        let hub = TranslationHub(start: .failure(refusal))
+        let switches = TranslationSwitch()
+        var client = hub.client
+        client.refusedOff = { switches.note("g", off: true) }
+        let entry = ReplyTranslationEntry(text: Fixture.reply, target: "zh-Hans", client: client)
+        entry.show()
+        try await until { entry.phase == .failed }
+        #expect(entry.error == "Translation is switched off.")
+        #expect(await hub.starts.count == 1)
+        #expect(switches.isOff("g") && !switches.isOff("another"))
+        switches.note("g", off: false)
+        #expect(!switches.isOff("g"))
+    }
+
     @Test func aDroppedPollIsAskedAgain() async throws {
         let hub = TranslationHub(start: .success(Fixture.started))
         let entry = ReplyTranslationEntry(text: Fixture.reply, target: "zh-Hans", client: hub.client)
@@ -242,11 +258,12 @@ struct ReplyTranslationTests {
         let store = ReplyTranslations(observesApp: false)
         let hub = TranslationHub(start: .success(Fixture.started))
         let entry = ReplyTranslationEntry(text: Fixture.reply, target: "zh-Hans", client: hub.client)
-        #expect(store.copied(text: Fixture.reply) == Fixture.reply)
+        #expect(store.copied(row: "chat/1", text: Fixture.reply) == Fixture.reply)
         entry.receiveForTesting([Fixture.started.events![0], .init(type: "end", id: "1", text: "设置发布检查清单"), .init(type: "done")], mode: .translation)
         store.show(entry, row: "chat/1")
-        #expect(store.copied(text: Fixture.reply).hasPrefix("## 设置发布检查清单"))
-        #expect(store.copied(text: "Another reply.") == "Another reply.")
+        #expect(store.copied(row: "chat/1", text: Fixture.reply).hasPrefix("## 设置发布检查清单"))
+        #expect(store.copied(row: "other|chat/1", text: Fixture.reply) == Fixture.reply)
+        #expect(store.copied(row: "chat/1", text: "Another reply.") == "Another reply.")
     }
 
     // MARK: Select Text (#21598)

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 // The sidebar's pages as arranged in Settings › General › Sidebar pages: the order, the list and More, the defaults for new pages.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { adoptSidebarPrefs, arrangePages, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, inList, movePage, ordered, parsePrefs, resetSidebarPrefs, setPageGroup, setPageOrder, setPageShown, showTurnedOnPage, TOP_PAGES, type SidebarPrefs } from "./sidebar-pages";
+import { adoptSidebarPrefs, arrangePages, arrangeSections, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, ordered, parsePrefs, projectLegacyHealthOmitted, resetSidebarPrefs, setPageGroup, setPageShown, TOP_PAGES, type SidebarPrefs } from "./sidebar-pages";
+import { getHiddenNavPages, resetHiddenNavPages, setNavPageHidden, toggleNavPageHidden } from "./sidebar-display";
+import { inList, movePage, setPageOrder, showTurnedOnPage } from "./sidebar-page-more";
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
 const pages = (...ks: string[]) => ks.map((k) => ({ k }));
@@ -58,7 +60,7 @@ describe("inList", () => {
     const listed = inList([{ k: "home" }, { k: "inbox" }, { k: "todos" }, { k: "routines" }, { k: "kb" }, { k: "machines" }, { k: "p:plain/page" }, ...grouped, { k: "settings" }], NONE);
     expect(listed.has("home") && listed.has("inbox") && listed.has("todos")).toBe(true);
     // a page that is one by itself: Tasks and Personal To-dos in To-dos' place (#24893); without the mark they wait
-    const split = inList([{ k: "home" }, { k: "inbox" }, { k: "tasks", top: true }, { k: "personal-todos", top: true }, { k: "routines" }], NONE);
+    const split = inList([{ k: "home" }, { k: "inbox" }, { k: "tasks", top: true }, { k: "personal-todos", modulePage: true, top: true }, { k: "routines" }], NONE);
     expect([...split]).toEqual(["home", "inbox", "tasks", "personal-todos"]);
     expect([...inList([{ k: "tasks" }, { k: "personal-todos" }], NONE)]).toEqual([]);
     for (const k of ["routines", "kb", "machines", "p:plain/page", "settings"]) expect(listed.has(k), k).toBe(false);
@@ -91,6 +93,28 @@ describe("inList", () => {
 });
 
 describe("arrangePages", () => {
+  it("keeps an unchosen Core page out of every surface, even when ordered or marked top", () => {
+    const catalog = [{ k: "home" }, { k: "future", top: true }, { k: "optional" }, { k: "p:-pages/future" }, { k: "module", modulePage: true }, { k: "settings" }];
+    for (const prefs of [NONE, parsePrefs('{"order":["future","home"],"hidden":["inbox"]}')]) {
+      const plan = arrangePages(catalog, prefs);
+      expect(keys(plan.shown)).toEqual(["home"]);
+      expect(keys(plan.more)).toEqual(["module", "settings"]);
+      expect(plan.keys).toEqual(["home", "module", "settings"]);
+    }
+    adoptSidebarPrefs({ shown: ["optional"], hidden: ["future"] });
+    expect(keys(arrangePages(catalog, getSidebarPrefs()).more)).toEqual(["future", "module", "settings"]);
+    const masked = arrangeSections(catalog, getSidebarPrefs(), new Set(["optional", "settings", "future"]));
+    expect(masked.keys).toEqual(["home", "module", "settings"]);
+    expect(keys(masked.more)).toEqual(["module", "settings"]);
+    resetSidebarPrefs();
+    expect(arrangePages(catalog, getSidebarPrefs()).keys).toEqual(masked.keys);
+  });
+
+  it("accepts an explicit group placement from a legacy hub", () => {
+    const prefs = parsePrefs('{"assign":{"future":""}}');
+    expect(keys(arrangePages(pages("future"), prefs).shown)).toEqual(["future"]);
+  });
+
   it("ignores a legacy hide-More choice, keeping its pages under More and hiding More only when empty", () => {
     const prefs = parsePrefs(JSON.stringify({ order: [], shown: ["kb", "settings"], hidden: ["inbox", "health"], more: false }));
     const arranged = arrangePages(pages("home", "inbox", "health", "kb", "settings"), prefs);
@@ -100,7 +124,7 @@ describe("arrangePages", () => {
   });
 
   it("splits into the list and 更多, both in the user's order", () => {
-    const { shown, more } = arrangePages(pages("home", "inbox", "health", "kb", "settings"), { order: ["kb", "home"], shown: ["kb"], hidden: ["inbox"] });
+    const { shown, more } = arrangePages([...pages("home", "inbox"), { k: "health", modulePage: true }, ...pages("kb", "settings")], { order: ["kb", "home"], shown: ["kb"], hidden: ["inbox"] });
     expect(keys(shown)).toEqual(["kb", "home"]);
     expect(keys(more)).toEqual(["inbox", "health", "settings"]);
   });
@@ -197,5 +221,62 @@ describe("a page taken out of its group", () => {
     expect(getSidebarPrefs().assign).toEqual({ kb: "u:work" });
     clearPageGroup("settings");
     expect(getSidebarPrefs().assign).toEqual({ kb: "u:work" });
+  });
+});
+
+describe("legacy 'health' sidebar preferences projection (#41609)", () => {
+  it("projects legacy 'health' order, visibility, and group onto standalone 'p:health/home' without mutating stored prefs", () => {
+    const life = { id: "u:life", title: "Life" };
+    const pages = [{ k: "home" }, { k: "inbox" }, { k: "routines" }, { k: "p:health/home" }];
+    const prefs = {
+      order: ["home", "health", "inbox", "routines"],
+      shown: ["health"],
+      hidden: [],
+      groups: [{ id: "" }, life],
+      assign: { health: "u:life" },
+    };
+    const { sections, keys } = arrangeSections(pages, prefs);
+    expect(keys).toEqual(["home", "p:health/home", "inbox", "routines"]);
+    expect(sections.find((s) => s.id === "u:life")?.pages.map((p) => p.k)).toEqual(["p:health/home"]);
+    // Explicit choices for p:health/home override the legacy fallback.
+    const overridden = arrangeSections(pages, { ...prefs, hidden: ["p:health/home"], assign: { health: "u:life", "p:health/home": "" } });
+    expect(overridden.more.map((p) => p.k)).toContain("p:health/home");
+    // Original stored prefs object is never mutated.
+    expect(prefs.order).toEqual(["home", "health", "inbox", "routines"]);
+  });
+
+  it("projects legacy 'health' omission onto 'p:health/home' and lets explicit choices or restore win", () => {
+    const pages = [{ k: "home" }, { k: "inbox" }, { k: "p:health/home" }];
+    const omitted = new Set(["health"]);
+    const hiddenByLegacy = arrangeSections(pages, NONE, omitted);
+    expect(hiddenByLegacy.sections.flatMap((s) => s.pages).map((p) => p.k)).not.toContain("p:health/home");
+    expect(hiddenByLegacy.more.map((p) => p.k)).not.toContain("p:health/home");
+    expect(hiddenByLegacy.keys).not.toContain("p:health/home");
+    // Raw omitted set is never mutated.
+    expect([...omitted]).toEqual(["health"]);
+    // An explicit placement for p:health/home overrides the legacy omission fallback.
+    const explicitlyShown = arrangeSections(pages, { ...NONE, shown: ["p:health/home"] }, omitted);
+    expect(explicitlyShown.sections.flatMap((s) => s.pages).map((p) => p.k)).toContain("p:health/home");
+    const projected = projectLegacyHealthOmitted(["home", "p:health/home"], NONE, omitted);
+    expect(projected?.has("p:health/home")).toBe(true);
+    expect(projected?.has("health")).toBe(false);
+    const projectedExplicit = projectLegacyHealthOmitted(["home", "p:health/home"], { ...NONE, shown: ["p:health/home"] }, omitted);
+    expect(projectedExplicit?.has("p:health/home")).toBe(false);
+    expect(projectedExplicit?.has("health")).toBe(false);
+
+    // Local hidden-pages toggle/restore and explicit hide for p:health/home clear legacy "health" cleanly.
+    resetHiddenNavPages();
+    setNavPageHidden("health", true);
+    expect(getHiddenNavPages().has("health")).toBe(true);
+    toggleNavPageHidden("p:health/home");
+    expect(getHiddenNavPages().has("health")).toBe(false);
+    expect(getHiddenNavPages().has("p:health/home")).toBe(false);
+
+    // Explicit currentlyHidden=false (e.g. checkbox shown via explicit prefs.shown) hides p:health/home on first click and clears stale "health".
+    setNavPageHidden("health", true);
+    toggleNavPageHidden("p:health/home", false);
+    expect(getHiddenNavPages().has("p:health/home")).toBe(true);
+    expect(getHiddenNavPages().has("health")).toBe(false);
+    resetHiddenNavPages();
   });
 });

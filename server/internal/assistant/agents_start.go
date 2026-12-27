@@ -12,10 +12,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/titlelang"
-	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -48,21 +49,32 @@ const (
 // the launcher, model and effort the app picked for this start) and, when asked, its tab's name. A resumed session
 // keeps what it runs on (the node knows). A model configuration that cannot run is the app's to hear (bad_request).
 func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map[string]any, error) {
-	params := p.Params
-	if params == nil {
-		params = map[string]any{}
+	larkxComponent(s).OwnerStarting(p) // an app's start, under way until the hub reports its end (larkxdm/visitor_starts.go)
+	if p.Params == nil || p.Plan != nil {
+		p.Params = map[string]any{}
 	}
+	if p.Plan != nil {
+		models.ApplyStartIntent(p)
+	}
+	params := p.Params
 	delete(params, "external")
-	if resume, _ := params["resume_session_id"].(string); resume == "" {
+	resume, _ := params["resume_session_id"].(string)
+	if err := larkxdm.EndorseAgentResume(params, resume, func(id string) string { return s.visitorOfNonGuest(ctx, p.MachineID, id) }); err != nil {
+		return nil, err
+	}
+	if resume == "" {
 		if err := s.models().ProjectStartSpec(ctx, p.MachineID, params); err != nil {
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))
+		}
+		if err := s.models().CheckStartDirectory(ctx, p, s.taskDirectoryStatus); err != nil {
+			return nil, err
 		}
 	}
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.appLang(ctx, p.Lang))
 	}
 	inDesktopApp := false // the launcher starts it in Claude's desktop app, which has no tab to name
-	if resume, _ := params["resume_session_id"].(string); resume != "" {
+	if resume != "" {
 		if sp, _ := params["speed"].(string); proto.FasterSpeed(strings.TrimSpace(sp)) {
 			return nil, badRequest(i18n.ErrEnglish("assistant-tasks.speed_resume", i18n.Args{"speed": fmt.Sprintf("%q", strings.TrimSpace(sp))}), s.appLang(ctx, p.Lang))
 		}
@@ -71,32 +83,11 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		if idx := slices.IndexFunc(models.ModelPurposes, func(mp models.ModelPurpose) bool { return mp.ID == "agent.new" }); idx >= 0 && models.ModelPurposes[idx].LaunchForm() != "engine" {
 			return nil, badRequest(fmt.Errorf("purpose agent.new requires an engine launcher"), s.appLang(ctx, p.Lang))
 		}
-		str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
-		own := models.StartPick{
-			Launcher: str("launcher"), Model: str("model"), Effort: str("effort"),
-			Speed: str("speed"), Tier: str("tier"), Permission: str("permission_mode"),
-		}
-		var agent models.StartAgent
-		req := models.LaunchResolveReq{
-			Draft: assistantwire.LaunchDraftInput{
-				Machine: p.MachineID, Workdir: str("cwd"), Host: str("host"), Preset: own.Tier,
-				Runtime: str("runtime"), Channel: str("channel"), Launcher: own.Launcher,
-				Model: own.Model, Effort: own.Effort, Speed: own.Speed,
-				Capability: str("capability"), LegacyPermissionMode: own.Permission, Todo: str("todo_id"),
-			},
-			DraftFn:               launchadapt.DraftFromHTTPSession,
-			Caller:                assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-			Lang:                  s.appLang(ctx, p.Lang),
-			OutAgent:              &agent,
-			AllowUnlistedMachine:  true,
-			RequireLauncher:       params["require_launcher"] == true,
-			LauncherDefaultEffort: params["launcher_default_effort"] == true,
-		}
-		resolved, err := s.models().ResolveAgentLaunch(ctx, req, own)
+		resolved, own, agent, err := s.models().ResolveHTTPStart(ctx, p, s.appLang(ctx, p.Lang))
 		if err != nil {
 			return nil, err
 		}
-		s.models().ApplyResolvedToParams(ctx, resolved, params)
+		s.models().ApplyResolvedToParams(ctx, resolved, params, agent)
 		delete(params, "capability")
 		delete(params, "channel")
 		note := models.FormatLaunchNotices(resolved, s.appLang(ctx, p.Lang))
@@ -105,7 +96,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		}
 		if m, ok := s.device(ctx, p.MachineID); ok {
 			var routed string
-			agent, routed = s.routeOrcaChat(ctx, m, own, params, agent)
+			agent, routed = s.models().RouteOrcaChat(ctx, m, own, params, agent)
 			note = strings.TrimSpace(note + " " + routed)
 			if params["model_aliases"] != nil {
 				raw, err := json.Marshal(params["model_aliases"])
@@ -146,7 +137,11 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		}
 	}
 	delete(params, "launcher_default_effort")
-	s.setPlanThen(ctx, p.MachineID, params, "")
+	capability := ""
+	if p.Plan != nil {
+		capability = p.Plan.Capability
+	}
+	s.setPlanThen(ctx, p.MachineID, params, capability)
 	// A session in Claude's desktop app has no tab: its manager names it from its first message with the model once the
 	// start has ended, off the start's path (agentnaming/desktop_start_naming.go).
 	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" && !inDesktopApp {
@@ -160,7 +155,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 // machine says its launcher) goes on Model Settings › Agents' launcher and model rather than plain claude, which may not be
 // signed in there (node/sendsafe.go resumeLauncher). When that cannot run as a launcher the message goes as it was.
 func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (map[string]any, error) {
-	if err := webbundlereview.CheckSessions(p.SessionID); err != nil {
+	if err := logicalhistory.CheckReservedWebBundleSessions(p.SessionID); err != nil {
 		return nil, badRequest(err, s.models().RequestCtxLang(ctx))
 	}
 	params := p.Params
@@ -175,30 +170,8 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 		return nil, badRequest(i18n.ErrEnglish("assistant-tasks.speed_resume", i18n.Args{"speed": fmt.Sprintf("%q", strings.TrimSpace(sp))}), s.models().RequestCtxLang(ctx))
 	}
 	delete(params, "speed")
-	q := map[string]any{}
-	if err := s.models().ApplyModel(ctx, "agent.new", q); err != nil {
-		s.logf("resume %s: 新建 Agent's launcher not applied: %v", p.SessionID, err)
-		return params, nil
-	}
-	// One the computer lacks gives way to one it has (#2640; a default is never refused).
-	if m, ok := s.device(ctx, p.MachineID); ok {
-		savedLauncher, savedEffort := q["launcher"], q["effort"]
-		if _, _, err := s.models().FitLauncher(ctx, m, models.StartPick{}, q); err != nil {
-			s.logf("resume %s: the New Agent launcher not applied: %v", p.SessionID, err)
-			return params, nil
-		}
-		if q["launcher"] == savedLauncher && savedEffort != nil && q["effort"] == nil {
-			q["effort"] = savedEffort
-		}
-	}
-	if name, _ := q["launcher"].(string); s.models().LauncherScopeErr(ctx, p.MachineID, name) != nil {
-		return params, nil // out of this computer's scope: the message goes as it was
-	}
-	for _, k := range []string{"launcher", "model", "effort", "orchestrator", "model_fingerprint", "proc_fingerprint"} {
-		if v, ok := q[k]; ok {
-			params[k] = v
-		}
-	}
+	ctx = requestrole.WithVisitor(ctx, s.visitorOfNonGuest(ctx, p.MachineID, p.SessionID))
+	s.models().ApplyResumeDefault(ctx, p.MachineID, p.SessionID, params)
 	return params, nil
 }
 
@@ -251,9 +224,10 @@ func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout
 }
 
 // nameStartedAgent records the dispatched Agent's initial Persona title. Use the actual tab label when the host
-// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them.
+// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them,
+// and runtime sessions (such as T3 Code) keep their own runtime-reported titles without a local placeholder overlay.
 func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.Session, requested string) string {
-	if requested == "" || c.SessionID == "" {
+	if requested == "" || c.SessionID == "" || c.SourceKind == proto.SourceRuntime {
 		return requested
 	}
 	title := cmp.Or(c.HerdrTabName(), requested)
@@ -345,7 +319,7 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 		}
 		ws := taken[t.machine+"/"+t.c.SpaceID]
 		delete(ws, t.c.SlotName) // its own old name is free again
-		r.To = uniqueName(names[i], ws)
+		r.To = agentnaming.UniqueName(names[i], ws)
 		ws[r.To] = true
 		if !dryRun && r.To != r.From {
 			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -357,16 +331,4 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 		out = append(out, r)
 	}
 	return out
-}
-
-// uniqueName is name, or name-2, name-3… when taken.
-func uniqueName(name string, taken map[string]bool) string {
-	if !taken[name] {
-		return name
-	}
-	for i := 2; ; i++ {
-		if n := fmt.Sprintf("%s-%d", name, i); !taken[n] {
-			return n
-		}
-	}
 }

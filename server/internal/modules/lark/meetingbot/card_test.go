@@ -225,6 +225,7 @@ func TestLiveCardSendOnJoinThrottledUpdatesAndFinalTransform(t *testing.T) {
 				Kind:          recordingwire.CaptureKindLark,
 				CardMessageID: persistedID,
 				CardChatID:    "oc_owner_dm",
+				Owner:         "ou_owner",
 			},
 		},
 	}
@@ -309,6 +310,7 @@ func TestLiveCardRestartRecoveryReusesPersistedCardID(t *testing.T) {
 			PageToken:     "tok_prev",
 			CardMessageID: "om_persisted_before_restart",
 			CardChatID:    "oc_owner_dm",
+			Owner:         "ou_owner",
 		},
 	}
 
@@ -365,12 +367,13 @@ func TestLiveCardRestartRecoveryReusesPersistedCardID(t *testing.T) {
 				Kind:          recordingwire.CaptureKindLark,
 				CardMessageID: "om_persisted_before_restart",
 				CardChatID:    "oc_owner_dm",
+				Owner:         "ou_owner",
 			},
 		},
 	}, recordingwire.Minutes{
 		Version:   1,
 		Title:     "Incident Review",
-		Decisions: []recordingwire.MinutesItem{{Text: "Add automated circuit breaker"}},
+		Decisions: []recordingwire.MinutesPoint{{Text: "Add automated circuit breaker"}},
 	})
 	if !handled {
 		t.Fatal("restarted Service.OnMinutesReady returned false")
@@ -487,12 +490,13 @@ func TestLiveCardFailureDegradationRateLimitAndSensitiveFallback(t *testing.T) {
 			Capture: &recordingwire.MeetingCapture{
 				Kind:          recordingwire.CaptureKindLark,
 				CardMessageID: recordingwire.CaptureCardID(cardID),
+				Owner:         "ou_owner",
 			},
 		},
 	}, recordingwire.Minutes{
 		Version:   1,
 		Title:     "audit-trigger@example.com",
-		Decisions: []recordingwire.MinutesItem{{Text: "Contact audit-trigger@example.com"}},
+		Decisions: []recordingwire.MinutesPoint{{Text: "Contact audit-trigger@example.com"}},
 	})
 	if !handled {
 		t.Fatal("OnMinutesReady should return true even when first attempt is rate limited")
@@ -545,6 +549,7 @@ func TestLiveCardStopsUpdatingWhenMessageGone(t *testing.T) {
 			Capture: &recordingwire.MeetingCapture{
 				Kind:          recordingwire.CaptureKindLark,
 				CardMessageID: "om_deleted_card",
+				Owner:         "ou_owner",
 			},
 		},
 	}
@@ -582,5 +587,47 @@ func TestLiveCardRespectsMeetingsSwitchOff(t *testing.T) {
 	if len(fs.sentCardsSnapshot()) != 0 || len(fs.updatedCardsSnapshot()) != 0 {
 		t.Fatalf("expected zero Feishu card calls when meetings switch is off; sent=%d updated=%d",
 			len(fs.sentCardsSnapshot()), len(fs.updatedCardsSnapshot()))
+	}
+}
+
+// Minutes told more than once, also after a restart, stay on the meeting's one card; minutes made again update it.
+func TestMinutesToldAgainStayOnOneCard(t *testing.T) {
+	fs := newFakeFeishuServer(t)
+	host := &fakeHost{
+		t: t, runCtx: t.Context(), client: fs.client(), ownerOpenID: "ou_owner", ownerChatID: "oc_owner_dm",
+		enabled: true, cap: newFakeCapturePort(false), lang: i18n.En,
+	}
+	rec := recordingwire.Recording{
+		ID: "77777777-7777-4777-8777-777777777777", Device: recordingwire.DeviceLark, Title: "Planning",
+		Conv: &recordingwire.Meeting{Capture: &recordingwire.MeetingCapture{
+			Kind: recordingwire.CaptureKindLark, CardMessageID: "om_card", CardChatID: "oc_owner_dm", Owner: "ou_owner"}},
+	}
+	tell := func(svc *Service, version int, decision string) {
+		t.Helper()
+		if !svc.OnMinutesReady(t.Context(), rec, recordingwire.Minutes{
+			Version: version, Title: "Planning", Decisions: []recordingwire.MinutesPoint{{Text: decision}}}) {
+			t.Fatal("the bot did not take its meeting's minutes")
+		}
+	}
+	svc := NewService(host)
+	tell(svc, 1, "Ship on Tuesday")
+	tell(svc, 1, "Ship on Tuesday")
+	if n := len(fs.updatedCardsSnapshot()); n != 1 {
+		t.Fatalf("card updates after the same minutes twice = %d, want 1", n)
+	}
+	svc = NewService(host)
+	tell(svc, 1, "Ship on Tuesday")
+	tell(svc, 2, "Ship on Friday")
+	updates := fs.updatedCardsSnapshot()
+	for _, u := range updates {
+		if u.MessageID != "om_card" {
+			t.Fatalf("updated card %q, want om_card", u.MessageID)
+		}
+	}
+	if last := updates[len(updates)-1]; !strings.Contains(last.Content, "Ship on Friday") {
+		t.Fatalf("the card does not show the minutes made again:\n%s", last.Content)
+	}
+	if sent := fs.sentCardsSnapshot(); len(sent) != 0 {
+		t.Fatalf("new cards sent = %+v, want none", sent)
 	}
 }

@@ -1,8 +1,11 @@
 package node
 
 import (
-	"strings"
 	"time"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ---- staying on the fallback that answered (#3788) ----
@@ -11,16 +14,20 @@ import (
 // install 43 of 67 refused turns came in runs, #3204). The main conversation and a scheduled task's ask for the
 // configured model with every message (the manager's sendModel), so a fallback that answered would last one turn: the
 // next message restarts the process on the refused model, is refused, retried, and moved back again, each restart
-// writing the whole prompt cache anew. After a model switch answered, the conversation stays on it for a while, and
-// a refusal soon after skips the same-model retry.
+// writing the whole prompt cache anew. After a model switch answered, the conversation stays on it for a while, and a
+// refusal soon after skips the same-model retry.
+//
+// The timing/identity decision itself is the node-free assistantrecovery.ClassifyHold core, now sunk into
+// internal/node/assistant behind the HoldDeps port; this file keeps the assistantFallback record (it carries the
+// richer modelExecution), the map/lock and the thin node adapters.
 
 const (
 	// assistantFallbackHold: how long messages asking for the model a recovery moved away from stay on its fallback.
 	// A compaction ends it sooner (the refused turns are summarized away), and so does any other model picked.
-	assistantFallbackHold = 30 * time.Minute
+	assistantFallbackHold = assistantrecovery.HoldDuration
 	// assistantRefusalSticky: a conversation refused again this soon after its last fallback answered skips the
 	// same-model retry and goes on to the next model at once.
-	assistantRefusalSticky = 2 * time.Hour
+	assistantRefusalSticky = assistantrecovery.RefusalSticky
 )
 
 // assistantFallback is a conversation's last model switch that answered: on launcher, away from what it was asked
@@ -32,9 +39,63 @@ type assistantFallback struct {
 	until    time.Time
 }
 
+// w12FallbackDeps adapts the node's fallback maps and session state to the
+// assistant subpackage's HoldDeps port.
+type w12FallbackDeps struct{ n *Node }
+
+func (d w12FallbackDeps) Lock()   { d.n.mu.Lock() }
+func (d w12FallbackDeps) Unlock() { d.n.mu.Unlock() }
+
+func (d w12FallbackDeps) Hold(id string) (nodeassistant.HoldRecord, bool) {
+	f := d.n.fallbacks[id]
+	if f == nil {
+		return nodeassistant.HoldRecord{}, false
+	}
+	return nodeassistant.NewHoldRecord(f.launcher, f.from.Execution, f.to.Execution, f.at, f.until), true
+}
+
+func (d w12FallbackDeps) PutHold(id string, rec nodeassistant.HoldRecord) {
+	if f := d.n.fallbacks[id]; f != nil {
+		// Commit only moves the existing record's deadline; keep the rich
+		// modelExecution values and the test-visible pointer intact.
+		f.until = rec.Until()
+		return
+	}
+	d.n.fallbacks[id] = &assistantFallback{
+		launcher: rec.Launcher(),
+		from:     modelExecution{Execution: rec.From()},
+		to:       modelExecution{Execution: rec.To()},
+		at:       rec.At(),
+		until:    rec.Until(),
+	}
+}
+
+func (d w12FallbackDeps) DeleteHold(id string) { delete(d.n.fallbacks, id) }
+
+func (d w12FallbackDeps) RecoveryMark(id string) *proto.ModelRecovery { return d.n.recoveryMarks[id] }
+
+func (d w12FallbackDeps) ColdState(id string) (launcher, model, effort, fingerprint string, marker *proto.ModelRecovery, ok bool) {
+	if d.n.state == nil {
+		return "", "", "", "", nil, false
+	}
+	s, ok := d.n.state.get(id)
+	return s.Launcher, s.Model, s.ModelEffort, s.ModelFingerprint, s.ModelRecovery, ok
+}
+
+func (d w12FallbackDeps) ClearModelRecovery(id string) { d.n.clearModelRecovery(id) }
+func (d w12FallbackDeps) Unavailable() map[string]time.Time {
+	return d.n.unavailable
+}
+func (d w12FallbackDeps) OneMillionSuffix() string { return oneMillionSuffix }
+
+// recoveryChoice projects the root execution's identity onto the node-free policy value.
+func recoveryChoice(e modelExecution) assistantrecovery.Choice {
+	return nodeassistant.Choice(e.Execution)
+}
+
 // sameModelChoice: two requests for the same model, whatever the message around them.
 func sameModelChoice(a, b modelExecution) bool {
-	return a.Model == b.Model && a.Effort == b.Effort && a.UseEffort == b.UseEffort && a.Fingerprint == b.Fingerprint
+	return nodeassistant.SameChoice(a.Execution, b.Execution)
 }
 
 // holdFallback starts conversation id's hold on to, after a recovery's switch away from from answered there. n.mu is
@@ -58,86 +119,24 @@ func (n *Node) heldFallback(id, launcher string, asked modelExecution) modelExec
 // hold after a restart is not expiry, and another model choice is not expiry either. Classification leaves the old
 // chain untouched for a new choice; commitModelChoice ends it only once that choice's input is delivered.
 func (n *Node) heldFallbackWithExpiry(id, launcher string, asked modelExecution) (modelExecution, bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	asked.NewModelChoice = false
-	f := n.fallbacks[id]
-	now := time.Now()
-	if f != nil {
-		aged := now.Sub(f.at) >= assistantRefusalSticky
-		same := f.launcher == launcher && sameModelChoice(asked, f.from)
-		if aged && same {
-			delete(n.fallbacks, id)
-			return asked, true // age does not turn this exact old request into a cold restart
+	var heldTo modelExecution
+	exec, expired, heldRecord := nodeassistant.HeldExecution(w12FallbackDeps{n}, id, launcher, asked.Execution, func() {
+		if f := n.fallbacks[id]; f != nil {
+			heldTo = f.to
 		}
-		if aged {
-			asked.NewModelChoice = true
-			return asked, false
-		}
-		if !now.Before(f.until) || !same {
-			expired := !now.Before(f.until) && same
-			asked.NewModelChoice = !same
-			return asked, expired
-		}
-		out := f.to
-		// The hold selects a fallback model, never the fallback turn's authorization. Keep this message's fresh origin
-		// decision so an ordinary-to-Inbox change still selects a new built-in tool policy before any input is written.
-		out.Origin, out.OriginKnown = asked.Origin, asked.OriginKnown
-		out.IsMain, out.Public, out.Interject, out.Ultracode = asked.IsMain, asked.Public, asked.Interject, asked.Ultracode // the message's own
-		out.SupervisionInstructions = asked.SupervisionInstructions
-		out.SupervisionRole = asked.SupervisionRole
-		out.StyleInstructions = asked.StyleInstructions
-		out.NewModelChoice = false // the old hold selected this execution, not a new pick
-		out.PersistedModel = false
-		out.FromRecovery = true
-		return out, false
+	})
+	if heldRecord {
+		heldTo.Execution = exec
+		return heldTo, expired
 	}
-
-	// A cold restart can leave only the persisted marker. Its own original execution identity is authoritative:
-	// recovery sends may have overwritten the session's current model and effort.
-	r := n.recoveryMarks[id]
-	if r == nil {
-		if st, ok := n.state.get(id); ok {
-			r = st.ModelRecovery
-		}
-	}
-	if !modelRecoverySwitched(r) {
-		return asked, false
-	}
-	choice := modelExecution{Model: r.From, Effort: asked.Effort, UseEffort: asked.UseEffort, Fingerprint: asked.Fingerprint}
-	oldLauncher := ""
-	if r.Choice != nil {
-		choice = modelExecution{Model: r.From, Effort: r.Choice.Effort, UseEffort: r.Choice.UseEffort, Fingerprint: r.Choice.Fingerprint}
-		oldLauncher = r.Choice.Launcher
-	} else if st, ok := n.state.get(id); ok {
-		// Compatibility for records written before choice existed. The session's full identity is reliable only while
-		// it still names the original model; recovery may have normalized effort and fingerprint on the fallback.
-		oldLauncher = st.Launcher
-		choice = modelExecution{Model: r.From, Effort: asked.Effort, UseEffort: asked.UseEffort, Fingerprint: asked.Fingerprint}
-		if st.Model == r.From {
-			choice = modelExecution{Model: r.From, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint}
-		}
-	}
-	asked.NewModelChoice = !sameModelChoice(asked, choice) || oldLauncher != "" && oldLauncher != launcher
-	return asked, false
+	asked.Execution = exec
+	return asked, expired
 }
 
 // commitModelChoice ends the old recovery chain after the new choice's input was actually delivered. A rejected
 // preflight or an active process that retains its old execution never reaches this commit.
 func (n *Node) commitModelChoice(id string, execution modelExecution) {
-	if !execution.NewModelChoice {
-		return
-	}
-	n.mu.Lock()
-	if f := n.fallbacks[id]; f != nil {
-		if time.Since(f.at) >= assistantRefusalSticky {
-			delete(n.fallbacks, id)
-		} else {
-			f.until = time.Time{} // the hold is over; the sticky record keeps the old chain's retry budget
-		}
-	}
-	n.mu.Unlock()
-	n.clearModelRecovery(id)
+	nodeassistant.CommitChoice(w12FallbackDeps{n}, id, execution.Execution)
 }
 
 // recentFallback: conversation id's last fallback answered within assistantRefusalSticky, and what the conversation
@@ -150,15 +149,6 @@ func (n *Node) recentFallback(id string) (from modelExecution, launcher string, 
 	return f.from, f.launcher, true
 }
 
-// assistantUnavailableFor: how long a model a recovery found unavailable on a launcher is not picked again, by any
-// conversation (#5234). A gateway that drops a model keeps it dropped for longer than one chain; one that adds it
-// back is tried again after this.
-const assistantUnavailableFor = 6 * time.Hour
-
-// assistantAnsweredRecently: a model that answered this conversation this recently and now "does not exist" is the
-// gateway's passing failure, not the user's choice (#5234).
-const assistantAnsweredRecently = time.Hour
-
 // noteUnavailable records that launcher's model is unavailable, so later chains skip it. n.mu is held.
 func (n *Node) noteUnavailable(launcher, model string) {
 	if model == "" {
@@ -167,48 +157,18 @@ func (n *Node) noteUnavailable(launcher, model string) {
 	if n.unavailable == nil {
 		n.unavailable = map[string]time.Time{}
 	}
-	n.unavailable[launcher+"\x00"+model] = time.Now().Add(assistantUnavailableFor)
+	n.unavailable[launcher+"\x00"+model] = time.Now().Add(assistantrecovery.UnavailableDuration)
 }
 
 // isModelUnavailable reports whether model was recently found unavailable on launcher and has not expired.
 func (n *Node) isModelUnavailable(launcher, model string) bool {
-	if launcher == "" || model == "" {
-		return false
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	now := time.Now()
-	for _, candidate := range []string{model, strings.TrimSuffix(model, oneMillionSuffix)} {
-		if candidate == "" {
-			continue
-		}
-		k := unavailableKey(launcher, candidate)
-		until, ok := n.unavailable[k]
-		if !ok {
-			continue
-		}
-		if now.After(until) {
-			delete(n.unavailable, k)
-			continue
-		}
-		return true
-	}
-	return false
+	return nodeassistant.IsUnavailable(w12FallbackDeps{n}, launcher, model)
 }
 
 // markUnavailableUsed marks every model of launcher found unavailable, and not expired, as used by chain r. n.mu is
 // held.
 func (n *Node) markUnavailableUsed(launcher string, used map[string]bool) {
-	now := time.Now()
-	for k, until := range n.unavailable {
-		if now.After(until) {
-			delete(n.unavailable, k)
-			continue
-		}
-		if l, m, ok := strings.Cut(k, "\x00"); ok && l == launcher {
-			used[m] = true
-		}
-	}
+	nodeassistant.MarkUnavailableUsed(w12FallbackDeps{n}, launcher, used)
 }
 
 // forgetFallback ends conversation id's hold and its sticky window: it compacted, so the refused turns are gone.

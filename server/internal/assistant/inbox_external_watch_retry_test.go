@@ -25,18 +25,17 @@ type fakeExternalWatchInboxStore struct {
 }
 
 func newFakeExternalWatchInboxStore(watches ...w.ExternalWatch) *fakeExternalWatchInboxStore {
-	st := &fakeExternalWatchInboxStore{
-		watches: map[w.ExternalWatchID]w.ExternalWatch{},
-		hits:    map[string]bool{},
-	}
+	st := &fakeExternalWatchInboxStore{watches: map[w.ExternalWatchID]w.ExternalWatch{}, hits: map[string]bool{}}
 	for _, watch := range watches {
 		st.watches[watch.ID] = watch
 	}
 	return st
 }
 
-func (f *fakeExternalWatchInboxStore) hitKey(id w.ExternalWatchID, key string) string {
-	return string(id) + "\x00" + key
+func (f *fakeExternalWatchInboxStore) HasExternalWatchHit(_ context.Context, id w.ExternalWatchID, eventKey string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hits[string(id)+"\x00"+eventKey], nil
 }
 
 func (f *fakeExternalWatchInboxStore) ClaimExternalWatchHit(_ context.Context, id w.ExternalWatchID, eventKey string, now time.Time) (w.ExternalWatch, bool, error) {
@@ -46,7 +45,7 @@ func (f *fakeExternalWatchInboxStore) ClaimExternalWatchHit(_ context.Context, i
 	if !ok || cur.Status != w.ExternalWatchActive {
 		return w.ExternalWatch{}, false, nil
 	}
-	k := f.hitKey(id, eventKey)
+	k := string(id) + "\x00" + eventKey
 	if f.hits[k] {
 		return cur, false, nil
 	}
@@ -64,11 +63,8 @@ func (f *fakeExternalWatchInboxStore) ReleaseExternalWatchHit(_ context.Context,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cur, ok := f.watches[id]
-	if !ok {
-		return nil
-	}
-	k := f.hitKey(id, eventKey)
-	if !f.hits[k] {
+	k := string(id) + "\x00" + eventKey
+	if !ok || !f.hits[k] {
 		return nil
 	}
 	delete(f.hits, k)
@@ -121,13 +117,13 @@ func (f *fakeExternalWatchInboxStore) SaveExternalInboxProgress(context.Context,
 }
 
 type failingNotifyHub struct {
-	Hub
+	Hub         Hub
 	mu          sync.Mutex
 	failNotify  bool
 	notifyCount int
 }
 
-func (h *failingNotifyHub) NotifyRequest(ctx context.Context, req NotifyRequest) (NotifyResult, error) {
+func (h *failingNotifyHub) notifyRequest(ctx context.Context, req NotifyRequest) (NotifyResult, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.failNotify {
@@ -139,7 +135,7 @@ func (h *failingNotifyHub) NotifyRequest(ctx context.Context, req NotifyRequest)
 
 func TestDeliverExternalWatchesReleasesOneShotOnFailureAndRedelivers(t *testing.T) {
 	hub := &failingNotifyHub{Hub: newFakeHub(), failNotify: true}
-	s := New(Options{Hub: hub, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+	s := New(Options{Hub: &hubOver{Hub: hub.Hub, notifyRequest: hub.notifyRequest}, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
 	watch := w.ExternalWatch{
 		ID:          "watch_once_retry",
 		Title:       "Alert me once",
@@ -203,13 +199,13 @@ func TestDeliverExternalWatchesReleasesOneShotOnFailureAndRedelivers(t *testing.
 }
 
 type failingWakeHub struct {
-	Hub
+	Hub      Hub
 	mu       sync.Mutex
 	startErr error
 	starts   int
 }
 
-func (h *failingWakeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (h *failingWakeHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	if call.Method == DeviceAssistantSend {
 		h.mu.Lock()
 		err := h.startErr
@@ -227,7 +223,7 @@ func (h *failingWakeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.
 
 func TestDeliverExternalWatchesWakeReleasesOnStartFailure(t *testing.T) {
 	hub := &failingWakeHub{Hub: newFakeHub().withMachine(), startErr: apierr.ErrOffline}
-	s := New(Options{Hub: hub, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+	s := New(Options{Hub: &hubOver{Hub: hub.Hub, deviceCall: hub.deviceCall}, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
 	watch := w.ExternalWatch{
 		ID:              "watch_wake_retry",
 		Title:           "Wake once",
@@ -289,7 +285,7 @@ func TestDeliverExternalWatchesWakeKeepsClaimOnAmbiguousStartError(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			hub := &failingWakeHub{Hub: newFakeHub().withMachine(), startErr: tc.err}
-			s := New(Options{Hub: hub, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+			s := New(Options{Hub: &hubOver{Hub: hub.Hub, deviceCall: hub.deviceCall}, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
 			watch := w.ExternalWatch{
 				ID:              w.ExternalWatchID("watch_ambiguous_" + tc.name),
 				Title:           "Wake once safely",

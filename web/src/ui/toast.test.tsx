@@ -4,11 +4,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { toast, Toasts, UNDO_TOAST_MS } from "./atoms";
+import { Icon } from "./icons";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const WARNING_PATH = "M10.29 3.86"; // the "warning" icon's triangle (ui/icons.tsx)
+const WARNING_PATH = renderToStaticMarkup(<Icon name="warning" />).match(/ d="([^"]+)"/)![1]; // the "warning" icon's triangle (ui/icons.tsx)
 let host: HTMLDivElement;
 let root: Root;
 
@@ -58,6 +60,20 @@ describe("toasts", () => {
     for (const row of rows()) expect(row.querySelector("button[aria-label='关闭']")).not.toBeNull();
     act(() => rows()[1].querySelector<HTMLButtonElement>("button[aria-label='关闭']")!.click());
     expect(rows().map((r) => r.textContent)).toEqual(["一", "三"]);
+  });
+
+  it("keeps a sticky recovery toast when ordinary errors overflow the stack and reports its close once", () => {
+    const onClose = vi.fn();
+    show("Synthetic recovery", "info", { label: "Sign in", run: () => {}, sticky: true, onClose });
+    show("Synthetic error one", "error");
+    show("Synthetic error two", "error");
+    show("Synthetic error three", "error");
+    expect(rows().some((row) => row.textContent?.includes("Synthetic recovery"))).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+
+    const recovery = rows().find((row) => row.textContent?.includes("Synthetic recovery"))!;
+    act(() => recovery.querySelector<HTMLButtonElement>("button[aria-label='关闭']")!.click());
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("a toast with an action keeps its button beside the close button; the action drops it", () => {

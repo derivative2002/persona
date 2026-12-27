@@ -75,6 +75,7 @@ internal fun ChatPageReaderContent(
     snapshot: ChatSnapshot,
     deferCount: Boolean,
     placed: persona.core.domain.lines.PlacedMessages,
+    undeliveredPlacement: UndeliveredPlacement,
     pendingDay: java.time.LocalDate?,
     heldRows: List<persona.core.contracts.HeldAgentMessage>,
     heldActions: persona.core.contracts.api.HeldAgentActions?,
@@ -87,6 +88,7 @@ internal fun ChatPageReaderContent(
     onDeliveryAction: ((OutboxMessage, DeliveryAction) -> Unit)?,
     sendReceipts: List<MessageSendReceipt>,
     canSend: Boolean,
+    canCompose: Boolean = canSend,
     onStatusDetails: () -> Unit,
     terminal: (() -> Unit)?,
     composerService: ChatComposerService?,
@@ -129,6 +131,7 @@ internal fun ChatPageReaderContent(
     onReadEarlierText: (SessionKey, Item) -> Unit,
     hasPendingCards: Boolean = false,
     supervisionActivities: Map<String, persona.core.domain.tasks.SupervisionActivity> = emptyMap(),
+    onJumpToRow: ((String) -> Unit)? = null,
 ) {
     val horizontalPadding = pagePadding
     val res = LocalResources.current
@@ -138,6 +141,7 @@ internal fun ChatPageReaderContent(
     val cardScope = rememberCoroutineScope()
     val jumpLines by rememberUpdatedState(lines)
     val jumpUpdates by rememberUpdatedState(textUpdates)
+    val jumpRead by rememberUpdatedState(onJumpToRow)
     val cardJump: (String, String) -> Unit = remember(chatList, cardScope, virtualReplies) {
         { lineKey, viewKey ->
             cardScope.launch {
@@ -145,10 +149,14 @@ internal fun ChatPageReaderContent(
                 val target = if (item != null && (item.isLongReply(jumpUpdates[item.id]?.text) || virtualReplies.hasPlan(lineKey, item))) {
                     virtualReplies.prepareNavigation(lineKey, item.id, viewKey.substringAfterLast('/').toIntOrNull())
                 } else lineKey
-                if (target == lineKey) chatList.scrollToRecord(lineKey)
-                else {
+                if (target == lineKey) {
+                    chatList.scrollToRecord(lineKey)
+                    jumpRead?.invoke(lineKey)
+                } else {
                     withFrameNanos { }
-                    chatList.scrollToEntry(ChatListEntry(target), alignTop = true)
+                    if (chatList.scrollToEntry(ChatListEntry(target), alignTop = true)) {
+                        jumpRead?.invoke(lineKey)
+                    }
                 }
             }
         }
@@ -187,13 +195,18 @@ internal fun ChatPageReaderContent(
         else null
     val restoreLineKey = savedReplyBlock(chatList)?.let { transcriptLineKey(it) as? String }
     val replyStreams = rememberProjectedReplyStreams(key, snapshot, projectedFrom)
-    val excludeFromTiling: (ChatLine, Item) -> Boolean = remember(decodedBotmux, turnFix, lines) {
-        { line, item -> (decodedBotmux && isBotmuxNothingToSend(item)) || (turnFix != null && line == lines.firstOrNull()) }
+    val translatedIds = LocalReplyTranslation.current?.visibleItemIds().orEmpty()
+    val excludeFromTiling: (ChatLine, Item) -> Boolean = remember(decodedBotmux, turnFix, lines, translatedIds) {
+        { line, item ->
+            (decodedBotmux && isBotmuxNothingToSend(item)) ||
+                (turnFix != null && line == lines.firstOrNull()) ||
+                item.id in translatedIds
+        }
     }
     PrepareVisibleReplies(virtualReplies, list, lines, restoreLineKey, replyStreams.text, textUpdates,
         replyStreams.ids, closeoutReplyId, chatList, excludeFromTiling)
-    val plainRows = !hasBlockRows && placed.before.isEmpty()
-    val transcriptRows = if (plainRows) emptyList() else remember(lines, placed.before, virtualReplies, selection, picking) {
+    val plainRows = !hasBlockRows && placed.before.isEmpty() && undeliveredPlacement.before.isEmpty()
+    val transcriptRows = if (plainRows) emptyList() else remember(lines, placed.before, undeliveredPlacement.before, virtualReplies, selection, picking) {
         derivedStateOf {
             buildList {
                 for (line in lines) {
@@ -206,12 +219,14 @@ internal fun ChatPageReaderContent(
                         }
                     }
                     placed.before[line.id].orEmpty().asReversed().forEach { add(TranscriptListRow.Outbox(it)) }
+                    undeliveredPlacement.before[line.id].orEmpty().asReversed().forEach { add(TranscriptListRow.Undelivered(it)) }
                 }
             }
         }
     }.value
+    val loadingInitialHistory = snapshot.loading && !snapshot.anchored && !showsItemsErrorBanner && lines.isNotEmpty()
     val oldestKey = when {
-        snapshot.loadingOlder -> "loading-older"
+        snapshot.loadingOlder || loadingInitialHistory -> "loading-older"
         snapshot.hasOlder -> "older"
         earlierEngines?.next != null -> "history-more"
         earlierEngines?.missing == true -> "history-missing"
@@ -299,7 +314,7 @@ internal fun ChatPageReaderContent(
                     // contexts, files, quotes, and images match the transcript bubble with zero reflow on echo.
                     if (glass && drawsAsPendingBubble(deliveryState)) {
                         OutboxBubble(message.text, message.clientMessageId, deliveryState, busy,
-                            canSend = canSend, accepted = receipt?.processing == true,
+                            canSend = canCompose, accepted = receipt?.processing == true,
                             bubbleModifier = targetBounds, onAction = onAction)
                         if (failed) PendingBadge(PendingStatus.Refused, Modifier.align(Alignment.End),
                             reason = message.copy(error = delivery?.refusal?.code ?: message.error).refusalReason())
@@ -307,12 +322,12 @@ internal fun ChatPageReaderContent(
                         UserBubble(message.text, message.clientMessageId, deliveryState, bubbleModifier = targetBounds)
                         OutboxStatus(message.copy(state = deliveryState,
                             error = delivery?.refusal?.code ?: message.error),
-                            busy = busy, onAction = onAction, receipt = receipt, canSend = canSend, onDetails = onStatusDetails)
+                            busy = busy, onAction = onAction, receipt = receipt, canSend = canCompose, onDetails = onStatusDetails)
                     }
                     PendingMessageFooter(message.clientMessageId, deliveryState, busy, onAction, Modifier.align(Alignment.End), dontSendLabel = glass)
                     if (!readOnly && failed) {
                         // Edit puts the words back in the box and drops the refused bubble (nothing reached the computer).
-                        ComposerRefusalActions(message, composerService, delivery, terminal, canSend = canSend,
+                        ComposerRefusalActions(message, composerService, delivery, terminal, canSend = canCompose,
                             edit = { onDeliveryAction?.invoke(message, DeliveryAction.Edit) }, notice = onNotice)
                     }
                 }
@@ -376,7 +391,7 @@ internal fun ChatPageReaderContent(
                         }
                     }
                 }
-                undeliveredRows.asReversed().forEach { row ->
+                undeliveredPlacement.rest.asReversed().forEach { row ->
                     item(key = "undelivered-${row.id}", contentType = "undelivered") {
                         Box(Modifier.fillMaxWidth().then(rowGap("undelivered-${row.id}", true)).animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
                             UndeliveredBubble(row, glass, row.id in undeliveredBusy, canSend,
@@ -486,12 +501,19 @@ internal fun ChatPageReaderContent(
                                 .animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
                                 outboxBubble(row.message)
                             }
+                            is TranscriptListRow.Undelivered -> Box(Modifier.fillMaxWidth().then(rowGap(row.key, true))
+                                .animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                                UndeliveredBubble(row.message, glass, row.message.id in undeliveredBusy, canSend,
+                                    if (onUndeliveredAction == null) null else ({ action -> onUndeliveredAction(row.message, action) }))
+                            }
                         }
                 }
                 if (earlierEngines != null) earlierEngineHistory(earlierEngines, scope, loader, renderStyle,
                     rowModifier = { rowGap(it, true) }, onReadEarlierText)
-                if (snapshot.loadingOlder) item(key = "loading-older", contentType = "loading") { JLoading() }
-                if (snapshot.hasOlder && !snapshot.loadingOlder) item(key = "older", contentType = "older") {
+                if (snapshot.loadingOlder || loadingInitialHistory) item(key = "loading-older", contentType = "loading") {
+                    JLoading(Modifier.testTag("chat.loading-older"))
+                }
+                if (snapshot.hasOlder && !snapshot.loadingOlder && !loadingInitialHistory) item(key = "older", contentType = "older") {
                     JTextButton(stringResource(R.string.chat_screen_load_older), {
                         val resources = res
                         scope.launch { try { repository.loadOlder(key) } catch (e: CancellationException) { throw e } catch (e: Exception) { if (feedback?.failure(e) != true) onNotice(operationFeedback(e).text.resolve(resources)) } }
@@ -541,6 +563,11 @@ private sealed interface TranscriptListRow {
     data class Outbox(val message: OutboxMessage) : TranscriptListRow {
         override val key: String get() = "outbox-${message.clientMessageId}"
         override val contentType: String get() = "outbox"
+    }
+
+    data class Undelivered(val message: UndeliveredMessage) : TranscriptListRow {
+        override val key: String get() = "undelivered-${message.id}"
+        override val contentType: String get() = "undelivered"
     }
 }
 

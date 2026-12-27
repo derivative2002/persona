@@ -5,12 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -20,6 +21,8 @@ type logicalExecutionMemStore struct {
 	*memStore
 	convs []db.LogicalConversation
 	reads atomic.Int64
+	// failReads is how many of the next index reads fail.
+	failReads atomic.Int64
 }
 
 func (m *logicalExecutionMemStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
@@ -39,6 +42,9 @@ func (m *logicalExecutionMemStore) LogicalConversation(_ context.Context, machin
 
 func (m *logicalExecutionMemStore) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
 	m.reads.Add(1)
+	if m.failReads.Add(-1) >= 0 {
+		return nil, errors.New("index unreadable")
+	}
 	out := make([]db.LogicalConversation, len(m.convs))
 	copy(out, m.convs)
 	return out, nil
@@ -62,7 +68,7 @@ func (m *logicalExecutionMemStore) CheckConversationEpoch(context.Context, strin
 func (m *logicalExecutionMemStore) BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error {
 	return nil
 }
-func (m *logicalExecutionMemStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
+func (m *logicalExecutionMemStore) PrepareConversationSegment(context.Context, string, string, string, logwire.Segment, db.SegmentRoute, int) error {
 	return nil
 }
 func (m *logicalExecutionMemStore) ActivateConversationSegment(context.Context, string, string, string, int64) error {
@@ -102,7 +108,7 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 				SessionID: "chat-switched",
 				Epoch:     2,
 				Revision:  42,
-				Segments: []conversationlog.Segment{
+				Segments: []logwire.Segment{
 					placeholderSegment("seg-1", 1, "origin-mac", "chat-switched", "", "retired"),
 					placeholderSegment("seg-2", 2, "target-box", "phys-target", "", "active"),
 				},
@@ -112,7 +118,7 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 				SessionID: "chat-offline-target",
 				Epoch:     2,
 				Revision:  7,
-				Segments: []conversationlog.Segment{
+				Segments: []logwire.Segment{
 					placeholderSegment("seg-3", 1, "origin-mac", "chat-offline-target", "", "retired"),
 					placeholderSegment("seg-4", 2, "offline-box", "phys-offline", "", "active"),
 				},
@@ -122,7 +128,7 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 				SessionID: "chat-same-machine",
 				Epoch:     2,
 				Revision:  12,
-				Segments: []conversationlog.Segment{
+				Segments: []logwire.Segment{
 					placeholderSegment("seg-5", 1, "origin-mac", "chat-same-machine", "", "retired"),
 					placeholderSegment("seg-6", 2, "origin-mac", "phys-same", "", "active"),
 				},
@@ -142,7 +148,7 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 	})
 
 	s := New(Options{Hub: newFakeHub(), Store: func() Store { return st }, Logf: testLogf(t)})
-	s.devs = &logicalDevices{Devices: physical, s: s}
+	s.devs = logicalTestDevices(physical, s)
 	s.logicalChanged()
 
 	list, ok := s.devs.Sessions("origin-mac")
@@ -199,7 +205,7 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 
 	// nodeSessionNoDB uses the same projection without touching Postgres again.
 	readsBeforeNoDB := st.reads.Load()
-	noDB, found := s.nodeSessionNoDB("origin-mac", "chat-switched")
+	noDB, found := s.logicalHistory().NodeSessionNoDB("origin-mac", "chat-switched")
 	if !found || noDB.MachineID != "origin-mac" || noDB.ExecutionMachineID() != wireids.MachineID("target-box") {
 		t.Fatalf("nodeSessionNoDB = (%+v, %v), want origin-mac / target-box", noDB, found)
 	}

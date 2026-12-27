@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,9 +24,7 @@ func stubUserProcessArgv(t *testing.T, fn func(bool) (map[int][]string, bool, bo
 
 func stubProcOpenFiles(t *testing.T, fn func(int) []string) {
 	t.Helper()
-	old := procOpenFiles
-	procOpenFiles = fn
-	t.Cleanup(func() { procOpenFiles = old })
+	t.Cleanup(hostproc.SetOpenFilesForTest(fn))
 }
 
 func stubProcessTable(t *testing.T, fn func(context.Context) (map[int]proc, error)) {
@@ -123,7 +121,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 	t.Run("recovers live process via --resume cmdline and rejects -p print process", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = &hookTurns{}
+		n.hooks = newHookTurns()
 
 		const (
 			printPID = 5101
@@ -170,7 +168,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 
 	t.Run("recovers live process via open transcript fd and ignores cleared session", func(t *testing.T) {
 		n, _, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = &hookTurns{}
+		n.hooks = newHookTurns()
 		transcriptPath := writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Minute),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
 
@@ -223,7 +221,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 
 	t.Run("recovers live process from descendant below pane wrapper", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = &hookTurns{}
+		n.hooks = newHookTurns()
 
 		const (
 			wrapperPID = 5301
@@ -333,16 +331,6 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 		if strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "answered") ||
 			strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "wait for") {
 			t.Fatalf("errRestartProcessUnknown still tells user to wait: %q", errRestartProcessUnknown.Error())
-		}
-		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			for _, key := range []string{"rpc-errors.modes_process_unknown", "apierr-apierr.modes_process_unknown_machine"} {
-				msg := i18n.T(lang, key, i18n.Args{"machine": "dev-box"})
-				for _, forbidden := range []string{"Wait for the", "等 Agent 回复", "応答を待"} {
-					if strings.Contains(msg, forbidden) {
-						t.Errorf("%s %s still contains %q: %q", lang, key, forbidden, msg)
-					}
-				}
-			}
 		}
 	})
 }

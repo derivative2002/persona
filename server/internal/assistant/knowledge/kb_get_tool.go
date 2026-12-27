@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -14,12 +15,62 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+// RenderScopedKBGetTool is RenderKBGetTool for a guest/scoped reader: enforces scopeAllow on the
+// target entity, excludes memory.jsonl, omits existence hints on not_found, scrubs excluded fields
+// and out-of-scope links/tree nodes, omits recordings/people relations, and hides local paths.
+func RenderScopedKBGetTool(
+	e *kb.Engine,
+	kind, id, section string,
+	limit, maxBytes, offset int,
+	scopeAllow func(kind, id string) bool,
+	loc *time.Location,
+	lang i18n.Lang,
+) (string, error) {
+	section, _, err := KBGetRecentChars(section, nil)
+	if err != nil {
+		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
+	}
+	if section == "memory" || section == "messages" {
+		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
+	}
+	allowEntity := func(entityID string) bool {
+		return scopeAllow != nil && scopeAllow(kind, entityID)
+	}
+	resolved, _ := e.ResolveEntityID(kind, id, allowEntity)
+	if !allowEntity(resolved) {
+		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
+	}
+	d, err := e.Get(kind, resolved, 0)
+	if err != nil {
+		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
+	}
+	kb.FilterDetail(d, hideForGrant(e, nil))
+	kb.ScrubDetailForScope(d, scopeAllow)
+	scopeHidden := func(k, eid string) bool {
+		return hideForGrant(e, nil)(k, eid) || !scopeAllow(k, eid)
+	}
+	render := kbGetRender{
+		e:             e,
+		kind:          kind,
+		detail:        d,
+		section:       section,
+		limit:         limit,
+		offset:        offset,
+		loc:           loc,
+		lang:          lang,
+		hideLocalPath: true,
+		scopeHidden:   scopeHidden,
+	}
+	out, _ := render.run(maxBytes)
+	return out, nil
+}
+
 // RenderKBGetTool is the kb_get tool's read path: parameter validation, entity resolution, the access
-// policy, recording windows and the optional truncated-transcript hour index. The assistant root supplies the
-// access predicate, locale and recording action-line callbacks.
+// policy, single-day chat reads, recording windows and the optional truncated-transcript hour index.
+// The assistant root supplies the access predicate, locale and recording action-line callbacks.
 func RenderKBGetTool(
 	e *kb.Engine,
-	kind, id, section, from, to string,
+	kind, id, section, day, from, to string,
 	recentCharsArg *int,
 	limit, maxBytes, offset int,
 	outward bool,
@@ -29,10 +80,20 @@ func RenderKBGetTool(
 	minutesActions func(id string, m *kb.Minutes) string,
 	recapActions func(id string, rc *kb.DayRecap) string,
 	recordingsAt func(kind, id string) string,
+	priority ...[]string,
 ) (string, error) {
 	section, recentChars, err := KBGetRecentChars(section, recentCharsArg)
 	if err != nil {
 		return "", err
+	}
+	day = strings.TrimSpace(day)
+	if day != "" {
+		if kind != kb.KindChat {
+			return "", fmt.Errorf("day is supported only for kind=%q", kb.KindChat)
+		}
+		if !isStrictChatDay(day) {
+			return "", fmt.Errorf("day must be YYYY-MM-DD (got %q)", day)
+		}
 	}
 	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
 	if kind != kb.KindRecording && (from != "" || to != "") {
@@ -46,27 +107,48 @@ func RenderKBGetTool(
 	if allowEntity != nil && !allowEntity(resolved) {
 		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
 	}
-	d, err := e.Get(kind, resolved, recentChars)
+	getRecentChars := recentChars
+	if day != "" {
+		getRecentChars = 0
+	}
+	d, err := e.Get(kind, resolved, getRecentChars)
 	if err != nil {
+		if errors.Is(err, kb.ErrNotFound) {
+			hint = appendEntitySuggestions(e, kind, id, hint, outward, allowEntity)
+		}
 		if hint != "" {
 			return "", fmt.Errorf("%s/%s: %w (%s)", kind, id, err, hint)
 		}
 		return "", fmt.Errorf("%s/%s: %w", kind, id, err)
 	}
+	if outward {
+		kb.FilterDetail(d, hideForGrant(e, nil))
+	}
+	var chatDay *chatDayView
+	if day != "" && (section == "" || section == "all" || section == "messages") {
+		chatDay, err = prepareChatDay(e, d, resolved, day, recentChars, recentCharsArg != nil)
+		if err != nil {
+			return "", fmt.Errorf("%s/%s: %w", kind, id, err)
+		}
+	}
 	var plan *recordingPlan
 	if kind == kb.KindRecording {
+		if outward {
+			d = restrictedRecording(d)
+		}
 		plan, err = prepareRecordingPlan(e, d, from, to, windowActive, section, limit, offset, recentChars, recentCharsArg != nil)
 		if err != nil {
 			return "", fmt.Errorf("%s/%s: %w", kind, id, err)
 		}
 	}
 	var review strings.Builder
-	WriteProjectReview(&review, lang, d.ProjectMode, d.Freshness, d.Sources, false)
+	WriteProjectReview(&review, lang, d.ProjectMode, d.Freshness, d.Sources)
 	render := kbGetRender{
 		e:              e,
 		kind:           kind,
 		detail:         d,
 		section:        section,
+		chatDay:        chatDay,
 		limit:          limit,
 		offset:         offset,
 		loc:            loc,
@@ -76,6 +158,7 @@ func RenderKBGetTool(
 		minutesActions: minutesActions,
 		recapActions:   recapActions,
 		recordingsAt:   recordingsAt,
+		priority:       priority,
 	}
 	out, info := render.run(maxBytes)
 	if plan == nil || !plan.indexAllowed() || (!plan.recentClipped && !info.transcriptCut()) {
@@ -108,6 +191,82 @@ func RenderKBGetTool(
 	return out + footer, nil
 }
 
+type chatDayView struct {
+	day   string
+	prev  string
+	next  string
+	empty bool
+}
+
+func isStrictChatDay(s string) bool {
+	if len(s) != len("2006-01-02") {
+		return false
+	}
+	t, err := time.Parse("2006-01-02", s)
+	return err == nil && t.Format("2006-01-02") == s
+}
+
+func prepareChatDay(
+	e *kb.Engine,
+	d *kb.Detail,
+	chatID, day string,
+	recentChars int,
+	explicitRecent bool,
+) (*chatDayView, error) {
+	msgs, prev, next, err := e.Day(chatID, day)
+	if errors.Is(err, kb.ErrNotFound) {
+		msgs = nil
+		prev, next = adjacentChatDays(e.Store.Days(chatID), day)
+		err = nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	text := formatChatDayMessages(msgs)
+	empty := len(msgs) == 0
+	if text != "" && explicitRecent {
+		if recentChars <= 0 {
+			text = ""
+		} else {
+			text = textfmt.Clip(text, recentChars)
+		}
+	}
+	d.Recent = text
+	return &chatDayView{day: day, prev: prev, next: next, empty: empty}, nil
+}
+
+func adjacentChatDays(days []string, target string) (prev, next string) {
+	for _, d := range days {
+		if d < target {
+			prev = d
+		} else if d > target && next == "" {
+			next = d
+		}
+	}
+	return prev, next
+}
+
+func formatChatDayMessages(msgs []kb.DayMessage) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, m := range msgs {
+		first, rest, hasRest := strings.Cut(m.Text, "\n")
+		b.WriteString("- ")
+		b.WriteString(first)
+		b.WriteByte('\n')
+		if hasRest {
+			for _, cont := range strings.Split(rest, "\n") {
+				b.WriteString("  ")
+				b.WriteString(cont)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
 type recordingPlan struct {
 	rec           kb.Recording
 	zone          *time.Location
@@ -127,7 +286,7 @@ func prepareRecordingPlan(
 	explicitRecent bool,
 ) (*recordingPlan, error) {
 	var rec kb.Recording
-	if err := json.Unmarshal(d.Meta, &rec); err != nil || rec.StartedAt.IsZero() {
+	if err := json.Unmarshal(d.Meta, &rec); err != nil || !rec.HasClock() {
 		if windowActive {
 			return nil, fmt.Errorf("recording start time is unavailable, so from/to cannot be applied")
 		}
@@ -193,20 +352,49 @@ func effectiveKBGetMaxBytes(maxBytes int) int {
 	return min(max(maxBytes, MinKBGetMaxBytes), MaxKBGetMaxBytes)
 }
 
+func appendEntitySuggestions(e *kb.Engine, kind, query, hint string, outward bool, allowEntity func(string) bool) string {
+	candidates := e.EntityCandidates(query, kind, 3)
+	parts := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if outward && candidate.Kind() != kind {
+			continue
+		}
+		if candidate.Kind() == kind && allowEntity != nil && !allowEntity(candidate.ID()) {
+			continue
+		}
+		ref := candidate.Kind() + "/" + candidate.ID()
+		if strings.Contains(hint, ref) || candidate.Kind() == kind && strings.Contains(hint, candidate.ID()) {
+			continue
+		}
+		parts = append(parts, ref)
+	}
+	if len(parts) == 0 {
+		return hint
+	}
+	suggestion := "did you mean: " + strings.Join(parts, ", ")
+	if hint == "" {
+		return suggestion
+	}
+	return hint + "; " + suggestion
+}
+
 type kbGetRender struct {
 	e              *kb.Engine
 	kind           string
 	detail         *kb.Detail
 	section        string
+	chatDay        *chatDayView
 	limit          int
 	offset         int
 	loc            *time.Location
 	lang           i18n.Lang
 	review         string
 	hideLocalPath  bool
+	scopeHidden    func(kind, id string) bool
 	minutesActions func(id string, m *kb.Minutes) string
 	recapActions   func(id string, rc *kb.DayRecap) string
 	recordingsAt   func(kind, id string) string
+	priority       [][]string
 }
 
 type kbGetRenderInfo struct {
@@ -232,7 +420,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		displayPath = ""
 	}
 	if r.kind == kb.KindRecording && (r.section == "" || r.section == "all") && r.limit == 0 && r.offset == 0 {
-		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt)
+		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.scopeHidden, nil, r.priority...)
 		if r.hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
@@ -241,7 +429,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
 	if r.section == "messages" && r.limit == 0 && r.offset == 0 && r.kind == kb.KindRecording {
-		raw := renderKBGetMessages(r.kind, d, 0, 0, r.loc)
+		raw := RecordingInfo(r.e, d, r.hideLocalPath) + "\n" + renderKBGetMessages(r.kind, d, 0, 0, r.loc, nil)
 		if r.hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
@@ -261,7 +449,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		}
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
-	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath)
+	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.scopeHidden, r.chatDay, r.priority...)
 	return out, kbGetRenderInfo{}
 }
 

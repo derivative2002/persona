@@ -419,15 +419,18 @@ const (
 	RunStopReasonTimeoutGuardrail      RunStopReason = "timeout_guardrail"
 	RunStopReasonOwnerTakeover         RunStopReason = "owner_takeover"
 	RunStopReasonWaitingOwnerDecision  RunStopReason = "waiting_owner_decision"
+	RunStopReasonDispatchFailed        RunStopReason = "dispatch_failed"
+	RunStopReasonDispatchDenied        RunStopReason = "dispatch_denied"
+	RunStopReasonDispatchInterrupted   RunStopReason = "dispatch_interrupted"
 )
 
 // RunStopReasons are the values of RunStopReason, in order.
-var RunStopReasons = []RunStopReason{RunStopReasonCompleted, RunStopReasonConverged, RunStopReasonMaxRoundsReached, RunStopReasonNoNewEvidence, RunStopReasonCausalBudgetExhausted, RunStopReasonPingPongGuardrail, RunStopReasonTimeoutGuardrail, RunStopReasonOwnerTakeover, RunStopReasonWaitingOwnerDecision}
+var RunStopReasons = []RunStopReason{RunStopReasonCompleted, RunStopReasonConverged, RunStopReasonMaxRoundsReached, RunStopReasonNoNewEvidence, RunStopReasonCausalBudgetExhausted, RunStopReasonPingPongGuardrail, RunStopReasonTimeoutGuardrail, RunStopReasonOwnerTakeover, RunStopReasonWaitingOwnerDecision, RunStopReasonDispatchFailed, RunStopReasonDispatchDenied, RunStopReasonDispatchInterrupted}
 
 // Valid reports whether v is one of RunStopReasons.
 func (v RunStopReason) Valid() bool {
 	switch v {
-	case RunStopReasonCompleted, RunStopReasonConverged, RunStopReasonMaxRoundsReached, RunStopReasonNoNewEvidence, RunStopReasonCausalBudgetExhausted, RunStopReasonPingPongGuardrail, RunStopReasonTimeoutGuardrail, RunStopReasonOwnerTakeover, RunStopReasonWaitingOwnerDecision:
+	case RunStopReasonCompleted, RunStopReasonConverged, RunStopReasonMaxRoundsReached, RunStopReasonNoNewEvidence, RunStopReasonCausalBudgetExhausted, RunStopReasonPingPongGuardrail, RunStopReasonTimeoutGuardrail, RunStopReasonOwnerTakeover, RunStopReasonWaitingOwnerDecision, RunStopReasonDispatchFailed, RunStopReasonDispatchDenied, RunStopReasonDispatchInterrupted:
 		return true
 	}
 	return false
@@ -876,13 +879,17 @@ type TurnPermit struct {
 
 // RunResolution: structured synthesis of a run preserving minority objections and decision authority boundaries.
 type RunResolution struct {
-	Kind               ResolutionKind   `json:"kind"`
-	Summary            string           `json:"summary"`
-	ChairID            ParticipantID    `json:"chair_id,omitempty"`
-	MinorityObjections []string         `json:"minority_objections,omitempty"`
-	LinkedTodoIds      []wireids.TodoID `json:"linked_todo_ids,omitempty"`
-	DecisionCardRef    string           `json:"decision_card_ref,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	Kind               ResolutionKind        `json:"kind"`
+	Summary            string                `json:"summary"`
+	ChairID            ParticipantID         `json:"chair_id,omitempty"`
+	MinorityObjections []string              `json:"minority_objections,omitempty"`
+	LinkedTodoIds      []wireids.TodoID      `json:"linked_todo_ids,omitempty"`
+	DecisionCardRef    wireids.InteractionID `json:"decision_card_ref,omitempty"`
+	// Todos the chair suggests linking. A suggestion only: the owner confirms it into linked_todo_ids.
+	ProposedTodoIds []wireids.TodoID `json:"proposed_todo_ids,omitempty"`
+	// Decision card the chair suggests linking. A suggestion only: the owner confirms it into decision_card_ref.
+	ProposedCardRef wireids.InteractionID `json:"proposed_card_ref,omitempty"`
+	CreatedAt       time.Time             `json:"created_at"`
 }
 
 // GroupRun: bounded collaboration execution state machine inside a Group.

@@ -1,20 +1,23 @@
 import { CapsuleSegmentButtonV2, LengthMetrics, SegmentButtonV2Items, SymbolGlyphModifier } from '@kit.ArkUI';
 import { conversationGroupOf, sidebarGroups, groupTagChoices, GROUPS_MAX } from '../core/ConversationGroups';
 import type { ConversationGroup, GroupColor, GroupTagChoice, SidebarGroup } from '../core/ConversationGroups';
+import { conversationPinsOrthogonal, isConversationPinned, isDirectionLeader, pinnedConversationIds } from '../core/ConversationPins';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
+import { formatCountWith } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { ChatActionTarget, ConversationGroupActions, GroupEditorTarget, GroupOwner } from '../models/AllChatActions';
 import type { GroupActionSnapshot } from '../models/AllChatActions';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { ResourceRow, Wire } from '../models/Wire';
 import { toastCenter } from '../models/ToastCenter';
-import { orderedOpenConversationRows, assistantSidebarChats, assistantChatSource, assistantChatState, SidebarChats, ScheduledChatOrigins } from '../models/AssistantRecentChats';
+import { orderedOpenConversationRows, assistantChatSource, assistantChatState, SidebarChats, ScheduledChatOrigins } from '../models/AssistantRecentChats';
+import { orthogonalSidebarChats } from '../models/OrthogonalSidebarChats';
 import { DirectionTreeModel } from '../models/DirectionTreeModel';
 import { SidebarDirectionEntry } from './SidebarDirectionEntry';
 import { ClientModel } from '../models/ClientModel';
-import { captureConversationOrderOwner, moveRecentConversation, PhoneRecentChatMenu, recentSessionIds, resetRecentConversationOrder, stepRecentConversation } from './PhoneRecentChatMenu';
+import { canToggleOrdinaryConversationPin, captureConversationOrderOwner, moveRecentConversation, PhoneRecentChatMenu, recentSessionIds, resetRecentConversationOrder, stepRecentConversation, toggleOrdinaryConversationPin } from './PhoneRecentChatMenu';
 import type { RecentOrderSnapshot } from './PhoneRecentChatMenu';
 
 interface RecentDrag extends RecentOrderSnapshot {
@@ -132,6 +135,7 @@ struct ConversationGroupRowMenu {
   }
 
   private orderIndex(): number { return recentSessionIds(this.bindings).indexOf(this.target.session); }
+  private isRowPinned(): boolean { return isConversationPinned(Wire.parse(this.action.owner.client.sidebarConfig), this.target.session); }
 
   @Builder newGroupItem() {
     NewConversationGroupItem({ actions: this.actions, action: this.action, target: this.target, current: this.view.current })
@@ -151,18 +155,30 @@ struct ConversationGroupRowMenu {
 
   build() {
     Menu() {
+      if (this.actions.chatRow(this.action.owner, this.target) && canToggleOrdinaryConversationPin(this.action.owner.client, this.actions.chatRow(this.action.owner, this.target)!)) {
+        MenuItem({
+          content: tr(this.isRowPinned() ? 'phone_chat_unpin_ordinary' : 'phone_chat_pin_ordinary'),
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.pin'))
+        })
+          .enabled(!this.actions.busy && !!this.view.owner?.active())
+          .onClick(() => {
+            const row = this.actions.chatRow(this.action.owner, this.target);
+            if (row) void toggleOrdinaryConversationPin(this.action.owner.client, row, this.view.owner, this.view.current);
+          })
+          .id(this.isRowPinned() ? 'conversation.group.action.unpin_ordinary' : 'conversation.group.action.pin_ordinary')
+      }
       this.newGroupItem()
       if (this.action.groups.length) MenuItem({ content: tr('conversation_groups_move_to_group'), builder: () => { this.destinations(); } })
         .enabled(!this.actions.busy)
       if (this.currentGroup()) MenuItem({ content: tr('conversation_groups_remove_from_group') })
         .enabled(!this.actions.busy).onClick(() => this.move(''))
-      if (this.view.owner?.active() && (this.bindings.length > 1 || this.action.owner.client.conversationOrder.length > 0)) {
+      if (!this.isRowPinned() && this.view.owner?.active() && (this.bindings.length > 1 || this.action.owner.client.conversationOrder.length > 0)) {
         MenuItem({ content: tr('conversation_order_move_up') }).enabled(this.orderIndex() > 0)
           .onClick(() => this.step(-1)).id('conversation.group.order.move_up')
         MenuItem({ content: tr('conversation_order_move_down') }).enabled(this.orderIndex() >= 0 && this.orderIndex() < this.bindings.length - 1)
           .onClick(() => this.step(1)).id('conversation.group.order.move_down')
       }
-      if (this.view.owner?.active() && this.action.owner.client.conversationOrder.length) MenuItem({ content: tr('conversation_order_reset') })
+      if (!this.isRowPinned() && this.view.owner?.active() && this.action.owner.client.conversationOrder.length) MenuItem({ content: tr('conversation_order_reset') })
         .onClick(() => void resetRecentConversationOrder(this.action.owner.client, this.view.owner, this.view.current)).id('conversation.group.order.reset_order')
     }
   }
@@ -186,10 +202,31 @@ export class SidebarGroupList {
     return /^(接上旧主对话|旧主对话(?:\s*·|$))/.test(row.title.trim()); // i18n-ignore
   }
 
+  private sameActionSnapshot(a: GroupActionSnapshot | undefined, b: GroupActionSnapshot | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.owner !== b.owner || a.groups.length !== b.groups.length) return false;
+    for (let i = 0; i < a.groups.length; i++) {
+      if (a.groups[i].tag !== b.groups[i].tag || a.groups[i].color !== b.groups[i].color) return false;
+    }
+    return true;
+  }
+
+  private sameSections(a: SidebarGroup<BoundRow<ResourceRow>>[], b: SidebarGroup<BoundRow<ResourceRow>>[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].group.tag !== b[i].group.tag || a[i].group.color !== b[i].group.color || a[i].rows.length !== b[i].rows.length) return false;
+      for (let j = 0; j < a[i].rows.length; j++) {
+        if (a[i].rows[j] !== b[i].rows[j]) return false;
+      }
+    }
+    return true;
+  }
+
   project(model: ClientModel, rows: ResourceRow[], history: ScheduledChatOrigins, actions: ConversationGroupActions,
     filter: number, runningIds?: ReadonlySet<string>): SidebarChats {
     const config = Wire.parse(model.sidebarConfig);
-    const pinned = new Set(Wire.strings(config, 'leaders'));
+    const leaders = conversationPinsOrthogonal(config) ? new Set<string>() : new Set(Wire.strings(config, 'leaders'));
+    const ordinaryPins = new Set(pinnedConversationIds(config));
     const background = Wire.text(config, 'background_supervisor');
     const filtered = filter < 0 ? rows : rows.filter(row => {
       const id = row.session || row.id;
@@ -204,24 +241,32 @@ export class SidebarGroupList {
     const grouped = new Set<ResourceRow>();
     const arranged = orderedOpenConversationRows(rows, model.mainId, model.mainMachineId, model.profile.id,
       model.profile.manager, model.conversationOrder);
-    const all = arranged.filter((row: ResourceRow) => !pinned.has(row.session || row.id) && (row.session || row.id) !== background);
-    this.orderBindings = reconcileBoundRows(this.orderBindings, all, row => row.key(), this.owner, model, this.scope, scope);
-    this.action = actions.actionSnapshot();
+    const all = arranged.filter((row: ResourceRow) => {
+      const id = row.session || row.id;
+      return !leaders.has(id) && !ordinaryPins.has(id) && id !== background;
+    });
+    const nextOrder = reconcileBoundRows(this.orderBindings, all, row => row.key(), this.owner, model, this.scope, scope);
+    if (nextOrder !== this.orderBindings) this.orderBindings = nextOrder;
+    const nextAction = actions.actionSnapshot();
+    if (!this.sameActionSnapshot(this.action, nextAction)) this.action = nextAction;
     if (filter < 0 && (actions.groups.length || actions.editor)) {
       const visible = new Set(filtered);
-      this.sections = sidebarGroups(this.orderBindings.filter(binding => visible.has(binding.value) &&
+      const nextSections = sidebarGroups(this.orderBindings.filter(binding => visible.has(binding.value) &&
+        !ordinaryPins.has(binding.value.session || binding.value.id) &&
         (Wire.bool(config, 'recent_task_chats') || assistantChatSource(binding.value, history) !== 'task')), actions.groups, tagsOf);
-      for (const section of this.sections) for (const binding of section.rows) grouped.add(binding.value);
+      if (!this.sameSections(this.sections, nextSections)) this.sections = nextSections;
+      for (const section of nextSections) for (const binding of section.rows) grouped.add(binding.value);
       const chat = actions.editor?.chat;
-      this.choices = actions.editor && !actions.editor.tag ? groupTagChoices(this.orderBindings, actions.editor.snapshot.groups, tagsOf,
+      const nextChoices = actions.editor && !actions.editor.tag ? groupTagChoices(this.orderBindings, actions.editor.snapshot.groups, tagsOf,
         binding => !!chat && chat.machine === binding.value.machine && chat.session === (binding.value.session || binding.value.id)) : [];
+      if (nextChoices.length > 0 || this.choices.length > 0) this.choices = nextChoices;
     } else {
-      this.sections = [];
-      this.choices = [];
+      if (this.sections.length > 0) this.sections = [];
+      if (this.choices.length > 0) this.choices = [];
     }
     this.owner = model;
     this.scope = scope;
-    return assistantSidebarChats(filtered.filter(row => !grouped.has(row)), model.mainId, model.mainMachineId, config,
+    return orthogonalSidebarChats(filtered.filter(row => !grouped.has(row)), model.mainId, model.mainMachineId, config,
       history, model.profile.id, model.profile.manager, model.conversationOrder, runningIds);
   }
 }
@@ -237,6 +282,7 @@ export struct SidebarConversationGroups {
   @Require @Param recent: BoundRow<ResourceRow>[];
   @Param order: BoundRow<ResourceRow>[] = [];
   @Param directions: BoundRow<ResourceRow>[] = [];
+  @Param pinned: BoundRow<ResourceRow>[] = [];
   @Param drawer: boolean = false;
   @Param expanded: boolean = true;
   @Param search: string = '';
@@ -285,7 +331,8 @@ export struct SidebarConversationGroups {
     const owner = captureConversationOrderOwner(this.model), current = this.menuGuard(owner);
     const key = row.key(), session = row.session || row.id;
     return { owner, current: (): boolean => current() &&
-      this.order.some(binding => binding.value.key() === key && (binding.value.session || binding.value.id) === session) };
+      (this.order.some(binding => binding.value.key() === key && (binding.value.session || binding.value.id) === session) ||
+       this.pinned.some(binding => binding.value.key() === key && (binding.value.session || binding.value.id) === session)) };
   }
 
   private edit(action: GroupActionSnapshot, group: ConversationGroup): void {
@@ -312,7 +359,8 @@ export struct SidebarConversationGroups {
   }
 
   private heading(section: SidebarGroup<BoundRow<ResourceRow>>): string {
-    return tr('conversation_groups_group_count').replace('{count}', String(section.rows.length)).replace('{name}', section.group.tag);
+    return formatCountWith(tr, 'wave117_conversation_groups_group_count_one', 'conversation_groups_group_count',
+      section.rows.length, ['name'], [section.group.tag]);
   }
 
   @Builder capsule(section: SidebarGroup<BoundRow<ResourceRow>>) {
@@ -371,18 +419,22 @@ export struct SidebarConversationGroups {
     return rows.filter((binding: BoundRow<ResourceRow>) => this.matchesSearch(binding));
   }
 
+  private isDirectionRow(row: ResourceRow): boolean {
+    return isDirectionLeader(Wire.parse(this.model.sidebarConfig), row.session || row.id);
+  }
+
   @Builder chatHeader(binding: BoundRow<ResourceRow>, pinned: boolean, color: GroupColor | undefined) {
-    if (!pinned && (this.recentChatMenuAvailable(binding) ||
+    if (!pinned && (this.recentChatMenuAvailable(binding) || canToggleOrdinaryConversationPin(this.model, binding.value) ||
       this.groupAction && this.actions.editable(this.groupAction.owner) && this.actions.chatRow(this.groupAction.owner, new ChatActionTarget(this.model, binding.value)))) {
-      Row() { this.rowTile(binding, color, !this.treeEnabled) }
+      Row() { this.rowTile(binding, color, this.isDirectionRow(binding.value) ? !this.tree.node('pinned', binding.value.session || binding.value.id) : !this.treeEnabled) }
         .bindContextMenu(this.recentChatMenu(this.groupAction, new ChatActionTarget(this.model, binding.value), binding.value, this.orderMenuView(binding.value)), ResponseType.LongPress)
-    } else this.rowTile(binding, color, pinned ? !this.tree.node('pinned', binding.value.session || binding.value.id) : !this.treeEnabled)
+    } else this.rowTile(binding, color, (pinned || this.isDirectionRow(binding.value)) ? !this.tree.node('pinned', binding.value.session || binding.value.id) : !this.treeEnabled)
   }
 
   @Builder chat(binding: BoundRow<ResourceRow>, prefix: string, color?: GroupColor) {
     ListItem() {
       SidebarDirectionEntry({ model: this.model, tree: this.tree, row: binding.value,
-        home: prefix === 'spaces.direction.' ? 'pinned' : 'conversation', label: this.label(binding.value),
+        home: (prefix === 'spaces.direction.' || this.isDirectionRow(binding.value)) ? 'pinned' : 'conversation', label: this.label(binding.value),
         selected: !this.drawer && this.selectedKey === this.model.target(binding.value), onActivate: () => this.onOpen(binding.value),
         onTarget: (row: ResourceRow) => this.onTreeTarget(row), content: () => { this.chatHeader(binding, prefix === 'spaces.direction.', color); },
         onHeaderVisibility: (visible: boolean, ratio: number) => { if (!this.drawer) this.onVisible(binding.value, visible ? ratio : -1); } })
@@ -428,11 +480,16 @@ export struct SidebarConversationGroups {
   build() {
     ListItemGroup() {
       if (this.derived) ListItem() { SidebarConversationFilter({ selected: this.filter, onSelect: this.onSelectFilter }) }
-      if (this.drawer && this.directions.length) ListItem() {
+      if (this.visibleRows(this.directions).length) ListItem() {
         Text(tr('phone_sidebar_directions')).fontSize(Tokens.typeSize('sectionHeader')).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
           .fontColor(Colors.secondary).fontWeight(FontWeight.Medium).padding(Tokens.inset).id('spaces.directions')
       }
-      if (this.drawer) ForEach(this.visibleRows(this.directions), (row: BoundRow<ResourceRow>) => { this.chat(row, 'spaces.direction.') }, (row: BoundRow<ResourceRow>) => row.key)
+      ForEach(this.visibleRows(this.directions), (row: BoundRow<ResourceRow>) => { this.chat(row, 'spaces.direction.') }, (row: BoundRow<ResourceRow>) => row.key)
+      if (this.visibleRows(this.pinned).length) ListItem() {
+        Text(tr('phone_sidebar_pinned')).fontSize(Tokens.typeSize('sectionHeader')).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+          .fontColor(Colors.secondary).fontWeight(FontWeight.Medium).padding(Tokens.inset).id('spaces.pinned_section')
+      }
+      ForEach(this.visibleRows(this.pinned), (row: BoundRow<ResourceRow>) => { this.chat(row, 'spaces.pinned.') }, (row: BoundRow<ResourceRow>) => row.key)
       if (this.actions.loadFailed && this.actions.owner) this.retry(this.actions.owner)
       Repeat<SidebarGroup<BoundRow<ResourceRow>>>(this.sections).each((entry: RepeatItem<SidebarGroup<BoundRow<ResourceRow>>>) => {
         ListItem() { this.headingRow(entry.item, this.groupAction) }

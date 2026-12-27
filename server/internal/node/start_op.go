@@ -9,12 +9,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func init() { nodeRPC(proto.MethodStartStatus, (*Node).startStatus) }
+func init() {
+	nodeRPC(proto.MethodStartStatus, (*Node).startStatus)
+	nodeRPC(devicewire.MethodResumeSessionOnce, (*Node).resumeSessionOnce)
+}
+
+func (n *Node) resumeSessionOnce(ctx context.Context, raw json.RawMessage) (any, error) {
+	return n.switches().starts.Resume(ctx, n.dir, raw, func(raw json.RawMessage) (any, error) { return n.handleMethod(ctx, "session.start", raw) })
+}
 
 // startOpKeep is how long completed op_ids stay cached in memory (matching the 24h held-start expiry); persisted
 // sessionState.StartOpID via state.put/state.load backs reconciliation across restarts as well.
@@ -164,6 +172,18 @@ func (n *Node) recordStartOpState(s *proto.Session, opID string) {
 			StartOpID: opID,
 		})
 	}
+}
+
+// startRequestStatus is what the start receipts say of key, with the session this node's state says a start with key
+// opened.
+func (n *Node) startRequestStatus(ctx context.Context, key proto.StartIdempotencyKey) (proto.StartStatus, error) {
+	return n.switches().starts.Status(ctx, n.dir, key, func(ctx context.Context) (string, bool, error) {
+		if err := n.state.loaded(ctx); err != nil {
+			return "", false, err
+		}
+		sid, _, ok := n.state.byStartOp(string(key))
+		return sid, ok, nil
+	})
 }
 
 // startStatus answers proto.MethodStartStatus ("start.status"): whether a new-Agent start carrying op_id already

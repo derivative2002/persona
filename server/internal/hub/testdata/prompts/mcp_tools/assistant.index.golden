@@ -1,4 +1,5 @@
 mail_accounts
+mail_mailboxes
 mail_search
 mail_read
 mail_save_attachment
@@ -102,6 +103,7 @@ leader_progress
 decision_record
 decisions_query
 rulebook_read
+propose_external_actions
 kb_history_plan
 kb_history_status
 kb_history_stop
@@ -110,6 +112,13 @@ todo_split
 todo_merge
 todo_external_run
 todo_evidence_add
+bgjob_register
+bgjob_update
+bgjob_status
+bgjob_ack
+kb_graph
+kb_relations
+direction_get
 task_list
 task_get
 task_create
@@ -121,6 +130,7 @@ task_gates
 task_links
 task_decisions
 task_external_run
+message_react
 subscription_list
 subscription_get
 subscription_sources

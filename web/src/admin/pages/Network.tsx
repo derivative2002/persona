@@ -1,14 +1,15 @@
 // "Network & access": how the hub is reached (public URL, TLS, advertised addresses — restart to apply), the security settings
 // (read only), who may open this admin UI (narrow only: widening is the hub machine's call), the admin password.
 import { useEffect, useState } from "react";
-import { t } from "../../i18n";
+import { formatDate, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { Button, cx, Dialog, toast } from "../../ui/atoms";
 import { adminApi, AdminError, errorText } from "../api";
 import { AdminIcon } from "../icons";
 import { ACCESS_INFO, ACCESS_ORDER, canChoose, lines, validCidr } from "../logic";
 import { share } from "../store";
-import type { Access, NetworkView } from "../types";
+import type { Access, NetworkView, WebAuthnCredentialsResponse } from "../types";
+import { registerAdminSecurityKey, webAuthnBrowserSupported } from "../webauthn";
 import { Card, ErrorBox, Field, Line, Loader, Notice, PageHeader, Tag, useLoad } from "../parts";
 import { Endpoints } from "./Overview";
 
@@ -50,6 +51,7 @@ export function Network() {
         </Line>
       </Card>
       <PasswordCard />
+      <SecurityKeysCard />
     </>
   );
 }
@@ -126,12 +128,12 @@ function AccessCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
               )}
             >
               <div className="flex items-center gap-2">
-                <span className={cx("text-[13px] font-medium", on ? "text-accent-ink" : "text-ink")}>{ACCESS_INFO[a].label}</span>
+                <span className={cx("text-meta font-medium", on ? "text-accent-ink" : "text-ink")}>{ACCESS_INFO[a].label}</span>
                 <span className="font-mono text-[11px] text-ink-3">{a}</span>
                 {a === cur && <span className="ml-auto text-[11px] text-ink-3">{t("admin-pages-network.current")}</span>}
                 {a !== cur && !allowed && !locked && <AdminIcon name="lock" size={12} className="ml-auto text-ink-3" />}
               </div>
-              <div className="mt-1 text-[11.5px] leading-snug text-ink-2">{ACCESS_INFO[a].detail}</div>
+              <div className="mt-1 text-submeta leading-snug text-ink-2">{ACCESS_INFO[a].detail}</div>
               <div className="mt-1 text-[11px] leading-snug text-ink-3">{ACCESS_INFO[a].risk}</div>
             </button>
           );
@@ -152,11 +154,11 @@ function AccessCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
         </div>
       )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 bg-inset px-4 py-2.5">
-        <span className="min-w-0 flex-1 text-[12px] text-ink-2">
+        <span className="min-w-0 flex-1 text-label text-ink-2">
           {tRich(v.you.tls ? "admin-pages-network.you_from_tls" : "admin-pages-network.you_from", { address: <span className="font-mono text-ink">{v.you.address}</span> })}
           {dirty && lockout && <span className="text-red">{t("admin-pages-network.you_locked_out", { scope: ACCESS_INFO[pick].label })}</span>}
         </span>
-        {error && <span className="w-full text-[12px] text-red sm:order-last">{error}</span>}
+        {error && <span className="w-full text-label text-red sm:order-last">{error}</span>}
         {!locked && (
           <Button tone={dirty && lockout ? "danger" : "primary"} disabled={!dirty || Boolean(badCidr) || (pick === "cidrs" && list.length === 0)} busy={busy} onClick={() => (dirty && lockout ? setConfirm(true) : save())}>
             {t("admin-pages-network.apply")}
@@ -178,7 +180,7 @@ function AccessCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
           </>
         }
       >
-        <p className="text-[13px] leading-relaxed text-ink-2">
+        <p className="text-meta leading-relaxed text-ink-2">
           {tRich("admin-pages-network.lockout_body", {
             address: <span className="font-mono text-ink">{v.you.address}</span>,
             scope: ACCESS_INFO[pick].label,
@@ -233,7 +235,7 @@ function PublicCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
           mono
         />
         <Field label={t("admin-pages-network.advertise")} hint={t("admin-pages-network.advertise_hint")} value={adv} onChange={setAdv} placeholder="https://hub.example.com:18662" mono multiline />
-        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-ink-3">
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-submeta text-ink-3">
           <span>
             {tRich("admin-pages-network.advertise_ipv6", { value: <span className="text-ink-2">{v.advertise_ipv6 ? t("admin-pages-network.yes") : t("admin-pages-network.no")}</span> })}
           </span>
@@ -245,7 +247,7 @@ function PublicCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
           </span>
         </div>
         {error && (
-          <p className="text-[12px] text-red" role="alert">
+          <p className="text-label text-red" role="alert">
             {error}
           </p>
         )}
@@ -297,13 +299,122 @@ function PasswordCard() {
           <Field label={t("admin-pages-network.password_again")} type="password" value={again} onChange={setAgain} autoComplete="new-password" error={mismatch ? t("admin-pages-network.password_mismatch") : undefined} />
         </div>
         <div className="flex items-center justify-end gap-3 bg-inset px-4 py-2.5">
-          {error && <span className="min-w-0 flex-1 text-[12px] text-red">{error}</span>}
+          {error && <span className="min-w-0 flex-1 text-label text-red">{error}</span>}
           <Button type="submit" tone="primary" busy={busy} disabled={!ok}>
             <AdminIcon name="key" size={13} />
             {t("admin-pages-network.password_change")}
           </Button>
         </div>
       </form>
+    </Card>
+  );
+}
+
+
+function SecurityKeysCard() {
+  const { data, error, reload } = useLoad(() => adminApi<WebAuthnCredentialsResponse>("/webauthn/credentials"));
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [opError, setOpError] = useState("");
+  const browserOK = webAuthnBrowserSupported();
+  const canAdd = Boolean(data?.supported && browserOK);
+
+  const addKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canAdd || busy) return;
+    setBusy(true);
+    setOpError("");
+    try {
+      await registerAdminSecurityKey(name.trim());
+      setName("");
+      toast(t("admin-pages-network.webauthn_added"), "ok");
+      reload();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setOpError(t("admin-pages-network.webauthn_cancelled"));
+      } else {
+        setOpError(errorText(err));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeKey = async (id: string) => {
+    setRemoving(id);
+    setOpError("");
+    try {
+      await adminApi(`/webauthn/credentials/${encodeURIComponent(id)}`, "DELETE");
+      toast(t("admin-pages-network.webauthn_removed"), "ok");
+      reload();
+    } catch (err) {
+      setOpError(errorText(err));
+    } finally {
+      setRemoving(null);
+    }
+  };
+
+  return (
+    <Card title={t("admin-pages-network.webauthn_title")} footer={t("admin-pages-network.webauthn_footer")}>
+      {!data ? (
+        error ? <ErrorBox error={error} onRetry={reload} /> : <Loader />
+      ) : (
+        <>
+          <div className="space-y-3 px-4 py-3.5">
+            {!data.supported ? (
+              <p className="text-label leading-relaxed text-ink-2">{t("admin-pages-network.webauthn_need_https_domain")}</p>
+            ) : !browserOK ? (
+              <p className="text-label leading-relaxed text-ink-2">{t("admin-pages-network.webauthn_browser_unsupported")}</p>
+            ) : null}
+            {data.credentials.length === 0 ? (
+              <p className="text-label text-ink-3">{t("admin-pages-network.webauthn_empty")}</p>
+            ) : (
+              <ul className="divide-y divide-line">
+                {data.credentials.map((c) => (
+                  <li key={c.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-meta font-medium text-ink">
+                        <span className="truncate">{c.name}</span>
+                        {c.clone_warning && <Tag tone="red">{t("admin-pages-network.webauthn_clone_warning")}</Tag>}
+                      </div>
+                      <div className="mt-0.5 text-submeta text-ink-3">
+                        {t("admin-pages-network.webauthn_added_at", { date: formatDate(new Date(c.created_at)) })}
+                        {c.last_used_at
+                          ? ` · ${t("admin-pages-network.webauthn_last_used", { date: formatDate(new Date(c.last_used_at)) })}`
+                          : ""}
+                      </div>
+                    </div>
+                    <Button tone="quiet" busy={removing === c.id} disabled={removing !== null || busy} onClick={() => removeKey(c.id)}>
+                      {t("admin-pages-network.webauthn_remove")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <form onSubmit={addKey} className="flex flex-wrap items-end justify-between gap-3 bg-inset px-4 py-2.5">
+            <div className="min-w-[200px] flex-1">
+              <Field
+                label={t("admin-pages-network.webauthn_name_label")}
+                value={name}
+                onChange={setName}
+                placeholder={t("admin-pages-network.webauthn_name_placeholder")}
+                disabled={!canAdd || busy}
+              />
+            </div>
+            <Button type="submit" tone="primary" busy={busy} disabled={!canAdd}>
+              <AdminIcon name="key" size={13} />
+              {t("admin-pages-network.webauthn_add")}
+            </Button>
+          </form>
+          {opError && (
+            <p className="px-4 py-2 text-label text-red" role="alert">
+              {opError}
+            </p>
+          )}
+        </>
+      )}
     </Card>
   );
 }

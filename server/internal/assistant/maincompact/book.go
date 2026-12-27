@@ -3,6 +3,7 @@ package maincompact
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,8 +34,15 @@ func (s StateSnapshot) LastTokens() int           { return s.lastTokens }
 func (s StateSnapshot) PeakTokens() int           { return s.peakTokens }
 func (s StateSnapshot) LastTokenChangeRev() int64 { return s.lastTokenChangeRev }
 
+// maxTrackedSessions bounds the per-session watermark map. The book notes the input and turn ends of every
+// conversation (autocompact.NoteInput reads nothing to tell which ones automatic compaction tracks), and the tracked
+// ones change over time, so the map must not grow without limit; evictIdleLocked chooses what goes. The book lives in
+// memory only and starts empty after a restart.
+const maxTrackedSessions = 128
+
 // Book tracks per-session watermarks, in-flight compaction state, cooldowns, and timing guards
-// for main-conversation automatic compaction. Its zero value is ready to use.
+// for automatic compaction of the main conversation and the direction lead conversations. Its
+// zero value is ready to use.
 type Book struct {
 	mu        sync.Mutex
 	bySession map[Ref]*state
@@ -64,6 +72,8 @@ type timeOutput struct {
 }
 
 type state struct {
+	epoch int64
+
 	// Transcript Item.Seq watermarks (strictly from session.items probes; never mixed with Session.Rev).
 	baselineSeq        int64
 	baselineKnown      bool
@@ -90,6 +100,8 @@ type state struct {
 	peakTokens               int
 	tokensValidSinceBaseline bool
 	seenCompactionAt         time.Time
+	auditSince               time.Time
+	auditPending             bool
 
 	sawWork              bool
 	pendingDelayedCheck  bool
@@ -98,6 +110,9 @@ type state struct {
 	lastInputAt          time.Time
 	inputPending         bool
 	sawWorkingSinceInput bool
+
+	// touched is when the entry was last used (stateLocked); eviction drops the least recently touched first.
+	touched time.Time
 
 	inFlight          bool
 	startedAt         time.Time
@@ -250,14 +265,57 @@ func (b *Book) stateLocked(ref Ref) *state {
 	if st == nil {
 		st = &state{}
 		b.bySession[ref] = st
+		b.evictIdleLocked(ref)
 	}
-	// Keep only the active main session entry so switching main chats leaves no unbounded map growth.
-	for k := range b.bySession {
-		if k != ref {
-			delete(b.bySession, k)
-		}
-	}
+	st.touched = b.clockLocked()
 	return st
+}
+
+// evictIdleLocked keeps the map at most maxTrackedSessions entries, never evicting keep (the entry being created). It
+// evicts first the entries no tracked-only path has observed (ObserveSessions and TryCompact run only for the
+// conversations automatic compaction tracks, and mark what they see observed), least recently touched first; then
+// observed entries, least recently touched first. An entry whose compaction is in flight goes only when every other
+// entry is in flight too, least recently touched first, so the map stays bounded.
+func (b *Book) evictIdleLocked(keep Ref) {
+	for len(b.bySession) > maxTrackedSessions {
+		// One pass keeps the least recently touched entry of each tier: 0 unobserved and not in flight, 1 observed and
+		// not in flight, 2 in flight.
+		var best [3]Ref
+		var at [3]time.Time
+		var found [3]bool
+		for ref, st := range b.bySession {
+			if ref == keep {
+				continue
+			}
+			tier := 2
+			if !st.inFlight {
+				tier = 1
+				if !st.observed {
+					tier = 0
+				}
+			}
+			if !found[tier] || touchedBefore(st.touched, ref, at[tier], best[tier]) {
+				best[tier], at[tier], found[tier] = ref, st.touched, true
+			}
+		}
+		tier := slices.Index(found[:], true)
+		if tier < 0 {
+			return
+		}
+		delete(b.bySession, best[tier])
+	}
+}
+
+// touchedBefore reports whether an entry touched at a with ref goes before one touched at bt with bref: the earlier
+// touch first, then by machine and session.
+func touchedBefore(a time.Time, ref Ref, bt time.Time, bref Ref) bool {
+	if !a.Equal(bt) {
+		return a.Before(bt)
+	}
+	if ref.machine != bref.machine {
+		return ref.machine < bref.machine
+	}
+	return ref.session < bref.session
 }
 
 // NoteInput records that new input was accepted for ref so a settled idle check
@@ -275,8 +333,8 @@ func (b *Book) NoteInput(ref Ref) {
 	b.mu.Unlock()
 }
 
-// NoteTurnEnded records that a main-conversation turn finished so settled and delayed-export
-// idle checks know when the turn ended.
+// NoteTurnEnded records that a conversation's turn finished (any conversation: autocompact notes them all) so settled
+// and delayed-export idle checks know when the turn ended.
 func (b *Book) NoteTurnEnded(ref Ref) {
 	b.mu.Lock()
 	st := b.stateLocked(ref)
@@ -385,6 +443,19 @@ func (b *Book) ObserveSessions(ref Ref, list []proto.Session) (compactionFinishe
 	return compactionFinished, scheduleDelayed
 }
 
+type segmentEpochKey struct{}
+
+// WithSegmentEpoch pins an idle check and its dispatch to the same conversation epoch.
+func WithSegmentEpoch(ctx context.Context, epoch int64) context.Context {
+	return context.WithValue(ctx, segmentEpochKey{}, epoch)
+}
+
+// SegmentEpoch reports the epoch pinned by an automatic check, absent for manual compaction.
+func SegmentEpoch(ctx context.Context) (int64, bool) {
+	epoch, ok := ctx.Value(segmentEpochKey{}).(int64)
+	return epoch, ok
+}
+
 // TryCompact evaluates whether ref exceeds compaction thresholds and, if idle and eligible, silently triggers
 // assistant.compact through host. It returns whether callers should hold preemptible relays while compaction runs
 // and whether the manager tracks that compaction in-flight.
@@ -397,9 +468,23 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		return false, false
 	}
 
+	epoch, _ := SegmentEpoch(ctx)
 	b.mu.Lock()
 	now := b.clockLocked()
 	st := b.stateLocked(ref)
+	if epoch < st.epoch {
+		b.mu.Unlock()
+		return false, false
+	}
+	if epoch > 1 && epoch > st.epoch {
+		// The logical root keeps its activity guards, but transcript sequences,
+		// token samples and compaction attempts belong to the physical segment.
+		st = &state{lastInputAt: st.lastInputAt, lastTurnEndAt: st.lastTurnEndAt,
+			inputPending: st.inputPending, sawWorkingSinceInput: st.sawWorkingSinceInput,
+			pendingDelayedCheck: st.pendingDelayedCheck, delayedScheduled: st.delayedScheduled, touched: st.touched}
+		b.bySession[ref] = st
+	}
+	st.epoch = epoch
 	b.observeLocked(st, sess, now)
 	if st.inFlight {
 		b.mu.Unlock()
@@ -417,7 +502,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 
 	b.mu.Lock()
 	now = b.clockLocked()
-	st = b.stateLocked(ref)
 	b.observeLocked(st, sess, now)
 	if st.inFlight {
 		b.mu.Unlock()
@@ -433,14 +517,13 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 	deltaOutput := max(int(sess.OutputTokensValue())-st.baselineOutputTokens, 0)
 	b.mu.Unlock()
 	if reason == "" && !needProbe && !tokensStale && sess.ContextTokens > 0 && int(sess.ContextTokens) < threshold {
-		host.Logf("assistant main %s: automatic idle compaction skipped (context %d/%d tokens below threshold %d; incremental output %d tokens; output fallback suppressed)", shortID(ref.session), sess.ContextTokens, sess.ContextWindow, threshold, deltaOutput)
+		host.Logf("assistant %s %s: automatic idle compaction skipped (context %d/%d tokens below threshold %d; incremental output %d tokens; output fallback suppressed)", policy.LogTag(), shortID(ref.session), sess.ContextTokens, sess.ContextWindow, threshold, deltaOutput)
 	}
 
 	if reason == "" && needProbe {
 		pageItems, probeErr := host.ProbeItems(ctx, ref, ItemsLimit)
 		b.mu.Lock()
 		now = b.clockLocked()
-		st = b.stateLocked(ref)
 		window := effectiveContextWindow(st, sess)
 		plausible := int(sess.ContextTokens) > 0 && PlausibleContext(int(sess.ContextTokens), window)
 		effectiveFloor := st.baselineSeq
@@ -544,7 +627,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		}
 		if sess.Compaction != nil && sess.Compaction.State == proto.CompactionRunning {
 			b.mu.Lock()
-			st = b.stateLocked(ref)
 			b.observeLocked(st, sess, b.clockLocked())
 			inFlight := st.inFlight
 			b.mu.Unlock()
@@ -557,7 +639,11 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 
 	b.mu.Lock()
 	now = b.clockLocked()
-	st = b.stateLocked(ref)
+	// A concurrent check can replace the state while a probe is in progress.
+	if b.bySession[ref] != st {
+		b.mu.Unlock()
+		return false, false
+	}
 	b.observeLocked(st, sess, now)
 	if st.inFlight {
 		b.mu.Unlock()
@@ -591,7 +677,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 
 	b.mu.Lock()
 	doneAt := b.clockLocked()
-	st = b.stateLocked(ref)
 	if err == nil {
 		// Stay inFlight until SessionsChanged reports CompactionDone/Failed (bounded by pendingTimeout),
 		// and enforce the minimum cooldown immediately so a fast completion cannot re-trigger at once.
@@ -600,7 +685,7 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		}
 		stillRunning := st.inFlight
 		b.mu.Unlock()
-		host.Logf("assistant main %s: automatic idle compaction started (%s)", shortID(ref.session), reason)
+		host.Logf("assistant %s %s: automatic idle compaction started (%s)", policy.LogTag(), shortID(ref.session), reason)
 		if !stillRunning {
 			return false, false
 		}
@@ -621,7 +706,7 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		st.cooldownUntil = doneAt.Add(b.failureCooldownPeriodLocked())
 	}
 	b.mu.Unlock()
-	host.Logf("assistant main %s: automatic idle compaction skipped: %v", shortID(ref.session), err)
+	host.Logf("assistant %s %s: automatic idle compaction skipped: %v", policy.LogTag(), shortID(ref.session), err)
 	if code == "compacting" {
 		return true, false
 	}
@@ -646,6 +731,7 @@ func (b *Book) observeLocked(st *state, row proto.Session, now time.Time) {
 		// does not treat historical cumulative output tokens as fresh post-compaction growth.
 		st.baselineOutputTokens = int(row.OutputTokensValue())
 	}
+	wasObserved, wasInFlightForAudit := st.observed, st.inFlight
 	st.observed = true
 	if row.Status == proto.StatusWorking {
 		st.sawWork = true
@@ -671,6 +757,9 @@ func (b *Book) observeLocked(st *state, row proto.Session, now time.Time) {
 				st.seenCompactionAt = c.StartedAt
 				st.inFlight = false
 				st.startedAt = time.Time{}
+				if wasObserved || wasInFlightForAudit {
+					st.auditSince, st.auditPending = c.StartedAt, true
+				}
 				b.resetCompactionBaselineLocked(st, row, now, true)
 			}
 		case proto.CompactionFailed:
@@ -692,6 +781,9 @@ func (b *Book) observeLocked(st *state, row proto.Session, now time.Time) {
 	if plausible {
 		if st.peakTokens > 0 && tokens < st.peakTokens/2 && row.Status != proto.StatusWorking {
 			// Context shrank by over half outside an active turn: native or manual compaction occurred.
+			if !st.lastTokenChangeAt.IsZero() && (row.Compaction == nil || row.Compaction.State != proto.CompactionFailed) {
+				st.auditPending, st.auditSince = true, st.lastTokenChangeAt
+			}
 			b.resetCompactionBaselineLocked(st, row, now, false)
 		} else if tokens > st.peakTokens {
 			st.peakTokens = tokens
@@ -893,4 +985,17 @@ func evaluateLoad(policy Policy, st *state, sess proto.Session) (reason string, 
 	deltaOutput := max(int(sess.OutputTokensValue())-st.baselineOutputTokens, 0)
 	needProbe = revChanged || deltaOutput >= FallbackOutputTokens
 	return "", needProbe, tokensStale
+}
+
+// TakeAudit consumes a successful completion independently of the in-flight
+// latch, which also clears on failures and timeouts.
+func (b *Book) TakeAudit(ref Ref) (time.Time, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.stateLocked(ref)
+	if !st.auditPending {
+		return time.Time{}, false
+	}
+	st.auditPending = false
+	return st.auditSince, true
 }

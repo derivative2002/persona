@@ -4,11 +4,33 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
+import type { AgentSession } from "../../lib/agents";
 import type { CollabGroupDetail } from "../../lib/collab";
+import { BUILTIN_MANAGER, chooseManager, managerHeaderFor, setRosterDefault, shownManager } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
+import { getState } from "../../lib/store";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
-import type { Session } from "../../lib/types";
+import type { Interaction, Session } from "../../lib/types";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { seatCandidates, seatMember } from "./CollabGroupModal";
-import { CollabThread, mentionsIn } from "./CollabThread";
+import { CollabThread, mentionsIn, turnApproval } from "./CollabThread";
+import { MESSAGES_WORKSPACE_TOOLBAR_REGION } from "./messages-workspace-placements";
+import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND, MESSAGES_COLLABORATION_RESULT_LINKS } from "./roundtable-placements";
+
+const placements = vi.hoisted(() => ({ value: undefined as PublicPlacements | undefined }));
+vi.mock("../../lib/ui-placements-client", async (original) => ({
+  ...(await original<typeof import("../../lib/ui-placements-client")>()),
+  usePublicUIPlacements: () => placements.value,
+}));
+
+/** The owner's Interface layout with these message actions turned on. */
+const turnedOn = (...ids: string[]) => {
+  const bucket = { scope: "global", region_id: MESSAGES_WORKSPACE_TOOLBAR_REGION,
+    entries: ids.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })) };
+  return { layout: { owner: { kind: "hub_public", hub_scope: "hub", manager_id: "m" }, revision: "1", baseline: [bucket], overrides: [] },
+    recommendation: { digest: "d", baseline: [bucket] } } as unknown as PublicPlacements;
+};
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -74,6 +96,7 @@ export function stubCollabFetch(detail: CollabGroupDetail) {
     const method = (init?.method ?? "GET").toUpperCase();
     calls.push({ method, url, body: init?.body ? String(init.body) : undefined });
     if (method === "GET" && url.includes("/collab/groups/grp_1")) return json(detail);
+    if (method === "POST" && url.endsWith("/runs/run_7/summary")) return json({ accepted: true }, 202);
     if (method === "POST" && url.includes("/runs/run_7/pause")) return json({ run: { ...detail.active_run, status: "paused" } });
     if (method === "POST") return json({ message: detail.messages[0], run: detail.active_run });
     return json({});
@@ -90,6 +113,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  placements.value = undefined;
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
@@ -115,7 +139,8 @@ describe("CollabThread", () => {
     expect(host.textContent).toContain("Stale output that arrived after the pause");
 
     // @ chips put the member's id in the composer; the send carries it as a mention.
-    const chip = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "@reviewer")!;
+    const chip = host.querySelector<HTMLButtonElement>('button[title="Reviewer · Claude"]')!;
+    expect(chip.textContent).toContain("@reviewer");
     await act(async () => chip.click());
     const textarea = host.querySelector("textarea")!;
     expect(textarea.value).toBe("@reviewer ");
@@ -139,6 +164,316 @@ describe("CollabThread", () => {
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/collab/groups/grp_1/runs/run_7/pause"))).toBe(true);
   });
 
+  it("counts the full roster and marks the current and queued members by id even with identical names", async () => {
+    const d = groupDetail();
+    for (let i = 3; i <= 32; i++) {
+      d.members.push({ ...d.members[1], participant_id: `member${i}`, display_name: "Editor" });
+    }
+    d.active_run!.pending_queue = ["member32", "implementer"];
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const roster = host.querySelector('[data-ui-placement="core/messages.collaboration-mentions"]')!;
+    const chips = [...roster.querySelectorAll("button")];
+    expect(chips).toHaveLength(32);
+    expect(host.textContent).toContain(`${t("messages.collab_seats")} (33)`);
+    expect(chips[0].textContent).toContain(t("messages.collab_run_queued"));
+    expect(chips[1].textContent).toContain(t("messages.collab_turn_now"));
+    expect(chips[2].textContent).not.toContain(t("messages.collab_run_queued"));
+    expect(chips[31].textContent).toContain(t("messages.collab_run_queued"));
+    await act(async () => chips[31].click());
+    expect(host.querySelector("textarea")?.value).toBe("@member32 ");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("matches the private permission card to the live turn and never to another run or session", () => {
+    const run = groupDetail().active_run!;
+    const permit = { ...run.active_turn!, group_id: run.group_id };
+    const ix: Interaction = { id: "approval", kind: "permission", tool_name: "collab_send", private: true,
+      machine_id: "", session_id: "", outward_write: true, decision_class: "in_person", tool_input: { permit } };
+    expect(turnApproval(run, [ix])).toBe(ix);
+    expect(turnApproval({ ...run, status: "paused" }, [ix])).toBeUndefined();
+    expect(turnApproval(run, [{ ...ix, outward_write: false }, { ...ix, decision_class: undefined }])).toBeUndefined();
+    expect(turnApproval(run, [{ ...ix, private: false }, { ...ix, session_id: "c1" }, { ...ix, delegating: true }])).toBeUndefined();
+    for (const change of [{ group_id: "other" }, { run_id: "old" }, { epoch: 1 }, { speaker_id: "owner" }, { turn_id: "turn_8" }]) {
+      expect(turnApproval(run, [{ ...ix, tool_input: { permit: { ...permit, ...change } } }])).toBeUndefined();
+    }
+  });
+
+  it("keeps the draft and the original message id if the receipt is lost", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("Disconnected")).mockResolvedValue({ message_id: "sent" });
+    stubCollabFetch(groupDetail());
+    await act(async () => root.render(<CollabThread provider={collabProvider(send)} conversationId="grp_1" />));
+    const chip = host.querySelector<HTMLButtonElement>('button[title="Reviewer · Claude"]')!;
+    await act(async () => chip.click());
+    const field = host.querySelector("textarea")!;
+    const submit = () => act(async () => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await submit();
+    expect(field.value).toBe("@reviewer ");
+    await submit();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toEqual(send.mock.calls[0][1]);
+    expect(field.value).toBe("");
+  });
+
+  it("shows a stopped turn after restart and starts only after topic confirmation", async () => {
+    const d = groupDetail();
+    d.members[1].role = "chair";
+    d.runs.push({ ...d.active_run!, status: "stopped", stop_reason: "dispatch_interrupted", active_turn: undefined });
+    d.active_run = undefined;
+    d.group.active_run_id = undefined;
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    expect(host.querySelector('[data-testid="collab-last-run"]')?.textContent).toContain(t("messages.collab_dispatch_interrupted"));
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent === t("messages.collab_roundtable"))!;
+    await act(async () => button.click());
+    const form = host.querySelector("form")!;
+    expect(form.querySelector("input")?.value).toBe("Ship 1.0");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    await act(async () => form.requestSubmit());
+    const sent = calls.filter((c) => c.method === "POST" && c.url.endsWith("/collab/groups/grp_1/roundtable"));
+    expect(sent.map((c) => JSON.parse(c.body!))).toEqual([{ topic: "Ship 1.0" }]);
+  });
+
+  it("requests a chair summary in the feedback window and waits for its own approved turn", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    run.policy = { mode: "roundtable", chair_id: "implementer" };
+    run.roundtable_phase = "feedback_window";
+    run.active_turn = undefined;
+    d.members[1].role = "chair";
+    stubCollabFetch(d);
+    const provider = collabProvider();
+    await act(async () => root.render(<CollabThread provider={provider} conversationId="grp_1" />));
+    const summary = () => [...host.querySelectorAll("button")].find((b) => b.textContent === t("messages.collab_summary"));
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    // The next detail read reports a live chair turn. Its permission card follows the same path as other turns.
+    run.active_turn = { run_id: run.id, epoch: run.epoch, turn_id: "turn_10", speaker_id: "implementer", round: 1 };
+    await act(async () => summary()!.click());
+    const posted = calls.filter((c) => c.method === "POST");
+    expect(posted).toHaveLength(1);
+    expect(posted[0].url).toContain("/collab/groups/grp_1/runs/run_7/summary");
+    expect(JSON.parse(posted[0].body!)).toEqual({});
+    expect(summary()).toBeUndefined();
+    expect(host.querySelector('[data-testid="collab-active-run"]')?.textContent).toContain("Implementer · Codex");
+    expect(provider.send).not.toHaveBeenCalled();
+  });
+
+  it("leaves another round to the owner and only asks the chair for a suggestion", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    run.policy = { mode: "roundtable", chair_id: "implementer", max_no_evidence_rounds: 3 };
+    run.roundtable_phase = "feedback_window";
+    run.active_turn = undefined;
+    d.members[1].role = "chair";
+    d.next_round = { available: true };
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const button = (key: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === t(key));
+    // Both actions start hidden: the page is as it was, with the summary alone.
+    expect(button("messages.collab_next_round")).toBeUndefined();
+    expect(button("messages.collab_advice")).toBeUndefined();
+    expect(host.textContent).toContain(t("messages.collab_summary_prompt"));
+    placements.value = turnedOn(MESSAGES_COLLABORATION_NEXT_ROUND, MESSAGES_COLLABORATION_CHAIR_ADVICE);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const posts = () => calls.filter((c) => c.method === "POST").map((c) => c.url.replace(/^.*\/collab/, ""));
+    await act(async () => button("messages.collab_advice")!.click());
+    expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice"]);
+    // The refusal comes from the server's limits, with the way forward; the summary stays possible.
+    d.next_round = { available: false, limit: "no_new_evidence" };
+    await act(async () => button("messages.collab_next_round")!.click());
+    expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice", "/groups/grp_1/runs/run_7/next-round"]);
+    expect(button("messages.collab_next_round")).toBeUndefined();
+    expect(button("messages.collab_advice")).toBeUndefined();
+    expect(host.textContent).toContain(t("messages.collab_round_no_evidence", { count: 3 }));
+    expect(t("messages.collab_round_no_evidence", { count: 3 })).toContain("3");
+    expect(button("messages.collab_summary")).toBeDefined();
+    d.next_round = { available: false, limit: "timeout_guardrail" };
+    await act(async () => button("messages.collab_summary")!.click());
+    expect(host.textContent).toContain(t("messages.collab_round_spent"));
+  });
+
+  it("links the result only on the owner's click, the chair's suggestions included", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    d.active_run = undefined;
+    run.status = "converged";
+    run.active_turn = undefined;
+    run.resolution = { summary: "Two weeks.", linked_todo_ids: ["todo_old"], proposed_todo_ids: ["todo_1"], proposed_card_ref: "ix_9" };
+    d.runs = [run];
+    stubCollabFetch(d);
+    const before = getState().todos;
+    Object.assign(getState(), { todos: [{ id: "todo_1", title: "Release cadence" }, { id: "todo_2", title: "Done one", done_at: "2026-12-01T00:00:00Z" }] });
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    expect(host.querySelector('[data-testid="collab-links"]')).toBeNull(); // starts hidden
+    placements.value = turnedOn(MESSAGES_COLLABORATION_RESULT_LINKS);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const links = host.querySelector('[data-testid="collab-links"]')!;
+    const select = links.querySelector("select")!;
+    const saved = () => calls.filter((c) => c.method === "PUT").map((c) => [c.url.replace(/^.*\/collab/, ""), JSON.parse(c.body!)]);
+    expect(links.textContent).toContain(t("messages.collab_links", { names: "todo_old" }));
+    expect([...select.options].map((o) => o.value)).toEqual(["", "todo:todo_1", "card:ix_9", "drop:todo_old"]);
+    expect(select.options[1].textContent).toBe(t("messages.collab_link_suggested", { name: "Release cadence" }));
+    expect(saved()).toEqual([]);
+    const pick = async (value: string) => act(async () => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const path = "/groups/grp_1/runs/run_7/links";
+    await pick("todo:todo_1");
+    await pick("drop:todo_old");
+    await pick("card:ix_9");
+    expect(saved()).toEqual([
+      [path, { todo_ids: ["todo_old", "todo_1"], decision_card_ref: "" }],
+      [path, { todo_ids: [], decision_card_ref: "" }],
+      [path, { todo_ids: ["todo_old"], decision_card_ref: "ix_9" }],
+    ]);
+    Object.assign(getState(), { todos: before });
+  });
+
+  it("offers only to-dos and open question cards of the manager the group's requests go to", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    d.active_run = undefined;
+    run.status = "converged";
+    run.active_turn = undefined;
+    run.resolution = { summary: "Two weeks.", proposed_todo_ids: ["todo_work", "todo_home"], proposed_card_ref: "ix_work" };
+    d.runs = [run];
+    stubCollabFetch(d);
+    const roster = (def: string) => ({ default: def, managers: [{ id: "assistant", name: "Home", online: true }, { id: "m-work", name: "Work", online: true }] });
+    let served = roster("assistant");
+    const collabFetch = globalThis.fetch; // the page reads the roster itself the first time it is shown
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input instanceof Request ? input.url : input).endsWith("/managers") ? json(served) : collabFetch(input, init)));
+    const before = { todos: getState().todos, interactions: getState().interactions };
+    const card = (id: string, question: string, more: Partial<Interaction> = {}) => ({ id, machine_id: "m1", session_id: "s1", kind: "question",
+      tool_name: "ask_user", questions: [{ question, options: [] }], expires_at: new Date(Date.now() + 3_600_000).toISOString(), ...more });
+    Object.assign(getState(), {
+      todos: [{ id: "todo_home", title: "Home", manager: "assistant" }, { id: "todo_old", title: "Unstamped" }, { id: "todo_work", title: "Work", manager: "m-work" }],
+      interactions: [
+        card("ix_ship", "Ship on **Friday**?"),
+        card("ix_name", "Which name?", { manager: "assistant", expires_at: "0001-01-01T00:00:00Z" }),
+        card("ix_long", "y".repeat(200)),
+        card("ix_work", "Work's own?", { manager: "m-work" }),
+        card("ix_copy", "Ship on **Friday**?", { mirror_of: "ix_ship" }),
+        card("ix_late", "Too late?", { expires_at: new Date(Date.now() - 1000).toISOString() }),
+      ],
+    });
+    placements.value = turnedOn(MESSAGES_COLLABORATION_RESULT_LINKS);
+    const show = () => act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const options = () => [...host.querySelectorAll<HTMLOptionElement>('[data-testid="collab-links"] option')].slice(1);
+    const home = ["todo:todo_home", "todo:todo_old", "card:ix_ship", "card:ix_name", "card:ix_long"];
+    try {
+      setRoster(served);
+      await show();
+      expect(options().map((o) => o.value)).toEqual(home);
+      // Two cards of the same Agent read apart by what they ask.
+      expect(options().slice(2).map((o) => o.textContent)).toEqual(
+        ["Ship on Friday?", "Which name?", `${"y".repeat(80)}…`].map((name) => t("messages.collab_link_question", { name })));
+      // Picking another assistant does not move the group's requests, so it does not move the choices either.
+      await act(async () => chooseManager("m-work"));
+      await show();
+      expect(shownManager()).toBe("m-work");
+      expect(managerHeaderFor("/collab/groups/grp_1")).toBeUndefined();
+      expect(options().map((o) => o.value)).toEqual(home);
+      // The requests follow the hub's default, and the choices with them.
+      served = roster("m-work");
+      await act(async () => setRoster(served));
+      expect(options().map((o) => o.value)).toEqual(["todo:todo_work", "card:ix_work", "todo:todo_old", "card:ix_ship", "card:ix_long"]);
+    } finally {
+      await act(async () => { chooseManager(null); resetRoster(); });
+      setRosterDefault(BUILTIN_MANAGER);
+      Object.assign(getState(), before);
+    }
+  });
+
+  it("shows no controls to a read-only viewer", async () => {
+    const provider = collabProvider();
+    stubCollabFetch(groupDetail());
+    await act(async () => root.render(<CollabThread provider={{ ...provider, capabilities: {
+      ...provider.capabilities, canSend: false, isReadOnly: true,
+    } }} conversationId="grp_1" />));
+    expect(host.textContent).toContain(t("messages.read_only_badge"));
+    expect(provider.markRead).not.toHaveBeenCalled();
+    expect(host.querySelector("textarea, form, [data-testid='collab-msg-msg_1'] button")).toBeNull();
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("shows the live topic instead of start instructions while waiting on the first answer", async () => {
+    const d = groupDetail();
+    d.messages = [];
+    d.active_run!.topic = "Review scope";
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    expect(host.textContent).toContain("Review scope");
+    expect(host.textContent).not.toContain(t("messages.collab_empty"));
+  });
+
+  it("cannot start a roundtable with only a chair and a relay-only speaker", async () => {
+    const d = groupDetail();
+    d.active_run = undefined;
+    d.group.active_run_id = undefined;
+    d.members[1].role = "chair";
+    d.members[2] = { ...d.members[2], kind: "personal_agent", binding: { endpoint_kind: "ensemble_relay", conversation_id: "assistant:x" } };
+    d.messages.push({ ...d.messages[0], id: "draft", kind: "relay_draft", sender_id: "reviewer", epoch: 1 });
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const start = [...host.querySelectorAll("button")].find((b) => b.textContent === t("messages.collab_roundtable"))!;
+    expect(start.disabled).toBe(true);
+    expect(host.querySelector('[data-testid="collab-msg-draft"] button')).toBeNull();
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it.each([
+    ["Verifier", "Verifier"],
+    ["  ", t("messages.kind_agent")],
+    ["Implementer · club:agents/review", t("messages.kind_agent")],
+  ])("labels the relay without exposing its address and sends only the approved summary (%s)", async (displayName, label) => {
+    const d = groupDetail();
+    const target = "club:agents/review";
+    d.active_run!.active_turn!.speaker_id = "verifier";
+    d.members.push({ ...d.members[2], participant_id: "verifier", kind: "personal_agent", display_name: displayName,
+      binding: { endpoint_kind: "ensemble_relay", conversation_id: target } });
+    d.messages.push({ ...d.messages[0], id: "draft", kind: "relay_draft", sender_id: "verifier", sender_kind: "personal_agent",
+      sender_name: displayName, text: "Do not forward automatically" });
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const row = host.querySelector('[data-testid="collab-msg-draft"]')!;
+    expect(row.querySelector("a")).toBeNull();
+    await act(async () => row.querySelector("button")!.click());
+    expect(row.querySelector("form p")?.textContent).toBe(t("messages.collab_relay_target", { target: label }));
+    expect(host.textContent).not.toContain(target);
+    const field = row.querySelector("textarea")!;
+    expect(field.placeholder).toBe(t("messages.collab_forward_placeholder", { name: label }));
+    expect(field.getAttribute("aria-label")).toBe(field.placeholder);
+    expect(field.value).toBe("");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "Approved summary");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row.querySelector("form")!.requestSubmit());
+    const sent = calls.filter((c) => c.method === "POST" && c.url.endsWith("/messages/draft/relay"));
+    expect(sent.map((c) => JSON.parse(c.body!))).toEqual([{ text: "Approved summary" }]);
+    expect(row.querySelector("form, textarea")).toBeNull();
+    expect(row.textContent).toContain(t("messages.collab_relay_prompt", { name: label }));
+    expect(host.textContent).not.toContain(target);
+    const stay = row.querySelector("button")!;
+    expect(stay.textContent).toBe(t("messages.collab_stay"));
+    const currentURL = location.href;
+    await act(async () => stay.click());
+    expect(row.querySelector("a")).toBeNull();
+    expect(location.href).toBe(currentURL);
+    expect(row.textContent).toContain(t("messages.collab_relay_sent"));
+    await act(async () => row.querySelector("button")!.click());
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    const link = row.querySelector("a")!;
+    expect(link.textContent).toBe(t("messages.collab_open_relay"));
+    expect(link.getAttribute("href")).toBe("/messages/agent/club%3Aagents%2Freview");
+    expect(calls.some((c) => c.url.includes("/agents/"))).toBe(false);
+  });
+
   it("only mentions members that answer, once each", () => {
     const d = groupDetail();
     expect(mentionsIn("@owner @reviewer and @reviewer, @nobody, me@reviewer", d.members))
@@ -152,6 +487,16 @@ describe("CollabGroupModal seats", () => {
   it("offers Persona chats first, then coding Agents, each once", () => {
     const list = seatCandidates([s("hub", "c1", "Plans")], { mac: [s("mac", "x1", "Codex"), s("hub", "c1", "Plans")] });
     expect(list.map((c) => [c.kind, c.session])).toEqual([["persona", "c1"], ["coding", "x1"]]);
+  });
+
+  it("offers eligible coding summaries and writable Ensemble conversations without asserting permissions", () => {
+    const agent = { id: "club:agents/check", provider: "muse", title: "Check", canSend: true } as AgentSession;
+    const list = seatCandidates([], { m1: [{ ...s("m1", "gone", "Old"), archived: true }] },
+      [agent, agent, { ...agent, id: "read-only", canSend: false }], [s("m1", "x2", "Worker")]);
+    expect(list.map((c) => c.key)).toEqual(["coding:m1/x2", "ensemble:club:agents/check"]);
+    expect(seatMember({ id: "verifier", role: "reviewer" }, list[1]).binding).toEqual({
+      endpoint_kind: "ensemble_relay", conversation_id: agent.id,
+    });
   });
 
   it("binds a coding seat over A2A by machine and session, a Persona seat by conversation", () => {

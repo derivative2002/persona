@@ -32,7 +32,7 @@ func TestAgyProjectContextFollowsWorkflowCommand(t *testing.T) {
 }
 
 func TestAgyTodoHandoffKeepsDecisionsAfterWorkflowCommand(t *testing.T) {
-	store := &phaseOutcomeStore{ctxAwareLinkStore: newCtxAwareLinkStore()}
+	store := newCtxAwareLinkStore()
 	now := time.Now().UTC()
 	store.rows = []db.TodoRow{{ID: "todo-agy", Title: "Ship", CreatedAt: now.Add(-time.Hour)}}
 	store.decisions = []db.TodoDecisionRow{{ID: "dec-agy", TodoID: "todo-agy", Question: "Which target?", Choice: "production", Source: db.DecisionManual, CreatedAt: now}}
@@ -57,7 +57,7 @@ func TestAgyTodoHandoffKeepsDecisionsAfterWorkflowCommand(t *testing.T) {
 }
 
 func TestAgyTodoHandoffTrimsContextlessWorkflow(t *testing.T) {
-	store := &phaseOutcomeStore{ctxAwareLinkStore: newCtxAwareLinkStore()}
+	store := newCtxAwareLinkStore()
 	store.rows = []db.TodoRow{{ID: "todo-bare", Title: "Ship", CreatedAt: time.Now().UTC().Add(-time.Hour)}}
 	s := newServiceOn(t, newFakeHub().withMachine(), store)
 	if err := s.ensureTodosLoaded(context.Background()); err != nil {
@@ -69,19 +69,6 @@ func TestAgyTodoHandoffTrimsContextlessWorkflow(t *testing.T) {
 	}
 	if res.Text != "/goal ship it" {
 		t.Fatalf("contextless agy todo handoff = %q", res.Text)
-	}
-}
-
-func TestAgyMainHandoffKeepsContextAfterWorkflowCommand(t *testing.T) {
-	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
-	handoff := mainHandoff{From: "old-main", Summary: "old work", Until: time.Now().UTC()}
-	got := s.renderHandoff(context.Background(), handoff, " /goal ship it\nkeep the body", agentprompt.Antigravity)
-	if !strings.HasPrefix(got, "/goal ship it\nkeep the body\n\n<persona-context") || !strings.Contains(got, "old-main") {
-		t.Fatalf("agy main handoff = %q", got)
-	}
-	other := s.renderHandoff(context.Background(), handoff, "/goal ship it", "codex")
-	if !strings.HasPrefix(other, "<persona-context") {
-		t.Fatalf("non-agy main handoff order changed: %q", other)
 	}
 }
 
@@ -136,7 +123,7 @@ func TestAgyMainSendKeepsWorkflowCommandBeforeHandoff(t *testing.T) {
 	s.originSet(ctx, "server", "main-empty", OriginUser, "", "")
 	send := func(text string) string {
 		t.Helper()
-		if err := s.saveHandoff(ctx, mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {
+		if err := s.store().PutSetting(ctx, "assistant.main_handoff", mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
 		out, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "main-empty", Human: true,

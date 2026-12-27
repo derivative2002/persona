@@ -1,9 +1,11 @@
 package transcript
 
 import (
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,11 +45,28 @@ func LastTurnEndForSession(row proto.Session, items []proto.Item) (key string, a
 	if key == "" {
 		key, at = replyTurnEnd(row, items)
 	}
-	if c := row.Compaction; c != nil && c.FinishedAt != nil && !c.StartedAt.IsZero() &&
-		!at.Before(c.StartedAt) && !at.After(*c.FinishedAt) {
+	if writtenWhileCompacting(row, at) {
 		return "", time.Time{}
 	}
 	return key, at
+}
+
+// WithoutCompactionEnds is items without the turn_duration records row's own compaction wrote: those inside its
+// interval, which LastTurnEndForSession leaves out too, and those since it started while it runs. A turn that ended
+// before the session was compacted keeps its end.
+func WithoutCompactionEnds(row proto.Session, items []proto.Item) []proto.Item {
+	if row.Compaction == nil {
+		return items
+	}
+	return slices.DeleteFunc(slices.Clone(items), func(it proto.Item) bool {
+		return it.Kind == "turn_duration" && (writtenWhileCompacting(row, it.TS) || row.Compaction.Running() && !it.TS.Before(row.Compaction.StartedAt))
+	})
+}
+
+// writtenWhileCompacting reports whether at falls inside row's finished compaction.
+func writtenWhileCompacting(row proto.Session, at time.Time) bool {
+	c := row.Compaction
+	return c != nil && c.FinishedAt != nil && !c.StartedAt.IsZero() && !at.Before(c.StartedAt) && !at.After(*c.FinishedAt)
 }
 
 func replyTurnEnd(row proto.Session, items []proto.Item) (key string, at time.Time) {
@@ -60,11 +79,14 @@ func replyTurnEnd(row proto.Session, items []proto.Item) (key string, at time.Ti
 		it := items[i]
 		switch {
 		case it.Kind == proto.KindText && it.Role == "assistant" && !it.Narration:
-			if it.ID == "" || it.TS.IsZero() || strings.TrimSpace(it.Text) == "" {
+			if it.ID == "" || it.TS.IsZero() || it.IsError || it.ModelRefusal != nil || it.CodexHeartbeatQuiet ||
+				assistantwire.CutOff(it.Text) || (it.FullSize == 0 && strings.TrimSpace(it.Text) == "") {
 				return "", time.Time{}
 			}
 			return "reply:" + it.ID, it.TS
-		case it.Kind == proto.KindNotice && it.Text != InterruptedNotice && !it.Wake && it.Task == nil && it.Injected == nil:
+		case it.Kind == proto.KindNotice && !it.IsError && it.ModelRefusal == nil &&
+			it.Text != InterruptedNotice && !strings.HasPrefix(it.Text, APIErrorPrefix) && !assistantwire.CutOff(it.Text) &&
+			!it.Wake && it.Task == nil && it.Injected == nil:
 			continue
 		default:
 			return "", time.Time{}

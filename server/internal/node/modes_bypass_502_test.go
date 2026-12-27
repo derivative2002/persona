@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 func httpStatusForRPC(err error) (int, string) {
@@ -30,7 +29,7 @@ func httpStatusForRPC(err error) (int, string) {
 // switches directly without restarting.
 func TestBypassDiscoversLiveProcessViaPaneProcessesAndSwitchesDirectly(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = &hookTurns{}
+	n.hooks = newHookTurns()
 	run := withProcesses(t)
 	run(4101, true)
 
@@ -80,7 +79,7 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndSwitchesDirectly(t *testin
 func TestBypassDiscoversLiveProcessViaPaneProcessesAndQueuesRestart(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = &hookTurns{}
+	n.hooks = newHookTurns()
 	run := withProcesses(t)
 	run(4102, true)
 
@@ -122,7 +121,7 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndQueuesRestart(t *testing.T
 // (HTTP 409 via apierr.Call), never an uncoded HTTP 502.
 func TestBypassUnknownProcessReturnsCoded409Not502(t *testing.T) {
 	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = &hookTurns{}
+	n.hooks = newHookTurns()
 	err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass})
 	if err == nil {
 		t.Fatal("expected refusal when Claude process is unknown")
@@ -154,100 +153,15 @@ func TestBypassNonRestartableKnownProcessReturnsCoded409WithoutShiftTab(t *testi
 	}
 }
 
-// Terminal mode refusals (open dialog, missing composer, disappeared pane, exhausted cycle) all return coded RPC
-// errors mapped to HTTP 409 rather than uncoded HTTP 502s.
-func TestTUISetModeRefusalsAreCodedNot502(t *testing.T) {
-	t.Run("dialog open", func(t *testing.T) {
-		n, f, _ := herdrNode(t)
-		seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-		f.setScreen("w1:p1", screenFixture(t, "claude-2.1.312-trust-162.txt"))
-		err := setModes(t, n, sidA, "plan", "")
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != screen.DialogOpen {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, screen.DialogOpen)
-		}
-	})
-
-	t.Run("missing composer", func(t *testing.T) {
-		n, f, _ := herdrNode(t)
-		seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-		f.setScreen("w1:p1", "user@host:~/repo$ \n")
-		err := setModes(t, n, sidA, "plan", "")
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != proto.CodeModesNoComposer {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesNoComposer)
-		}
-	})
-
-	t.Run("pane gone during read", func(t *testing.T) {
-		n, f, _ := herdrNode(t)
-		seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-		f.reply("pane.read", herdrFail{Code: "pane_not_found", Message: "pane w1:p1 not found"})
-		err := setModes(t, n, sidA, "plan", "")
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != proto.CodeModesNotRunning {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesNotRunning)
-		}
-	})
-
-	t.Run("bypass cycle exhausted", func(t *testing.T) {
-		n, f, _ := herdrNode(t)
-		seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-		cycleModes(t, f, "w1:p1", "default")
-		err := setModes(t, n, sidA, proto.ModeBypass, "")
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != proto.CodeModesBypassUnavailable {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesBypassUnavailable)
-		}
-	})
-
-	t.Run("non-bypass cycle exhausted", func(t *testing.T) {
-		n, f, _ := herdrNode(t)
-		seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-		// Screen stays stuck in default mode regardless of shift+tab.
-		f.setScreen("w1:p1", "────────────\n❯ \n────────────\n? for shortcuts\n")
-		err := setModes(t, n, sidA, "plan", "")
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != proto.CodeModesTUIFailed {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesTUIFailed)
-		}
-	})
-}
-
-// tuiMode recognizes footers with a trailing divider below the status bar, "← for agents" default hint, and
-// multi-line footers where an explicit non-default mode appears after "? for shortcuts".
-func TestTuiModeFooterVariants(t *testing.T) {
-	withTrailingRule := strings.Join([]string{
-		"────────────────────────",
-		"❯ ",
-		"────────────────────────",
-		"  ? for shortcuts · ← for agents",
-		"────────────────────────",
-		"  status line",
-	}, "\n")
-	if got := tuiMode(withTrailingRule); got != "default" {
-		t.Errorf("trailing rule footer = %q, want default", got)
-	}
-
-	explicitSecondLine := strings.Join([]string{
-		"────────────────────────",
-		"❯ ",
-		"────────────────────────",
-		"  ? for shortcuts",
-		"  ⏵⏵ accept edits on (shift+tab to cycle)",
-	}, "\n")
-	if got := tuiMode(explicitSecondLine); got != "acceptEdits" {
-		t.Errorf("explicit second line = %q, want acceptEdits", got)
-	}
-
-	agentsHint := strings.Join([]string{
-		"────────────────────────",
-		"❯ ",
-		"────────────────────────",
-		"  ← for agents",
-	}, "\n")
-	if got := tuiMode(agentsHint); got != "default" {
-		t.Errorf("agents hint footer = %q, want default", got)
+// Pane-gone during a herdr pane.read returns coded modes_not_running (HTTP 409) via modesPaneDriver.PaneGone.
+func TestTUISetModePaneGoneRefusalIsCodedNot502(t *testing.T) {
+	n, f, _ := herdrNode(t)
+	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
+	f.reply("pane.read", herdrFail{Code: "pane_not_found", Message: "pane w1:p1 not found"})
+	err := setModes(t, n, sidA, "plan", "")
+	status, code := httpStatusForRPC(err)
+	if status != http.StatusConflict || code != proto.CodeModesNotRunning {
+		t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesNotRunning)
 	}
 }
 

@@ -1,6 +1,7 @@
 package fleetstate_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -8,8 +9,71 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestRuntimeUnreadReminders(t *testing.T) {
+	at := time.Now()
+	s := proto.Session{SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: at,
+		Hierarchy: &proto.SessionHierarchy{RuntimeReadTurn: "turn", RuntimeMarkedUnread: true}}
+	seen := at.Add(time.Minute)
+	check := func(want string) {
+		t.Helper()
+		if got := fleetstate.AgentState(s, seen); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+	check(proto.StateUnread)
+	s.PendingInteractions = 1
+	check(proto.StateNeedsYou)
+	s.PendingInteractions = 0
+	s.Archived = true
+	check(proto.StateIdle)
+	s.Archived = false
+	s.Status = proto.StatusWorking
+	check(proto.StateWorking)
+	s.Status = proto.StatusDone
+	s.SetQuietEnd(true, time.Time{}) // the turn had nothing to say: there is no result to be reminded of
+	check(proto.StateIdle)
+	s.Hierarchy = nil
+	check(proto.StateIdle)
+}
+
+// What an agent said was read in the runtime's own app, which Persona's receipts do not know. A turn after it that ended
+// with nothing to say has a turn reference nobody has read, and does not bring that answer back as unread.
+func TestQuietEndAfterAReadInTheRuntime(t *testing.T) {
+	said := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	for name, c := range map[string]struct {
+		readAt, seen time.Time
+		want         string
+	}{
+		"read there":                   {said.Add(time.Minute), time.Time{}, proto.StateIdle},
+		"read there before it was":     {said.Add(-time.Minute), time.Time{}, proto.StateUnread},
+		"read in Persona":              {time.Time{}, said.Add(time.Minute), proto.StateIdle},
+		"read nowhere":                 {time.Time{}, time.Time{}, proto.StateUnread},
+		"both looked before it was":    {said.Add(-time.Minute), said.Add(-time.Hour), proto.StateUnread},
+		"read there as it was written": {said, time.Time{}, proto.StateIdle},
+	} {
+		s := proto.Session{SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: said.Add(time.Hour),
+			Hierarchy: &proto.SessionHierarchy{RuntimeReadTurn: "next", RuntimeReadAt: c.readAt}}
+		s.SetQuietEnd(true, said)
+		if got := fleetstate.AgentState(s, c.seen); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
+		s.SetQuietEnd(false, time.Time{})
+		if got := fleetstate.AgentState(s, c.seen); got != proto.StateUnread {
+			t.Errorf("%s, the turn said something: %s, want it unread", name, got)
+		}
+	}
+}
+
 func TestAgentState(t *testing.T) {
 	now := time.Now()
+	quiet := func(said time.Duration) proto.Session { // its last turn ended now with nothing to say; 0: nothing known from before
+		s := proto.Session{Status: proto.StatusDone, UpdatedAt: now}
+		s.SetQuietEnd(true, now.Add(said))
+		if said == 0 {
+			s.SetQuietEnd(true, time.Time{})
+		}
+		return s
+	}
 	cases := []struct {
 		s    proto.Session
 		seen time.Time
@@ -22,9 +86,22 @@ func TestAgentState(t *testing.T) {
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, now.Add(-time.Minute), proto.StateUnread},
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, now.Add(time.Second), proto.StateIdle},
 		{proto.Session{Status: proto.StatusDone, Archived: true, UpdatedAt: now}, time.Time{}, proto.StateIdle},
+		{quiet(0), time.Time{}, proto.StateIdle},
+		{quiet(-time.Hour), time.Time{}, proto.StateUnread},
+		{quiet(-time.Hour), now.Add(-2 * time.Hour), proto.StateUnread},
+		{quiet(-time.Hour), now.Add(-time.Hour), proto.StateIdle}, // what stands was read, though the turn ended since
 		{proto.Session{Status: proto.StatusIdle, UpdatedAt: now}, time.Time{}, proto.StateIdle},
 		{proto.Session{Status: proto.StatusOffline}, time.Time{}, proto.StateOffline},
 		{proto.Session{Status: proto.StatusUnknown}, time.Time{}, proto.StateUnknown},
+		{proto.Session{Status: proto.StatusInterrupted}, time.Time{}, proto.StateUnknown},
+		{proto.Session{Status: proto.StatusInterrupted, State: proto.StateOffline}, time.Time{}, proto.StateOffline},
+		{proto.Session{Status: proto.StatusInterrupted, State: proto.StateNeedsYou}, time.Time{}, proto.StateNeedsYou},
+		{proto.Session{Status: proto.StatusInterrupted, State: proto.StateWorking}, time.Time{}, proto.StateWorking},
+		{proto.Session{Status: proto.StatusInterrupted, State: proto.StateUnknown}, time.Time{}, proto.StateUnknown},
+		{proto.Session{Status: proto.StatusInterrupted, State: "future"}, time.Time{}, proto.StateUnknown},
+		{proto.Session{Status: proto.StatusInterrupted, PendingInteractions: 1}, time.Time{}, proto.StateNeedsYou},
+		{proto.Session{Status: proto.StatusInterrupted, Subagents: []proto.Subagent{{Running: true}}}, time.Time{}, proto.StateWorking},
+		{proto.Session{Status: proto.StatusInterrupted, Starting: true}, time.Time{}, proto.StateWorking},
 	}
 	for i, c := range cases {
 		if got := fleetstate.AgentState(c.s, c.seen); got != c.want {
@@ -36,6 +113,25 @@ func TestAgentState(t *testing.T) {
 // A turn that ended with background commands or subagents still running is working (#2228), including for assistant
 // conversations so they do not appear plainly idle while background work runs; needs-you and offline keep their state,
 // and a subagent that finished is no background work.
+func TestBackgroundDaemons(t *testing.T) {
+	s := proto.Session{Background: []proto.BackgroundTask{{Kind: "monitor", Daemon: true}, {Kind: "shell", Daemon: true}}}
+	for _, host := range []string{proto.StateIdle, proto.StateUnread} {
+		if state, bg := fleetstate.StateWithBackground(host, s); state != host || bg {
+			t.Fatalf("daemon changed %s to %s (background %v)", host, state, bg)
+		}
+	}
+	s.Background = append(s.Background, proto.BackgroundTask{Kind: "shell"})
+	s.State, s.BackgroundWorking = fleetstate.StateWithBackground(proto.StateIdle, s)
+	s.BackgroundWaiting = true
+	if s.State != proto.StateWorking || !fleetstate.BackgroundWaiting(s) {
+		t.Fatal("daemon hid a waiting command")
+	}
+	s.BackgroundWaiting, s.BackgroundStalledSince = false, 1
+	if state, bg := fleetstate.StateWithBackground(proto.StateUnread, s); state != proto.StateUnread || bg {
+		t.Fatal("daemon kept a stalled command working")
+	}
+}
+
 func TestBackgroundState(t *testing.T) {
 	shell := []proto.BackgroundTask{{ID: "b1", Kind: "shell"}}
 	running := []proto.Subagent{{ID: "a1", Running: true}}
@@ -107,5 +203,95 @@ func TestBackgroundWaiting(t *testing.T) {
 		if got := fleetstate.BackgroundWaiting(s); got && s.State != proto.StateWorking {
 			t.Errorf("%s: waiting in the background is a working state for older apps, got %s", c.name, s.State)
 		}
+	}
+}
+
+// An OpenCode session whose foreground turn ended (done or idle) while background shell jobs remain running projects
+// to working with background_working=true, and settles back once those shells move to background_ended (#32087).
+func TestOpencodeBackgroundShellProjection(t *testing.T) {
+	now := time.Now().UTC()
+	endedAt := now.Add(-time.Minute)
+	running := []proto.BackgroundTask{{
+		ID:          "sh_run_1",
+		Kind:        proto.BackgroundTaskKindShell,
+		Description: "Run integration tests",
+		Command:     "npm test",
+		StartedAt:   now.Add(-5 * time.Minute),
+	}}
+	for _, tc := range []struct {
+		name      string
+		status    string
+		wantIdle  string
+		withShell bool
+	}{
+		{"done turn with running shell", proto.StatusDone, proto.StateUnread, true},
+		{"idle turn with running shell", proto.StatusIdle, proto.StateIdle, true},
+		{"done turn after shell ended", proto.StatusDone, proto.StateUnread, false},
+		{"idle turn after shell ended", proto.StatusIdle, proto.StateIdle, false},
+	} {
+		sess := proto.Session{
+			Agent:     "opencode",
+			SessionID: "ses_oc_bg",
+			Status:    tc.status,
+			UpdatedAt: now,
+		}
+		if tc.withShell {
+			sess.Background = running
+		} else {
+			sess.SetBackgroundEnded([]proto.BackgroundTask{{
+				ID:        "sh_run_1",
+				Kind:      proto.BackgroundTaskKindShell,
+				Status:    proto.BackgroundTaskStatusCompleted,
+				StartedAt: now.Add(-5 * time.Minute),
+				EndedAt:   &endedAt,
+			}})
+		}
+		hostState := fleetstate.AgentState(sess, time.Time{})
+		state, bgWorking := fleetstate.StateWithBackground(hostState, sess)
+		if tc.withShell {
+			if state != proto.StateWorking || !bgWorking {
+				t.Errorf("%s: got state=%q background_working=%v, want working/true", tc.name, state, bgWorking)
+			}
+		} else {
+			if state != tc.wantIdle || bgWorking {
+				t.Errorf("%s: got state=%q background_working=%v, want %s/false", tc.name, state, bgWorking, tc.wantIdle)
+			}
+		}
+	}
+}
+
+func TestInterruptedProjectionCannotClearUnknownSwitchEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		source  string
+		blocked bool
+	}{
+		{"", true}, {proto.StateOffline, false}, {proto.StateUnknown, true}, {"future", true}, {proto.StateNeedsYou, true}, {proto.StateWorking, true},
+	} {
+		s := proto.Session{SessionID: "example", Status: proto.StatusInterrupted, State: tc.source}
+		s.State = fleetstate.AgentState(s, time.Time{})
+		if proto.BlocksPlannedSwitch(s) != tc.blocked {
+			t.Errorf("source=%q projected=%q expected blocked=%v", tc.source, s.State, tc.blocked)
+		}
+	}
+}
+
+// Older clients have no Session.view. Only the original interrupted/unknown
+// pair preserves their restart action on a row with no host-supplied state.
+func TestInterruptedWirePreservesLegacyRestart(t *testing.T) {
+	s := proto.Session{SessionID: "s", Status: proto.StatusInterrupted}
+	s.State = fleetstate.AgentState(s, time.Time{})
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy struct{ Status, State string }
+	if err := json.Unmarshal(b, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Status != "interrupted" || legacy.State != "unknown" {
+		t.Fatalf("legacy restart fields changed: %+v", legacy)
+	}
+	if !proto.BlocksPlannedSwitch(s) {
+		t.Fatal("a legacy unknown must not authorize maintenance")
 	}
 }

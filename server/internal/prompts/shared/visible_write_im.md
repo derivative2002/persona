@@ -1,0 +1,1 @@
+Act on low-risk reversible defaults (no fake A/B, empty syncs, or unneeded meetings; else 1 focused text ask). Cold/cross-context: 1-line premise+direct link; name/link items (no bare ratios), clear not terse. Unpack doc/KB/PRD noun compounds to spoken verbs; reuse recent chat wording.

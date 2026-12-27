@@ -11,6 +11,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { useScope } from "../lib/current-assistant";
+import { currentCountsHub } from "../lib/counts-view";
 import { todoID } from "../lib/ids-wire";
 import { MANAGER_HEADER, resetManagerChoice } from "../lib/manager-choice";
 import { resetRoster, setRoster } from "../lib/managers";
@@ -21,8 +22,8 @@ import { useTodoRead } from "../lib/todo-owner-needs";
 import type { Todo } from "../lib/todos";
 import type { AssistantInfo, Session } from "../lib/types";
 import { initI18n, t } from "../i18n";
-import { NavGrid, Sidebar, SidebarRail, useNavPages, type NavPage } from "./Sidebar";
-import { PagesTally } from "./SidebarRail";
+import { NavGrid, Sidebar, SidebarRail, useNavPages, type NavPage } from "./shell/navigation/Sidebar";
+import { PagesTally } from "./shell/navigation/SidebarRail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -76,6 +77,24 @@ function FoldedTally() {
 }
 
 describe("the sidebar's To-dos badge (#11085)", () => {
+  it.each([2, 0])("uses %i current alerts even on a partial page of five requests", async (n) => {
+    seed([todos[3]]);
+    const roster = { default: "assistant", managers: [{ id: "assistant", name: "Assistant", online: true, counts_view: true, tasks_contracts_v1: true }] };
+    setRoster(roster);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).endsWith("/api/v1/managers") ? roster : {})));
+    Object.assign(getState(), {
+      features: ["counts_view", "tasks_contracts_v1"],
+      countsViews: { [currentCountsHub()]: { assistant: { counts: { todos_needs_you: { n } } } } },
+      todoBoard: { counts: { needs_you: 5 }, status_groups: [], direction_groups: [], sidebar_tree: [] },
+    });
+    function Badge() {
+      return <output>{useNavPages().all.find((page) => page.k === "tasks")?.badge}</output>;
+    }
+    act(() => root.render(<Badge />));
+    await flush();
+    expect(host.querySelector("output")?.textContent).toBe(n ? String(n) : "");
+  });
+
   it("retains the badge in the full catalog while the entry is omitted and restores it without a reload", async () => {
     seed(todos);
     Object.assign(getState(), { conn: "online", features: ["navigation_sidebar_visibility_v1"] });
@@ -148,7 +167,7 @@ describe("the sidebar's To-dos badge (#11085)", () => {
       { id: "assistant", name: "Built-in", online: true, builtin: true, hidden: true },
     ] });
     Object.assign(getState(), {
-      assistant: { manager: "work", machine_id: "computer", conversations: [], todos_v2: true } satisfies AssistantInfo,
+      assistant: { manager: "work", machine_id: "computer", conversations: [] } satisfies AssistantInfo,
     });
     await refreshTodos();
     expect(getState().boardsByManager).toBeUndefined();

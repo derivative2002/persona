@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -18,10 +20,10 @@ import (
 func TestBackgroundTasksChangedNotifiesSessionsSoon(t *testing.T) {
 	n, wire, _ := dedupeNode(t)
 	const id = "aaaaaaaa-0000-0000-0000-000000000021"
-	n.procs[id] = &assistantProc{id: id, agent: "claude", launcher: "claude"}
+	n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", launcher: "claude"})
 	before := len(wire.changed())
 	event := `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_agent","description":"scan documents"}]}`
-	n.readAssistant(n.procs[id], strings.NewReader(event+"\n"))
+	n.readAssistant(n.processes.Session(id), strings.NewReader(event+"\n"))
 	waitFor(t, "sessions.changed after background_tasks_changed", func() bool {
 		return len(wire.changed()) > before
 	})
@@ -48,10 +50,10 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	writeSubagent(t, dir, "a1", `{"agentType":"general-purpose","description":"scan documents","requestShape":"background","finished":false}`, time.Minute)
 	n.paths[id] = path
 	p := &assistantProc{id: id, agent: "claude", launcher: "claude", cwd: cwd, lastActive: time.Now()}
-	if _, _, err := p.recordBackgroundTasksChanged(json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
+	if _, _, err := p.recordBackgroundTasksChanged(n, json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
 		t.Fatal(err)
 	}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 
 	rows := n.assistantSessions()
 	row := -1
@@ -82,79 +84,17 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	}
 }
 
-func TestSpaceSystemDenyRules(t *testing.T) {
+func TestSpaceSystemDenyRulesInClaudeLaunchFlags(t *testing.T) {
 	n, home := testNode(t)
 	cwd := filepath.Join(home, ".persona", "tracks", "example-space")
 	if err := os.MkdirAll(filepath.Join(cwd, "trips"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rules := spaceSystemDenyRules(filepath.Join(cwd, "trips"))
-	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-		want := "Edit(/" + filepath.ToSlash(filepath.Join(cwd, name)) + ")"
-		if !slices.Contains(rules, want) {
-			t.Errorf("missing %s in %q", want, rules)
-		}
-	}
 	wantSpace := "Edit(/" + filepath.ToSlash(filepath.Join(cwd, ".space")) + "/**)"
-	if !slices.Contains(rules, wantSpace) {
-		t.Errorf("missing %s in %q", wantSpace, rules)
-	}
-	for _, rule := range rules {
-		if filepath.ToSlash(rule) != rule {
-			t.Errorf("rule is not slash-normalized: %q", rule)
-		}
-		if strings.Contains(rule, "/trips") {
-			t.Fatalf("ordinary user directories were denied: %q", rules)
-		}
-	}
-	if got := spaceSystemDenyRules(filepath.Join(home, ".persona", "assistant")); len(got) != 0 {
-		t.Fatalf("main assistant directory got Space rules: %q", got)
-	}
 
 	flags := n.claudeAssistantMCPAndTools("sess-space-guard", cwd, true)
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 || !slices.Contains(flags[i+1:], wantSpace) {
 		t.Fatalf("launch flags miss the .space deny rule: %q", flags)
-	}
-}
-
-func TestSpaceGuardStopsAtMainAndFollowsSymlink(t *testing.T) {
-	_, home := testNode(t)
-	if err := os.MkdirAll(filepath.Join(home, ".space"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "SPACE.md"), []byte("unrelated ancestor marker\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	mainDir := filepath.Join(home, ".persona", "assistant")
-	if err := os.MkdirAll(mainDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if rules := spaceSystemDenyRules(mainDir); len(rules) != 0 {
-		t.Fatalf("main assistant climbed into an ancestor .space: %q", rules)
-	}
-
-	real := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(real, ".space"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(real, "SPACE.md"), []byte("# Custom space\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(t.TempDir(), "space-link")
-	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := filepath.EvalSymlinks(real)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantLink := "Edit(/" + filepath.ToSlash(filepath.Join(filepath.Clean(link), ".space")) + "/**)"
-	wantResolved := "Edit(/" + filepath.ToSlash(filepath.Join(resolved, ".space")) + "/**)"
-	rules := spaceSystemDenyRules(link)
-	for _, want := range []string{wantLink, wantResolved} {
-		if !slices.Contains(rules, want) {
-			t.Fatalf("symlinked Space rules %q miss %s", rules, want)
-		}
 	}
 }

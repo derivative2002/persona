@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/rpc"
 	screenstate "github.com/nwverse/persona/server/internal/screen"
 )
@@ -20,8 +22,9 @@ const (
 
 // editQueue takes the queued input back out of claude (the TUI's "press up to edit queued messages" pulls every
 // queued message into the input box), clears the input, and re-queues the ones listed in keep, in order.
+// Nothing is pressed when the queue is no longer expected, what the app shows (nil when it does not say).
 // It returns the messages that were queued so the phone can put the edited one in its composer.
-func (n *Node) editQueue(ctx context.Context, id string, keep []int) ([]string, error) {
+func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []string) ([]string, error) {
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
 		return nil, n.paneless(id, "queue_edit_unsupported", "its queue is on its own screen, in no pane Persona can type in", err)
@@ -43,6 +46,10 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int) ([]string, 
 	queue := n.metaNow(p, st).queue
 	if len(queue) == 0 {
 		return nil, fmt.Errorf("nothing is queued")
+	}
+	if nodeassistant.QueueChanged(expected, queue) {
+		n.notifySessionsSoon()
+		return queue, nodeassistant.QueueChangedRefusal()
 	}
 	reconcile := false
 	defer func() {
@@ -92,24 +99,10 @@ func (n *Node) watchQueueSettle(p string, beforeSize int64, beforeMod time.Time)
 		defer n.firstWait.Done()
 		ctx, cancel := context.WithTimeout(parent, queueSettleWait)
 		defer cancel()
-		tick := time.NewTicker(queueSettlePoll)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				st, err := os.Stat(p)
-				if err != nil {
-					continue
-				}
-				if st.Size() != beforeSize || !st.ModTime().Equal(beforeMod) {
-					beforeSize, beforeMod = st.Size(), st.ModTime()
-					n.forgetMeta(p)
-					n.notifySessionsSoon()
-				}
-			}
-		}
+		nodekit.FollowFile(ctx, p, beforeSize, beforeMod, queueSettlePoll, func() {
+			n.forgetMeta(p)
+			n.notifySessionsSoon()
+		})
 	}()
 }
 
@@ -121,13 +114,6 @@ func (n *Node) paneless(id, code, why string, err error) error {
 		return refusal(code, why, nil)
 	}
 	return err
-}
-
-// offersSendNow: the screen shows a queued message with a send-now Persona knows how to press (sendNowOffer,
-// sendnow_hint.go).
-func offersSendNow(screen string) bool {
-	_, keys := sendNowOffer(screen)
-	return keys != nil
 }
 
 // sendNowWait is how long the node looks for the send-now hint to go once the key is pressed.
@@ -169,7 +155,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 	}
 	// A fullscreen Claude Code scrolled up shows older lines, with the queued message and its hint off screen (#4537):
 	// back to the end with its own scroll key, which sends nothing, and the hint is read there.
-	if jump, ok := scrolledUp(screen); ok && n.sendKeys(ctx, pane, jump...) == nil {
+	if jump, ok := nodekit.ScrolledUp(screen); ok && n.sendKeys(ctx, pane, jump...) == nil {
 		for deadline := time.Now().Add(sendNowScrollWait); time.Now().Before(deadline); {
 			select {
 			case <-ctx.Done():
@@ -178,7 +164,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 			}
 			if s, err := n.readPane(ctx, pane, "visible", 80); err == nil {
 				screen = s
-				if _, still := scrolledUp(s); !still {
+				if _, still := nodekit.ScrolledUp(s); !still {
 					break
 				}
 			}
@@ -222,7 +208,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 			return refusal("send_now_other_inputs", "Other inputs are queued; they must not be sent by this message.", nil)
 		}
 	}
-	hint, keys := sendNowOffer(screen)
+	hint, keys := nodekit.SendNowOffer(screen)
 	if expected != "" && keys != nil {
 		switch strings.Join(keys, " ") {
 		case "ctrl+enter", "ctrl+x ctrl+s":
@@ -256,7 +242,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 		}
 		s, readErr := n.readPane(ctx, pane, "visible", 80)
 		absorbed := expected != "" && claudeQueuedMessageAbsorbed(p, beforeSize, expected)
-		if absorbed || (expected == "" && readErr == nil && !offersSendNow(s)) {
+		if absorbed || (expected == "" && readErr == nil && !nodekit.OffersSendNow(s)) {
 			if hasAgent && a.Agent == agyAgent {
 				n.clearAgyQueue(id, pane)
 			}

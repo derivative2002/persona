@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"cmp"
 	"net/url"
 	"slices"
 	"strings"
@@ -67,6 +68,8 @@ type Launcher struct {
 	PromptOptional bool `json:"prompt_optional,omitempty"`
 	// ReadonlyUnsupported reports a Codex launcher whose arguments conflict with a read-only start.
 	ReadonlyUnsupported bool `json:"readonly_unsupported,omitempty"`
+	// EnforceReadonly reports that starting this local runtime launcher with readonly runs inside an enforced sandbox + runtime gate.
+	EnforceReadonly bool `json:"enforce_readonly,omitempty"`
 	// RunHere: a Codex launcher this node starts in a shell pane the user picked (Run Agent Here) and never closes or
 	// queues that pane for cleanup when the start fails (#5504; docs/integrations/terminal.md, section 21). Older
 	// nodes leave it out: Run Agent Here offers them Claude Code only.
@@ -103,10 +106,11 @@ type Launcher struct {
 	// BuiltinCompanion: this runtime launcher is backed by the node's own built-in Antigravity companion (wrapping the
 	// local `agy` CLI), not an external runtime. Set only by the node when the verified built-in companion registers.
 	BuiltinCompanion bool `json:"builtin_companion,omitempty"`
-	// ModelRun: an API purpose's model.run may run on this runtime launcher: the node answers it with its own local
-	// CLI (docs/assistant/model-config.md "Running API purposes on a launcher"). Set only by the node, for the built-in
-	// Antigravity companion's launcher and for an external Antigravity companion's that is the node's own local agy
-	// sign-in (#28936). Older nodes leave it out: BuiltinCompanion alone then says it.
+	// ModelRun: an API purpose's model.run may run on this runtime launcher. Set only by the node: for the built-in
+	// Antigravity companion's launcher, for an external Antigravity companion on the node's own local agy sign-in
+	// (#28936), or for a connected dynamic driver whose live descriptor declares model invocation and model-run
+	// behavior and whose ModelInvoker is registered at the same adapter key. Older nodes leave it out:
+	// BuiltinCompanion alone then says it.
 	ModelRun bool `json:"model_run,omitempty"`
 	// RemoteAgent: an Antigravity CLI launcher whose conversations run on remote agents (`agy --remote-agent`): the
 	// node's built-in agy-remote-cli row, or a wrapper or alias that passes the flag (docs/integrations/launchers.md
@@ -121,6 +125,11 @@ type Launcher struct {
 	// (stripped built-in tools, isolated owner setup, strict MCP allowlist, and deterministic teardown) for guest
 	// conversations such as meeting.room (#20011). Set only by the node when attestation requirements hold.
 	GuestIsolation bool `json:"guest_isolation,omitempty"`
+	// Driver is the optional driver capability descriptor for this launcher's family (brand, aliases, modes,
+	// efforts, affordances and takeover). It is an additive, read-only hint: an older node omits it and an older
+	// client ignores it; a newer client falls back to its built-in brand table and generic rendering for an
+	// unknown family. It grants no execution authority.
+	Driver *DriverDescriptorWire `json:"driver,omitempty"`
 }
 
 // LauncherShellKind is what defines a launcher in the login shell's startup files.
@@ -302,6 +311,8 @@ type ModelPrice struct {
 
 // AgentModel is one model of the list: Claude Code's initialize, Codex's model/list.
 type AgentModel struct {
+	// OwnedBy is the upstream's reported model owner for display only.
+	OwnedBy       string `json:"owned_by,omitempty"`
 	ID            string `json:"id"` // what --model takes (Claude's aliases too: opus, sonnet…)
 	Name          string `json:"name"`
 	Description   string `json:"description,omitempty"`
@@ -324,8 +335,9 @@ type AgentModel struct {
 	ServiceTiers []ServiceTier `json:"service_tiers,omitempty"`
 	// Custom: an id the user typed that the agent's own list does not have, remembered on the hub for this machine
 	// and launcher after it ran (#1644, assistant/models/models_custom.go); listed after the agent's own, most recent first.
-	// Its efforts are not known, so none are given.
-	Custom bool `json:"custom,omitempty"`
+	// Known typed IDs can carry catalog levels. NoEffort distinguishes a known empty set from an unknown ID.
+	Custom   bool `json:"custom,omitempty"`
+	NoEffort bool `json:"no_effort,omitempty"`
 	// Price is the built-in catalog's exact-entry reference price; nil when unknown or inherited from another model.
 	Price *ModelPrice `json:"price,omitempty"`
 	// Aliases: the other spellings the manager folded into this row because they run the same model with the same
@@ -351,14 +363,24 @@ type LauncherEnv struct {
 
 // ManagedLauncher is a launcher kept by the hub (Settings › Models): what `personad launch <name>` sets before it runs claude.
 // The key only goes to nodes (in memory), never to the app.
+const KindFallback = "fallback"
+
+// FallbackTarget names one ordered target in a composite fallback provider (kind: "fallback").
+type FallbackTarget struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
+}
+
 type ManagedLauncher struct {
-	Kind       string `json:"kind,omitempty"`  // launcher (default) or api
-	Agent      string `json:"agent,omitempty"` // claude (default), codex, or agy
-	API        string `json:"api,omitempty"`   // messages, responses, or chat for direct API providers
-	Name       string `json:"name"`
-	BaseURL    string `json:"base_url"`
-	Model      string `json:"model"`
-	SmallModel string `json:"small_model,omitempty"`
+	Kind       string           `json:"kind,omitempty"`  // launcher (default), api, or fallback
+	Agent      string           `json:"agent,omitempty"` // claude (default), codex, or agy
+	API        string           `json:"api,omitempty"`   // messages, responses, or chat for direct API providers
+	Name       string           `json:"name"`
+	Fallbacks  []FallbackTarget `json:"fallbacks,omitempty"` // ordered degradation targets for kind: "fallback"
+	BaseURL    string           `json:"base_url"`
+	Model      string           `json:"model"`
+	SmallModel string           `json:"small_model,omitempty"`
 	// SubagentModel is CLAUDE_CODE_SUBAGENT_MODEL; "" keeps the model (the old behaviour).
 	SubagentModel string `json:"subagent_model,omitempty"`
 	// CustomModel is the gateway's /model extra entry (ANTHROPIC_CUSTOM_MODEL_OPTION) and how it reads.
@@ -437,6 +459,14 @@ type ManagedLauncher struct {
 	// Base URL, headers, proxy and scope are the channel's, shared by every runtime the channel runs. "" is a launcher
 	// of its own, as before channels.
 	Channel string `json:"channel,omitempty"`
+	// Local: the launcher is this computer's own Claude Code (docs/integrations/launchers.md "This computer's CLI"):
+	// Program signs in and reaches its gateway by itself, so Persona adds only what the launcher sets and clears nothing
+	// else. A node from before it would run plain claude on the computer's own sign-in: only a node that announces
+	// local_launchers_v1 is told of one.
+	Local bool `json:"local,omitempty"`
+	// Program is what a Local launcher runs: a name on PATH, an absolute path or a "~/" path, never a command line;
+	// "" is claude.
+	Program string `json:"program,omitempty"`
 }
 
 // The values of ManagedLauncher.Delivery and OwnService.
@@ -452,6 +482,9 @@ func (l ManagedLauncher) Pushed() bool { return l.Delivery == "" || l.Delivery =
 
 // SkipsOwnService: the provider is not used on a computer whose harness already has a usable service of its own.
 func (l ManagedLauncher) SkipsOwnService() bool { return l.OwnService == OwnServiceSkip }
+
+// ProgramName is what a Local launcher runs.
+func (l ManagedLauncher) ProgramName() string { return cmp.Or(l.Program, "claude") }
 
 // Public is the provider without its secrets, as launchers.catalog names it to a node that pulls them.
 func (l ManagedLauncher) Public() ManagedLauncher {
@@ -480,8 +513,10 @@ const (
 
 // ProviderModel is one model a provider's gateway serves (cindy's ProviderRuntimeModelConfig, the Anthropic part).
 type ProviderModel struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	// OwnedBy is the upstream's reported model owner for display only.
+	OwnedBy string `json:"owned_by,omitempty"`
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
 	// ContextWindow in tokens; 0 is unknown (Claude Code then assumes 200K).
 	ContextWindow int `json:"context_window,omitempty"`
 	// MaxOutputTokens: the longest reply the gateway says the model writes; 0 is unknown.
@@ -510,6 +545,10 @@ type ProviderModel struct {
 	// lists the id (#22753); persisting the marker with the model list makes that protection survive save and
 	// reopen. It is metadata only and never changes how the model is resolved or launched.
 	Manual bool `json:"manual,omitempty"`
+	// ReportedModel is the upstream model ID the gateway is known to echo back for this model when requests use a
+	// route alias (for example requesting "gateway/team-alpha-cc" while replies echo "model-alpha-20261118").
+	// Empty means no alias expectation is declared; reply-model comparison then checks only the requested ID itself.
+	ReportedModel string `json:"reported_model,omitempty"`
 }
 
 // BearerAuth: the launcher's key goes as Authorization: Bearer (ANTHROPIC_AUTH_TOKEN) rather than x-api-key.
@@ -527,6 +566,9 @@ func (l ManagedLauncher) AgentType() string {
 // header. A probe may send a header over HTTP even when the runtime cannot; those combinations must be refused instead
 // of presenting the probe as proof of a working launch.
 func (l ManagedLauncher) CustomHeadersSupported() bool {
+	if l.Kind == KindFallback {
+		return false
+	}
 	switch l.AgentType() {
 	case "claude", "codex":
 		return true
@@ -542,9 +584,10 @@ func (l ManagedLauncher) CustomHeadersSupported() bool {
 // "Persona's model providers"): "anthropic-messages" for a Messages provider that runs Claude Code (or Oh My Pi, which
 // takes the same gateway), "openai-responses" for a Codex one; "" for the rest (Antigravity, a direct API connection
 // that speaks Responses or Chat Completions, which the node is never sent), and for a provider with a proxy of its
-// own: pi sends straight to the gateway, and one reachable only through that proxy would fail every turn.
+// own: pi sends straight to the gateway, and one reachable only through that proxy would fail every turn. A Local
+// launcher names no gateway at all.
 func (l ManagedLauncher) PiAPI() string {
-	if l.Proxy != "" {
+	if l.Proxy != "" || l.Local || l.Kind == KindFallback {
 		return ""
 	}
 	if l.Kind == "api" {
@@ -566,6 +609,9 @@ func (l ManagedLauncher) PiAPI() string {
 // /v1/messages added to it: a Messages provider whose agent is not Codex or agy (they take OPENAI_BASE_URL /
 // GOOGLE_GEMINI_BASE_URL). Responses and Chat Completions bases keep their /v1.
 func (l ManagedLauncher) MessagesBase() bool {
+	if l.Kind == KindFallback {
+		return false
+	}
 	if a := l.AgentType(); a == "codex" || a == "agy" {
 		return false
 	}
@@ -577,6 +623,9 @@ func (l ManagedLauncher) MessagesBase() bool {
 // and delivers it, and the node launches with it, so a provider saved before the hub dropped a trailing /v1 or pasted
 // endpoint path still reaches what Test connection called.
 func (l ManagedLauncher) LaunchBaseURL() string {
+	if l.Kind == KindFallback {
+		return ""
+	}
 	if l.MessagesBase() {
 		return MessagesBaseURL(l.BaseURL)
 	}

@@ -3,10 +3,6 @@
 package assistant
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,7 +15,7 @@ import (
 
 func TestMachineRedeployThroughLogicalDevices(t *testing.T) {
 	s, d := newMachineRedeployService(t, Device{ID: "box-1", Name: "Studio Mac", Online: true, Reachable: true})
-	s.devs = &logicalDevices{Devices: d, s: s}
+	s.devs = logicalTestDevices(d, s)
 	out, err := callMachineRedeploy(t, s, "box-1")
 	if err != nil {
 		t.Fatalf("redeploy through the logical devices: %v", err)
@@ -34,64 +30,8 @@ func TestMachineRedeployThroughLogicalDevices(t *testing.T) {
 
 func TestNodeCapabilitiesThroughLogicalDevices(t *testing.T) {
 	s, _ := newTaskService(t)
-	s.devs = &logicalDevices{Devices: closeoutDevices{newFleetDevs()}, s: s}
+	s.devs = logicalTestDevices(closeoutDevices(newFleetDevs()), s)
 	if got := s.closeoutForm("box", "en"); got != closeout.MarkdownExample("en") {
 		t.Fatalf("a node announcing markdown closeouts got the XML form through the logical devices: %q", got)
-	}
-}
-
-// The models component (internal/assistant/models, #23574) reaches the devices through its Host's DeviceLayer, which
-// is the same wrapper: a type assertion on it misses the same capabilities. So does one on the Host's Nodes in the
-// BotMux Owner Union ID (internal/assistant/botmuxowner) or on the Host's Devs in the auth relay
-// (internal/assistant/authrelay), which were root code that read s.devs.
-func TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{"models", "botmuxowner", "authrelay"} {
-		component, err := filepath.Glob(filepath.Join(dir, "*.go"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		files = append(files, component...)
-	}
-	fset := token.NewFileSet()
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			a, ok := n.(*ast.TypeAssertExpr)
-			if !ok {
-				return true
-			}
-			if call, ok := a.X.(*ast.CallExpr); ok {
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "DeviceLayer" {
-					t.Errorf("%s: a type assertion on the Host's DeviceLayer misses what logicalDevices does not promote: "+
-						"assert on the Host's PhysicalDeviceLayer()", fset.Position(a.Pos()))
-				}
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Nodes" || sel.Sel.Name == "Devs") {
-					t.Errorf("%s: a type assertion on the Host's %s misses what logicalDevices does not promote: "+
-						"give the Host a method that asks the physical devices", fset.Position(a.Pos()), sel.Sel.Name)
-				}
-				return true
-			}
-			sel, ok := a.X.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "devs" {
-				return true
-			}
-			if star, ok := a.Type.(*ast.StarExpr); ok {
-				if id, ok := star.X.(*ast.Ident); ok && id.Name == "logicalDevices" {
-					return true
-				}
-			}
-			t.Errorf("%s: a type assertion on devs misses what logicalDevices does not promote: assert on s.physicalDevices()", fset.Position(a.Pos()))
-			return true
-		})
 	}
 }

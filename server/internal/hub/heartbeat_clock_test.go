@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 )
 
 type heartbeatSocket struct {
@@ -33,7 +35,6 @@ func (s *heartbeatSocket) Ping(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-
 func startHeartbeatWriter(t *testing.T) (*client, *heartbeatSocket, <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -45,7 +46,6 @@ func startHeartbeatWriter(t *testing.T) (*client, *heartbeatSocket, <-chan error
 	synctest.Wait()
 	return c, s, done
 }
-
 func TestHeartbeatLegacyTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, s, done := startHeartbeatWriter(t)
@@ -65,7 +65,6 @@ func TestHeartbeatLegacyTiming(t *testing.T) {
 		requireErrorIs(t, <-done, context.DeadlineExceeded)
 	})
 }
-
 func TestHeartbeatChangeResetsTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s, _ := startHeartbeatWriter(t)
@@ -84,7 +83,6 @@ func TestHeartbeatChangeResetsTimer(t *testing.T) {
 		requireThat(t, len(s.pings) == 1, "foreground negotiation waited for the old timer")
 	})
 }
-
 func TestHeartbeatChangeWhileAwaitingPong(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s, done := startHeartbeatWriter(t)
@@ -108,7 +106,6 @@ func TestHeartbeatChangeWhileAwaitingPong(t *testing.T) {
 		requireErrorIs(t, <-done, context.DeadlineExceeded)
 	})
 }
-
 func TestHeartbeatPongPreservesCadence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, s, done := startHeartbeatWriter(t)
@@ -128,7 +125,6 @@ func TestHeartbeatPongPreservesCadence(t *testing.T) {
 		}
 	})
 }
-
 func TestHeartbeatConnectionsNegotiateIndependently(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		background, bgSocket, _ := startHeartbeatWriter(t)
@@ -140,15 +136,14 @@ func TestHeartbeatConnectionsNegotiateIndependently(t *testing.T) {
 		requireThat(t, len(bgSocket.pings) == 0 && len(legacySocket.pings) == 1, "one connection's negotiation changed another connection")
 	})
 }
-
 func TestHeartbeatAckFollowsBootstrapAndLiveQueueStaysBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &Hub{events: newEventLog()}
 		h.events.add([]byte(`{"type":"notice"}`), false, time.Now())
-		c := &client{out: make(chan []byte, 512), bootstrap: &socketBootstrap{batches: make(chan [][]byte, 2)},
+		c := &client{out: make(chan []byte, 512), bootstrap: socketflow.NewBootstrap(nil),
 			meta: clientMeta{updates: make(chan heartbeatConfig, 1)}}
 		h.helloLocked(c, wsHello{Type: "hello"}, h.events.stream, 0, true)
-		c.bootstrap.publish(c.out, false)
+		c.bootstrap.Publish(c.out, false)
 		s := &heartbeatSocket{writes: make(chan []byte, 604)}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -165,7 +160,7 @@ func TestHeartbeatAckFollowsBootstrapAndLiveQueueStaysBounded(t *testing.T) {
 			requireNoError(t, err)
 			requireThat(t, c.queueProjected(frame), "lost live frame %d during bootstrap", i)
 		}
-		c.bootstrap.publish(c.out, true)
+		c.bootstrap.Publish(c.out, true)
 		hb := defaultHeartbeat()
 		c.helloAck(hb)
 		synctest.Wait()
@@ -205,12 +200,11 @@ func (s *lateWriteSocket) Write(ctx context.Context, typ websocket.MessageType, 
 	} // the peer accepted the write as its deadline expired
 	return s.heartbeatSocket.Write(ctx, typ, b)
 }
-
 func TestHeartbeatCompletedWriteAndMinuteBoundary(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &Hub{logger: log.New(io.Discard, "", 0)}
 		c := &client{hub: h, device: "device", out: make(chan []byte, 2)}
-		c.startSocketTraffic()
+		c.startSocketTraffic(false)
 		old := time.Now().UTC().Truncate(time.Minute)
 		synctest.Sleep(time.Until(old.Add(59 * time.Second)))
 		c.meter.read.add(1)
@@ -240,7 +234,6 @@ func TestHeartbeatCompletedWriteAndMinuteBoundary(t *testing.T) {
 		requireThat(t, len(counts) == 3 && counts[old.Format("15:04")+"/received"] == 1 && counts[now+"/received"] == 2 && counts[now+"/written"] == 9, "frame minutes: %v", counts)
 	})
 }
-
 func TestReadOnlyRejectCancelsBeforePeerCloses(t *testing.T) {
 	phone, server := slowNotifySocket(t)
 	defer server.CloseNow()
@@ -255,7 +248,6 @@ func TestReadOnlyRejectCancelsBeforePeerCloses(t *testing.T) {
 	_, _, err := phone.Read(t.Context())
 	requireEqual(t, websocket.CloseStatus(err), wsCloseReadOnlyExpired, "disabled-session close")
 }
-
 func TestHeartbeatRenegotiationKeepsQueuedFramesBeforeAck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -281,5 +273,119 @@ func TestHeartbeatRenegotiationKeepsQueuedFramesBeforeAck(t *testing.T) {
 		requireThat(t, !atWrite[0].negotiated && atWrite[1].negotiated && !c.dropped.Load(), "settings applied outside the ack's FIFO position")
 		cancel()
 		<-done
+	})
+}
+
+type pacedHeartbeatSocket struct {
+	writeDelay time.Duration
+	writes     int
+	pings      chan context.Context
+	pongs      chan struct{}
+	onWrite    func()
+}
+
+func (s *pacedHeartbeatSocket) Write(ctx context.Context, _ websocket.MessageType, _ []byte) error {
+	if s.writeDelay > 0 {
+		select {
+		case <-time.After(s.writeDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.writes++
+	if s.onWrite != nil {
+		s.onWrite()
+	}
+	return nil
+}
+func (s *pacedHeartbeatSocket) Ping(ctx context.Context) error {
+	s.pings <- ctx
+	select {
+	case <-s.pongs:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func TestHeartbeatPongDeadlineNotStarvedByQueuedFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := &client{out: make(chan []byte, 32), meta: clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()}}
+		s := &pacedHeartbeatSocket{
+			writeDelay: time.Second,
+			pings:      make(chan context.Context, 4),
+			pongs:      make(chan struct{}, 4),
+			onWrite: func() {
+				select {
+				case c.out <- []byte(`{"type":"event"}`):
+				default:
+				}
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- c.writeWS(ctx, s, func(heartbeatConfig) {}) }()
+		synctest.Wait()
+		synctest.Sleep(20 * time.Second)
+		pingCtx := <-s.pings
+		for range cap(c.out) {
+			c.out <- []byte(`{"type":"event"}`)
+		}
+		synctest.Sleep(15 * time.Second)
+		requireErrorIs(t, <-done, context.DeadlineExceeded)
+		requireEqual(t, s.writes, 15, "must stop writing immediately once pong deadline expires")
+		requireErrorIs(t, pingCtx.Err(), context.Canceled)
+	})
+}
+func TestHeartbeatPongDeadlineInterruptsBootstrapPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		batches := make(chan [][]byte, 1)
+		batch := make([][]byte, 50)
+		for i := range batch {
+			batch[i] = []byte(`{"type":"snapshot"}`)
+		}
+		batches <- batch
+		close(batches)
+		c := &client{
+			out:       make(chan []byte, 8),
+			bootstrap: socketflow.NewBootstrap(batches),
+			meta:      clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()},
+		}
+		s := &pacedHeartbeatSocket{
+			writeDelay: time.Second,
+			pings:      make(chan context.Context, 4),
+			pongs:      make(chan struct{}, 4),
+		}
+		done := make(chan error, 1)
+		go func() { done <- c.writeWS(ctx, s, func(heartbeatConfig) {}) }()
+		synctest.Sleep(35 * time.Second)
+		pingCtx := <-s.pings
+		requireErrorIs(t, <-done, context.DeadlineExceeded)
+		requireEqual(t, s.writes, 35, "pending bootstrap batch must not starve ping/pong deadline")
+		requireErrorIs(t, pingCtx.Err(), context.Canceled)
+	})
+}
+func TestHeartbeatPingContextCanceledOnPong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := &client{out: make(chan []byte, 4), meta: clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()}}
+		s := &pacedHeartbeatSocket{
+			pings: make(chan context.Context, 4),
+			pongs: make(chan struct{}, 4),
+		}
+		done := make(chan error, 1)
+		go func() { done <- c.writeWS(ctx, s, func(heartbeatConfig) {}) }()
+		synctest.Wait()
+		synctest.Sleep(20 * time.Second)
+		pingCtx := <-s.pings
+		requireThat(t, pingCtx.Err() == nil, "ping context should stay live while awaiting pong")
+		s.pongs <- struct{}{}
+		synctest.Wait()
+		requireErrorIs(t, pingCtx.Err(), context.Canceled)
+		cancel()
+		requireErrorIs(t, <-done, context.Canceled)
 	})
 }

@@ -1,8 +1,10 @@
+import { EntryPreferences } from "../src/entry-preferences.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DesktopLiveState, busy, liveMenu, parseLive } from "../src/live.js";
 import type { LiveLabels } from "../src/live.js";
+import { updateMenu } from "../src/update-state.js";
 import { trayTemplate } from "../src/tray-menu.js";
 import { loadStrings } from "../src/strings.js";
 
@@ -30,11 +32,26 @@ test("what the page sends is kept to the bridge's shape", () => {
   assert.equal("since" in (parseLive({ call: { name: "Persona", muted: false, since: -5 }, offers: {} }).call ?? {}), false);
   assert.equal(busy(parseLive({ offers: { call: true, meeting: true } })), false);
   assert.equal(busy(parseLive({ recording: { name: "Weekly sync" }, offers: {} })), true);
+  // Truncation must not split surrogate pairs at the NAME_MOST boundary.
+  const emojiBoundary = `${"a".repeat(79)}😀tail`;
+  const parsedEmoji = parseLive({ call: { name: emojiBoundary, muted: false }, recording: { name: emojiBoundary, paused: false }, offers: {} });
+  assert.equal(parsedEmoji.call?.name, `${"a".repeat(79)}😀`);
+  assert.equal(parsedEmoji.recording?.name, `${"a".repeat(79)}😀`);
+});
+
+test("liveMenu inserts call and recording names verbatim when they contain $ replacement sequences", async () => {
+  const en = await labels("en");
+  const entries = new EntryPreferences("darwin", { update: async () => {} });
+  const tricky = "$& $` $' $$ $1";
+  const items = liveMenu(parseLive({ call: { name: tricky, muted: false }, recording: { name: tricky, paused: false }, offers: {} }), en, entries);
+  assert.equal(items[0]?.label, `On a call with ${tricky}`);
+  assert.equal(items[3]?.label, `Recording “${tricky}”`);
 });
 
 test("the tray's section: the call, the recording, then what the page can start", async () => {
   const en = await labels("en");
-  const words = (live: unknown) => liveMenu(parseLive(live), en).map(i => i.action ? `${i.label} [${i.action}]` : i.label);
+  const entries = new EntryPreferences("darwin", { update: async () => {} }, { trayCall: true, trayMeeting: true });
+  const words = (live: unknown) => liveMenu(parseLive(live), en, entries).map(i => i.action ? `${i.label} [${i.action}]` : i.label);
   assert.deepEqual(words({ offers: { call: true, meeting: true } }), ["Call Persona [call]", "Start Meeting [start-meeting]"]);
   assert.deepEqual(words({ call: { name: "Persona", muted: false }, offers: { call: true, meeting: true } }),
     ["On a call with Persona", "Mute [mute]", "Hang Up [hang-up]", "Start Meeting [start-meeting]"]);
@@ -50,7 +67,8 @@ test("the tray's section: the call, the recording, then what the page can start"
 
 test("the tray menu puts the section after Open, its status lines disabled, its entries acting", async () => {
   const picked: string[] = [];
-  const items = liveMenu(parseLive({ call: { name: "Persona", muted: false }, offers: { call: true, meeting: true } }), await labels("en"));
+  const entries = new EntryPreferences("win32", { update: async () => {} }, { trayMeeting: true });
+  const items = liveMenu(parseLive({ call: { name: "Persona", muted: false }, offers: { call: true, meeting: true } }), await labels("en"), entries);
   const menu = trayTemplate({ open: "Open Persona", quit: "Quit Persona" }, [], { open: () => {}, quit: () => {}, update: () => {}, live: a => void picked.push(a) }, items);
   assert.deepEqual(menu.map(i => i.label ?? i.type), ["Open Persona", "separator", "On a call with Persona", "Mute", "Hang Up", "Start Meeting", "separator", "Quit Persona"]);
   assert.equal(menu[2]?.enabled, false);
@@ -77,4 +95,35 @@ test("the computer is kept awake while a call or a recording is live, and the tr
   assert.deepEqual(power, ["start prevent-app-suspension", "stop 1"]);
   assert.equal(state.busy(), false);
   assert.equal(changes.length, 4);
+});
+
+test("offers need independent opt-ins, while active calls, recordings and updates stay reachable", async () => {
+  const entries = new EntryPreferences("win32", { update: async () => {} });
+  const en = await labels("en");
+  const offers = { call: true, meeting: true };
+  const idle = parseLive({ offers });
+  const starts = () => liveMenu(idle, en, entries).map(i => i.action);
+  assert.deepEqual(starts(), []);
+  await entries.setShortcut("trayCall", true);
+  assert.deepEqual(starts(), ["call"]);
+  assert.deepEqual(liveMenu(parseLive({}), en, entries), []);
+  await entries.setShortcut("trayMeeting", true);
+  await entries.setShortcut("trayCall", false);
+  assert.deepEqual(starts(), ["start-meeting"]);
+  await entries.setShortcut("trayMeeting", false);
+  assert.deepEqual(starts(), []);
+
+  const picked: string[] = [];
+  const run = { open: () => picked.push("open"), quit: () => picked.push("quit"),
+    live: (a: string) => picked.push(a), update: (a: string) => picked.push(a) };
+  const words = await loadStrings(locales, "en");
+  const active = parseLive({ offers, call: { name: "Persona", muted: true }, recording: { name: "Planning" } });
+  const tray = (ready: boolean) => trayTemplate({ open: "Open", quit: "Quit" },
+    updateMenu({ phase: ready ? "ready" : "idle", manual: false }, words), run, liveMenu(active, en, entries));
+  assert.deepEqual(tray(false).map(item => item.label ?? item.type), [
+    "Open", "separator", "On a call with Persona", "Unmute", "Hang Up", "Recording “Planning”",
+    "Stop Recording", "separator", words.update_check, "separator", "Quit",
+  ]);
+  for (const item of tray(true)) if (item.click) Reflect.apply(item.click, undefined, []);
+  assert.deepEqual(picked, ["open", "unmute", "hang-up", "stop-recording", "restart", "quit"]);
 });

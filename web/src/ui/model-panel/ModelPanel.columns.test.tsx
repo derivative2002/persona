@@ -11,6 +11,7 @@ import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
 import { modelQuotaReason } from "../../lib/quota";
 import { LauncherRow } from "./LauncherRow";
+import * as confirmation from "../confirm";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -66,6 +67,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.unstubAllGlobals();
   host.remove();
   anchor.remove();
 });
@@ -92,6 +94,118 @@ const pressed = () => levels().find((b) => b.getAttribute("aria-pressed") === "t
 const hover = (el: Element) => act(() => el.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })));
 
 describe("the model panel's columns", () => {
+  const shared = { id: "gemini", name: "Gemini", efforts: [] };
+  const pair = [
+    { ...agy, models: [{ ...shared, unavailable: modelQuotaReason({ agent: "agy", models: [], unavailable_models: { gemini: "" } }, shared.id) }] },
+    { ...agy, id: "agy@work", models: [shared] },
+  ];
+  const active = { ...state, current: { provider: "agy", model: "gemini" } };
+
+  it.each(["models", "search"])("selects the alternate account from a single %s row despite the first model's cooldown", async view => {
+    const onPick = vi.fn(async () => true);
+    await act(async () => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={pair} state={active} scope="assistant"
+      initialView={view === "models" ? "models" : "routes"} onPick={onPick}
+      quotas={{ agy: { quota: { gateway: "agy", budget: [{ label: "5h", used_ratio: 0.2 }] } } }} />));
+    if (view === "search") {
+      expect(sides().map(label)).toEqual(["Antigravity"]);
+      const search = document.querySelector<HTMLInputElement>("[data-model-panel] input")!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "gemini");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    expect(rows()).toHaveLength(1);
+    act(() => document.querySelector<HTMLButtonElement>("[data-account-stack]")!.click());
+    const first = document.querySelector<HTMLButtonElement>('[data-agy-account="agy"]')!;
+    expect(first.disabled).toBe(true);
+    expect(first.textContent).not.toContain("20%");
+    expect(first.textContent).toContain(t("agy-profiles.usage_unknown"));
+    expect(first.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-agy-account="agy@work"]')!.click());
+    expect(onPick).toHaveBeenCalledWith({ provider: "agy@work", model: "gemini" });
+  });
+
+  it.each([404, 409])("omits counts until profile identities are known and retries after %i", async status => {
+    let finish!: (response: Response) => void;
+    const profiles = [{ launcher: "agy", gemini_5h: 0 }, { launcher: "agy@work", duplicate_of: "agy", claude_gpt_5h: 42 }];
+    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json({ profiles })));
+    await act(async () => root.render(<ModelPanel anchor={anchor} machineId="studio" onClose={vi.fn()} providers={pair} state={active}
+      scope="agent" initialView="models" onPick={async () => true} />));
+    const stack = document.querySelector<HTMLButtonElement>("[data-account-stack]")!;
+    expect(stack.textContent).not.toContain("+1");
+    await act(async () => finish(Response.json({ error: "unavailable" }, { status })));
+    expect(stack.textContent).not.toContain("+1");
+    act(() => stack.click());
+    const retry = [...document.querySelectorAll<HTMLButtonElement>("[data-agy-accounts] button")].find(button => button.textContent === t("agy-profiles.retry"));
+    await act(async () => retry!.click());
+    expect(stack.textContent).not.toContain("+1");
+    expect(document.querySelectorAll("[data-duplicate-binding]")).toHaveLength(2);
+    expect(document.querySelector('[data-agy-account="agy"]')?.textContent).toContain("Gemini 0%");
+    expect(document.querySelector('[data-agy-account="agy@work"]')?.textContent).toContain("Claude/GPT 42%");
+  });
+
+  it("retains both route labels and submits the managed route without a native account", async () => {
+    const gateway = { ...agy, name: "Team gateway", id: "gateway", models: [shared] };
+    const onPick = vi.fn(async () => true);
+    await act(async () => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[gateway, ...pair]} state={active}
+      initialView="models" scope="agent" onPick={onPick} />));
+    expect(rows().map(row => row.querySelector("[data-row-route]")?.textContent)).toEqual(["Team gateway", "agy"]);
+    await act(async () => rows()[0].click());
+    expect(onPick).toHaveBeenCalledWith({ provider: "gateway", model: "gemini" });
+  });
+
+  it("confirms a legacy favorite before using the named account and scopes new recent entries to the machine", async () => {
+    const onPick = vi.fn(async () => true);
+    const saved = { uid: "legacy", provider: "agy@work", model: "gemini" };
+    localStorage.setItem(panelStoreKey("assistant", "favorites"), JSON.stringify([saved, { ...saved, uid: "other", machineId: "other" }]));
+    const confirm = vi.spyOn(confirmation, "askConfirm").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    try {
+      await act(async () => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={pair} state={active} scope="assistant"
+        machineId="studio" initialView="models" onPick={onPick} />));
+      const favorite = document.querySelector<HTMLElement>('[data-panel-row="fav:legacy"]')!;
+      expect(document.querySelector('[data-panel-row="fav:other"]')).toBeNull();
+      await act(async () => favorite.click());
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining("studio") }));
+      expect(onPick).not.toHaveBeenCalled();
+      await act(async () => favorite.click());
+      expect(onPick).toHaveBeenCalledWith({ provider: "agy@work", model: "gemini" });
+      act(() => root.render(null));
+      expect(stored("recent")).toEqual([{ provider: "agy@work", model: "gemini", machineId: "studio" }]);
+      expect(JSON.parse(localStorage.getItem(panelStoreKey("assistant", "favorites"))!)[0].machineId).toBe("studio");
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("leaves unclaimed recent accounts visible without using them on a declined confirmation", async () => {
+    const onPick = vi.fn(async () => true);
+    const saved = { provider: "agy@work", model: "gemini" };
+    localStorage.setItem(panelStoreKey("assistant", "recent"), JSON.stringify([saved]));
+    const confirm = vi.spyOn(confirmation, "askConfirm").mockResolvedValue(false);
+    try {
+      await act(async () => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={pair} state={active}
+        machineId="studio" initialView="models" scope="assistant" onPick={onPick} />));
+      await act(async () => document.querySelector<HTMLElement>('[data-panel-row="recent:0"]')!.click());
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(onPick).not.toHaveBeenCalled();
+      expect(stored("recent")).toEqual([saved]);
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("keeps a deferred recent pick on its original computer when the panel changes machines", async () => {
+    const render = (machineId: string) => act(async () => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()}
+      providers={pair} state={active} scope="assistant" machineId={machineId} initialView="models" onPick={async () => true} />));
+    await render("studio");
+    act(() => document.querySelector<HTMLButtonElement>("[data-account-stack]")!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-agy-account="agy@work"]')!.click());
+    await render("laptop");
+    expect(stored("recent")).toEqual([{ provider: "agy@work", model: "gemini", machineId: "studio" }]);
+    expect(document.querySelector('[data-panel-row="recent:0"]')).toBeNull();
+  });
+
   it("opens in clean 3-column launcher-first mode with the running launcher's models in the middle", async () => {
     await open();
     expect(document.body.querySelector("[data-panel-launchers]")).not.toBeNull();
@@ -191,6 +305,29 @@ describe("the model panel's columns", () => {
   it("has no speed switch for a model without one", async () => {
     await open();
     expect(document.body.querySelector("[data-panel-speed]")).toBeNull();
+  });
+
+  it("marks what waits for the turn with a clock, and what runs keeps its tick (#38181)", async () => {
+    const waitingLevel = () => levels().filter((b) => b.querySelector("[data-panel-level-waiting]")).map((b) => b.dataset.panelLevel);
+    // another level of the model that runs: its level has the clock, the running one the tick, and no row is marked
+    await open({ state: { ...state, current: { provider: "agy", model: "gemini-4-neon-high" }, pending: { provider: "agy", model: "gemini-4-neon-xhigh" } } });
+    expect(pressed()).toBe("high");
+    expect(waitingLevel()).toEqual(["xhigh"]);
+    expect(document.body.querySelector("[data-row-waiting]")).toBeNull();
+    // another model: its row has the clock, the running row keeps its tick
+    const withSonnet: PanelProvider = { ...agy, models: [...(agy.models ?? []), { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", efforts: [] }] };
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[withSonnet]} scope="assistant" onPick={vi.fn(async () => true)}
+      state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-high" }, pending: { provider: "agy", model: "claude-sonnet-5-5" } }} />));
+    await flush();
+    const marked = rows().filter((r) => r.querySelector("[data-row-waiting]"));
+    expect(marked).toHaveLength(1);
+    expect(marked[0].textContent).toContain("Claude Sonnet 5.5");
+    expect(waitingLevel()).toEqual([]);
+    // a switch to another provider is drawn on its own: no clock here
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[withSonnet, codex]} scope="assistant" onPick={vi.fn(async () => true)}
+      state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-high" }, pending: { provider: "codex", model: "gpt-5.5" } }} />));
+    await flush();
+    expect(document.body.querySelector("[data-row-waiting], [data-panel-level-waiting]")).toBeNull();
   });
 
   it("persists a folded running model's chosen level and lets clicking the running level cancel a pending switch", async () => {
@@ -294,7 +431,7 @@ describe("the model panel's columns", () => {
     // the row names the model and what it takes, never the provider the left column already says
     expect(label(rows()[0])).toBe("GPT-5.5");
     expect(rows()[0].textContent).not.toContain("Claude Code");
-    expect(rows()[0].querySelector("[data-row-id]")).toBeNull(); // the id is the name, but for its letters' case
+    expect(rows()[0].querySelector("[data-row-id]")).toBeNull(); // rows never render a third-line model ID (#42079)
   });
 
   it("groups models by series (Orchestrator under Gemini, GPT-OSS under GPT) with Other for unrecognized rows in three-column mode", async () => {
@@ -426,7 +563,7 @@ describe("the model panel's columns", () => {
     ]);
   });
 
-  it("an Agent's Claude Code default entry: Default model, the model it runs now on its second line and its id under it; the effort column names that model", async () => {
+  it("an Agent's Claude Code default entry: Default model, the model it runs now on its second line and its id in tooltips; the effort column names that model", async () => {
     const list: LauncherModels = { agent: "claude", models: [
       { id: "default", name: "Default (recommended)", default: true, resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
       { id: "opus", name: "Opus 5.5", resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
@@ -439,8 +576,12 @@ describe("the model panel's columns", () => {
     const entry = rows().find((r) => r.dataset.panelRow === "model:claude\ndefault")!;
     expect(label(entry)).toBe(t("ui-modelpanel.default_row"));
     expect(entry.querySelector("[data-row-description]")?.textContent).toBe(t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" }));
-    expect(entry.querySelector("[data-row-id]")?.textContent).toBe("claude-opus-5-5");
-    expect(document.body.querySelector("[data-panel-levels-model]")?.textContent).toBe("Opus 5.5");
+    expect(entry.querySelector("[data-row-id]")).toBeNull();
+    expect(entry.title).toBe("claude-opus-5-5");
+    expect(entry.querySelector<HTMLElement>(".truncate")?.title).toBe("claude-opus-5-5");
+    const levelModel = document.body.querySelector<HTMLElement>("[data-panel-levels-model]")!;
+    expect(levelModel.textContent).toBe("Opus 5.5");
+    expect(levelModel.title).toBe("Opus 5.5 (claude-opus-5-5)");
   });
 });
 
@@ -759,4 +900,304 @@ it("keeps the current launcher visible and hides an unavailable launcher on only
   act(() => document.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
   expect(side("claude")).not.toBeNull();
   expect(document.querySelector("[data-panel-hidden-launchers]")).toBeNull();
+});
+
+describe("direct API provider visual distinction", () => {
+  const opencodeRuntime: PanelProvider = {
+    id: "opencode-rt",
+    name: "OpenCode",
+    engine: "opencode",
+    models: [{ id: "opencode/model-a", name: "Model A", efforts: [] }],
+  };
+  const opencodeDirect: PanelProvider = {
+    id: "opencode-api",
+    name: "opencode",
+    engine: "api",
+    direct: true,
+    models: null,
+    unavailable: "Chat Completions direct API cannot run main chat",
+  };
+  const claudeRelay: PanelProvider = {
+    id: "claude-relay",
+    name: "Team Claude",
+    engine: "claude",
+    models: [{ id: "sonnet", name: "Sonnet", efforts: [] }],
+  };
+
+  it("separates direct API providers from Claude Code in LauncherColumn with generic API mark and API badge, and preserves both in HiddenLaunchersButton", async () => {
+    act(() => root.render(
+      <ModelPanel
+        anchor={anchor}
+        onClose={vi.fn()}
+        providers={[claude, claudeRelay, opencodeRuntime, opencodeDirect]}
+        state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }}
+        scope="assistant"
+        machineId="machine-direct"
+        onPick={vi.fn()}
+      />,
+    ));
+    await flush();
+
+    // Direct API gets its own launcher group ("api"), never merged into Claude Code ("claude") or OpenCode ("opencode").
+    expect([...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher-group]")].map((g) => g.dataset.panelLauncherGroup)).toEqual(["claude", "opencode", "api"]);
+    expect(document.body.querySelector('[data-panel-launcher-group="claude"] [data-panel-side="opencode-api"]')).toBeNull();
+    expect(document.body.querySelector('[data-panel-launcher-group="api"] [data-panel-side="opencode-api"]')).not.toBeNull();
+
+    // Direct API shows generic API icon + API badge; same-named OpenCode runtime keeps its own brand mark and no API badge.
+    const directBtn = side("opencode-api");
+    expect(directBtn.querySelector('[data-agent-mark="api"]')).not.toBeNull();
+    expect(directBtn.querySelector('[data-agent-mark="claude"]')).toBeNull();
+    expect(directBtn.querySelector("[data-direct-api-badge]")?.textContent).toBe(t("ui-modelpanel.direct_api_badge"));
+
+    const runtimeBtn = side("opencode-rt");
+    expect(runtimeBtn.querySelector('[data-agent-mark="opencode"]')).not.toBeNull();
+    expect(runtimeBtn.querySelector("[data-direct-api-badge]")).toBeNull();
+
+    // Hide both direct API and OpenCode runtime, then verify the hidden-launchers restore menu distinguishes them.
+    act(() => document.querySelector<HTMLButtonElement>('[data-panel-hide-launcher="opencode-api"]')!.click());
+    act(() => document.querySelector<HTMLButtonElement>('[data-panel-hide-launcher="opencode-rt"]')!.click());
+    await flush();
+    act(() => document.querySelector<HTMLButtonElement>("[data-panel-hidden-launchers]")!.click());
+    await flush();
+
+    const menuItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    const directItem = menuItems.find((el) => el.querySelector('[data-agent-mark="api"]'));
+    const runtimeItem = menuItems.find((el) => el.querySelector('[data-agent-mark="opencode"]'));
+    expect(directItem).toBeDefined();
+    expect(directItem?.textContent).toContain("opencode");
+    expect(directItem?.textContent).toContain(t("ui-modelpanel.direct_api_badge"));
+    expect(runtimeItem).toBeDefined();
+    expect(runtimeItem?.textContent).toContain("OpenCode");
+    expect(runtimeItem?.textContent).not.toContain(t("ui-modelpanel.direct_api_badge"));
+  });
+
+  it("renders generic API icon, API badge, and Direct API summary in narrow LauncherRow without saying Claude Code", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const localRoot = createRoot(host);
+    try {
+      act(() => localRoot.render(
+        <div>
+          <LauncherRow
+            provider={opencodeDirect}
+            state={{ current: { provider: "claude", model: "opus" }, recommended: [] }}
+            expanded={false}
+            frozen={false}
+            onToggle={vi.fn()}
+          />
+          <LauncherRow
+            provider={opencodeRuntime}
+            state={{ current: { provider: "claude", model: "opus" }, recommended: [] }}
+            expanded={false}
+            frozen={false}
+            onToggle={vi.fn()}
+          />
+        </div>,
+      ));
+      const directRow = host.querySelector<HTMLButtonElement>('[data-panel-launcher="opencode-api"]')!;
+      expect(directRow.querySelector('[data-agent-mark="api"]')).not.toBeNull();
+      expect(directRow.querySelector('[data-agent-mark="claude"]')).toBeNull();
+      expect(directRow.querySelector("[data-direct-api-badge]")?.textContent).toBe(t("ui-modelpanel.direct_api_badge"));
+      expect(directRow.textContent).toContain(t("ui-modelpanel.direct_api"));
+      expect(directRow.textContent).not.toContain("Claude Code");
+
+      const runtimeRow = host.querySelector<HTMLButtonElement>('[data-panel-launcher="opencode-rt"]')!;
+      expect(runtimeRow.querySelector('[data-agent-mark="opencode"]')).not.toBeNull();
+      expect(runtimeRow.querySelector("[data-direct-api-badge]")).toBeNull();
+      expect(runtimeRow.textContent).toContain("OpenCode");
+    } finally {
+      act(() => localRoot.unmount());
+      host.remove();
+    }
+  });
+
+  it("disables and labels not_logged_in launchers in Space/conversation pickers while keeping authenticated gateways selectable", async () => {
+    const onPick = vi.fn(async () => true);
+    const signedOutClaude: PanelProvider = {
+      id: "claude",
+      name: "Claude Code",
+      engine: "claude",
+      models: null,
+      unavailable: "Not signed in on box",
+      notLoggedIn: true,
+    };
+    const gatewayClaude: PanelProvider = {
+      id: "gw_claude",
+      name: "RelayGate Claude",
+      engine: "claude",
+      models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["medium", "high"] }],
+    };
+
+    act(() => root.render(
+      <ModelPanel
+        anchor={anchor}
+        onClose={() => {}}
+        providers={[signedOutClaude, gatewayClaude]}
+        state={{ current: null, recommended: [] }}
+        scope="assistant"
+        onPick={onPick}
+      />,
+    ));
+    await flush();
+
+    // Desktop launcher column disables signed-out native claude, badges it, and auto-focuses the healthy gateway.
+    const claudeBtn = side("claude");
+    const gwBtn = side("gw_claude");
+    expect(claudeBtn.disabled).toBe(true);
+    expect(claudeBtn.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    expect(gwBtn.disabled).toBe(false);
+    expect(gwBtn.getAttribute("aria-pressed")).toBe("true");
+    act(() => claudeBtn.click());
+    await flush();
+    expect(gwBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Advanced Engine x Channel view keeps the signed-out Native channel visible, disabled, and badged.
+    const toggle = document.body.querySelector<HTMLButtonElement>("[data-panel-routing-toggle]")!;
+    act(() => toggle.click());
+    await flush();
+    const nativeOption = document.body.querySelector<HTMLButtonElement>('[data-panel-axis="channel"] [data-panel-axis-option="native"]')!;
+    expect(nativeOption.disabled).toBe(true);
+    expect(nativeOption.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+
+    // Narrow LauncherRow disables non-current signed-out launchers and renders the badge.
+    const onToggle = vi.fn();
+    act(() => root.render(<LauncherRow provider={signedOutClaude} state={{ current: null, recommended: [] }} expanded={false} frozen={false} onToggle={onToggle} />));
+    const narrowRow = host.querySelector<HTMLButtonElement>("[data-panel-launcher=claude]")!;
+    expect(narrowRow.disabled).toBe(true);
+    expect(narrowRow.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    act(() => narrowRow.click());
+    expect(onToggle).not.toHaveBeenCalled();
+
+    // Narrow LauncherRow keeps the existing conversation's current launcher expandable so model/effort stay readable.
+    const currentSignedOut: PanelProvider = {
+      ...signedOutClaude,
+      models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["medium", "high"] }],
+    };
+    act(() => root.render(
+      <LauncherRow
+        provider={currentSignedOut}
+        state={{ current: { provider: "claude", model: "claude-sonnet-4-6", effort: "high" }, recommended: [] }}
+        expanded={false}
+        frozen={false}
+        onToggle={onToggle}
+      />,
+    ));
+    const currentRow = host.querySelector<HTMLButtonElement>("[data-panel-launcher=claude]")!;
+    expect(currentRow.disabled).toBe(false);
+    expect(currentRow.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    act(() => currentRow.click());
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows all favorites without 3-item truncation in Recent & favorites and toggles stars on folded/model rows", async () => {
+    const many: PanelProvider = {
+      id: "claude",
+      name: "Claude Code",
+      engine: "claude",
+      models: [
+        { id: "m1", name: "Model 1", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m2", name: "Model 2", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m3", name: "Model 3", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m4", name: "Model 4", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m5", name: "Model 5", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m6", name: "Model 6", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m7", name: "Model 7", efforts: ["low", "high"], defaultEffort: "high" },
+      ],
+    };
+    localStorage.setItem(
+      panelStoreKey("assistant", "favorites"),
+      JSON.stringify([
+        { uid: "f1", provider: "claude", model: "m1" },
+        { uid: "f2", provider: "claude", model: "m2" },
+        { uid: "f3", provider: "claude", model: "m3" },
+        { uid: "f4", provider: "claude", model: "m4" },
+      ]),
+    );
+    localStorage.setItem(
+      panelStoreKey("assistant", "recent"),
+      JSON.stringify([
+        { provider: "claude", model: "m2" },
+        { provider: "claude", model: "m5" },
+        { provider: "claude", model: "m6" },
+        { provider: "claude", model: "m7" },
+        { provider: "agy", model: "gemini-4-neon-low" },
+      ]),
+    );
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[agy, many]}
+          state={{ current: { provider: "agy", model: "gemini-4-neon-xhigh" }, recommended: ["agy"] }}
+          scope="assistant"
+          machineId="studio"
+          onPick={vi.fn(async () => true)}
+        />,
+      ),
+    );
+    await flush();
+
+    // Star a folded AGY variant row directly and verify persistent highlight + toggle
+    const agyRow = rows()[0];
+    const agyStar = () => agyRow.querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+    expect(agyStar().getAttribute("aria-label")).toBe("加入收藏");
+    act(() => agyStar().click());
+    expect(agyStar().getAttribute("aria-label")).toBe("取消收藏");
+    expect(agyStar().getAttribute("aria-pressed")).toBe("true");
+    expect(agyStar().querySelector("svg.fill-current")).not.toBeNull();
+
+    // Open the left "Recent and favorites" tab: all 5 favorites appear, plus at most 3 deduplicated recent rows
+    act(() => sides().find((b) => b.dataset.panelSide === "\nsaved")!.click());
+    await flush();
+    const saved = [...document.body.querySelectorAll<HTMLElement>("[data-panel-quick] [data-panel-row]")];
+    expect(saved.map((r) => r.dataset.panelRow)).toEqual([
+      "fav:f1",
+      "fav:f2",
+      "fav:f3",
+      "fav:f4",
+      expect.stringMatching(/^fav:/),
+      "recent:1",
+      "recent:2",
+      "recent:3",
+    ]);
+
+    // Switch back to agy and unfavorite from the folded row itself
+    act(() => side("agy").click());
+    await flush();
+    const agyStarAgain = () => rows()[0].querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+    expect(agyStarAgain().getAttribute("aria-label")).toBe("取消收藏");
+    act(() => agyStarAgain().click());
+    expect(agyStarAgain().getAttribute("aria-label")).toBe("加入收藏");
+    expect(agyStarAgain().getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("persists favorite star state on model-first rows with explicit runtime/channel routes", async () => {
+    const model = "claude-opus-5-5";
+    const native = { ...claude, unavailable: undefined, isDefault: true, models: [{ id: "opus", resolved: model, name: "Opus 5.5", efforts: ["low", "high"] }] };
+    const spec = { runtime: "claude", channel: "relay", model, effort: "high" };
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[native]}
+          state={{ current: null, recommended: [] }}
+          scope="assistant"
+          initialView="models"
+          onPick={vi.fn(async () => true)}
+          recommended={[{ model, effort: "high", spec, verdict: { spec, level: "allowed", recommended: true } }]}
+        />,
+      ),
+    );
+    await flush();
+    const modelRow = () => rows().find((r) => r.dataset.panelRow === "model:claude\nopus")!;
+    const starBtn = () => modelRow().querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+    expect(starBtn().getAttribute("aria-label")).toBe("加入收藏");
+    act(() => starBtn().click());
+    expect(starBtn().getAttribute("aria-label")).toBe("取消收藏");
+    expect(starBtn().getAttribute("aria-pressed")).toBe("true");
+    act(() => starBtn().click());
+    expect(starBtn().getAttribute("aria-label")).toBe("加入收藏");
+  });
 });

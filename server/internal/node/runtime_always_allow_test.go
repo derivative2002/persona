@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -233,7 +236,6 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 		return larkCardContext{}
 	}
 	t.Cleanup(func() { larkContextFromCLI = oldCtx })
-
 	t.Run("gated Lark write still runs larkCheck and never receives tool:Bash", func(t *testing.T) {
 		api := newFakeAPI(t)
 		n, hub := runtimeNode(t)
@@ -241,7 +243,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 		assistantHub(hub)
 		_ = prepareRuntimeAssistantEnvironment(t, n, true)
 		n.mu.Lock()
-		n.larkCfg.Gates[0].Env["EXAMPLE_BASE"] = api.URL
+		n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_BASE"] = api.URL })
 		n.mu.Unlock()
 		host := dialRuntime(t, n, agyKeepAlwaysHello())
 		sid := startedAGYAssistant(t, n, host)
@@ -281,7 +283,7 @@ func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 		assistantHub(hub)
 		_ = prepareRuntimeAssistantEnvironment(t, n, true)
 		n.mu.Lock()
-		n.larkCfg.Gates[0].Env["EXAMPLE_BASE"] = api.URL
+		n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_BASE"] = api.URL })
 		n.mu.Unlock()
 		healthDir := filepath.Join(n.home, ".persona", "health")
 		if err := os.MkdirAll(healthDir, 0o755); err != nil {
@@ -558,8 +560,8 @@ func TestRuntimeFileRuleScopeHardening(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := runtimeFileRuleScope(tc.input, home); got != tc.want {
-				t.Fatalf("runtimeFileRuleScope(%s) = %q, want %q", tc.input, got, tc.want)
+			if got := runtimeextras.FileRuleScope(tc.input, home, runtimeextras.IsTruncatedCommandNote, realPath); got != tc.want {
+				t.Fatalf("runtimeextras.FileRuleScope(%s) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
 	}

@@ -45,7 +45,7 @@ import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
 export struct QuickCommandSheet {
   @Require @Param model: ClientModel;
   @Param showWorkbench: boolean = false;
-  @Param showLiveView: boolean = true;
+  @Param showLiveView: boolean = false;
   @Param showExportChat: boolean = false;
   @Param showSavedPrompts: boolean = true;
   @Param placementFormFactor: UIPlacementFormFactor = 'compact';
@@ -230,7 +230,7 @@ export struct QuickCommandSheet {
     if (entry.iconKey === 'agents') return Symbols.agents;
     if (entry.iconKey === 'inbox') return $r('sys.symbol.inbox');
     if (entry.iconKey === 'todos') return $r('sys.symbol.list_checkmark');
-    if (entry.iconKey === 'knowledge') return $r('sys.symbol.books_vertical_fill');
+    if (entry.iconKey === 'knowledge') return $r('sys.symbol.book');
     if (entry.iconKey === 'health') return $r('sys.symbol.heart');
     if (entry.iconKey === 'machines') return $r('sys.symbol.matebook_and_phone_fill');
     if (entry.iconKey === 'settings') return Symbols.gear;
@@ -705,6 +705,7 @@ export struct QuickCommandSheet {
           .fontColor(Colors.secondary)
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceM })
           .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .id('quick.palette.hint')
       }
     }

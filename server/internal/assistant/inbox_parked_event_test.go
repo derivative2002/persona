@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,11 +27,11 @@ func TestInboxNotificationMatchesExactParkedObject(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := newInboxForwardTodoIndex()
-			idx.add(task, nil)
+			idx.add(task, nil, nil)
 			if tc.ambiguous {
 				other := task
 				other.ID = "other-task"
-				idx.add(other, nil)
+				idx.add(other, nil, nil)
 			}
 			it := &InboxItem{Source: "connector", Kind: KindBot, Preview: tc.text, UpdatedAt: at.Add(time.Second)}
 			if tc.old {
@@ -82,16 +83,16 @@ func TestInboxNotificationOnlyCurrentSourceContentWakes(t *testing.T) {
 		name, source, context, bodyOf string
 		mail, want                    bool
 	}{
-		{name: "current bot notification", source: "larkcli", context: "Source context" + larkCurrentMessages + currentHeader + object, want: true},
-		{name: "background URL only", source: "larkcli", context: "Source context" + larkCurrentMessages + currentHeader + "Unrelated update" + larkBackground + oldHeader + object},
-		{name: "earlier current message only", source: "larkcli", context: "Source context" + larkCurrentMessages + oldHeader + object + "\n" + currentHeader + "Unrelated update"},
+		{name: "current bot notification", source: "larkcli", context: "Source context" + inboxread.LarkCurrentMessages + currentHeader + object, want: true},
+		{name: "background URL only", source: "larkcli", context: "Source context" + inboxread.LarkCurrentMessages + currentHeader + "Unrelated update" + inboxread.LarkBackground + oldHeader + object},
+		{name: "earlier current message only", source: "larkcli", context: "Source context" + inboxread.LarkCurrentMessages + oldHeader + object + "\n" + currentHeader + "Unrelated update"},
 		{name: "unframed bot context", source: "larkcli", context: object},
 		{name: "verified newest mail body", source: "mail", context: object, bodyOf: "event-current", mail: true, want: true},
 		{name: "old mail body", source: "mail", context: object, bodyOf: "previous-event", mail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := newInboxForwardTodoIndex()
-			idx.add(task, nil)
+			idx.add(task, nil, nil)
 			item := &InboxItem{Source: tc.source, Kind: KindBot, Context: tc.context, UpdatedAt: at, Last: "event-current", BodyOf: tc.bodyOf}
 			if tc.mail {
 				item.Mail = &InboxMail{}
@@ -157,7 +158,7 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 				it.VisibilityExcluded = true
 			case "background only":
 				it.Source, it.Preview = "larkcli", "Unrelated update"
-				it.Context = larkCurrentMessages + "[" + it.UpdatedAt.Format(time.RFC3339) + "] Release bot: Unrelated update" + larkBackground + object
+				it.Context = inboxread.LarkCurrentMessages + "[" + it.UpdatedAt.Format(time.RFC3339) + "] Release bot: Unrelated update" + inboxread.LarkBackground + object
 			}
 			s.inbox.mu.Lock()
 			s.inbox.items[it.ID] = it

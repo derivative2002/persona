@@ -25,7 +25,7 @@ vi.hoisted(() => {
 import { initI18n } from "../../../i18n";
 import * as extSlots from "../../../lib/extension-slots";
 import { loadPages } from "../../../lib/lazy-page";
-import { resetHiddenNavPages, setNavPageHidden } from "../../../lib/sidebar-display";
+import { resetHiddenNavPages, resetSidebarRowDisplay, setNavPageHidden, setSidebarRowDisplayOption } from "../../../lib/sidebar-display";
 import { resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import * as client from "../../../lib/ui-placements-client";
 import {
@@ -43,6 +43,7 @@ import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
 import { layoutHistoryStore } from "../interface-layout-history";
 import { createWorkbenchProjection } from "./projection";
 import { planCopyScopeDiff } from "./scope-diff";
+import { acceptCandidate } from "../../../test/ime";
 
 vi.mock("../interface-layout-history", async (importOriginal) => {
   const history = await importOriginal<typeof import("../interface-layout-history")>();
@@ -385,6 +386,8 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     host.remove();
     resetSidebarPrefs();
     resetHiddenNavPages();
+    localStorage.removeItem("persona.ui-layout.advanced-options");
+    resetSidebarRowDisplay();
     layoutHistoryStore.clearScope(WEB_REGULAR);
     layoutHistoryStore.clearScope(WEB_COMPACT);
     layoutHistoryStore.clearScope(IOS_COMPACT);
@@ -392,7 +395,7 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     vi.unstubAllGlobals();
   });
 
-  it("decouples previewViewport and previewHost from editingScope with explicit one-click switch (12.4)", async () => {
+  it("hides scope strip when editing matches preview, syncs preview when choosing a device, and shows conditional mismatch bar on preview-only overrides (12.4)", async () => {
     const patchSpy = vi
       .spyOn(client, "patchPublicUIPlacements")
       .mockResolvedValue({ status: "saved", revision: uIPlacementRevision("rev-11") });
@@ -400,18 +403,43 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
 
-    // Initial state: editing Web Desktop / preview Web Desktop, no mismatch
-    expect(host.querySelector('[data-testid="uil-editing-scope-badge"]')?.textContent).toContain("Web Desktop");
-    expect(host.querySelector('[data-testid="uil-preview-target-badge"]')?.textContent).toContain("Web Desktop");
+    // Initial state: single-row topbar, editing Web Desktop matches preview Web Desktop -> scope strip hidden!
+    const scopeTrigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!;
+    expect(scopeTrigger.dataset.activeScope).toBe("web:regular");
+    expect(host.querySelector('[data-testid="uil-scope-strip"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-scope-mismatch-notice"]')).toBeNull();
 
-    // Switch preview viewport to Phone -> editingScope stays Web Desktop
+    // Selecting a concrete device ("ios:compact" / iPhone) syncs BOTH editingScope AND preview cleanly (no mismatch!)
+    await act(async () => scopeTrigger.click());
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-value="ios:compact"]')!.click();
+    });
+    await flush();
+    expect(scopeTrigger.dataset.activeScope).toBe("ios:compact");
+    expect(host.querySelector('[data-testid="uil-scope-strip"]')).toBeNull();
+
+    // Switch back to Web Desktop (syncs back to web:regular + desktop preview)
+    await act(async () => scopeTrigger.click());
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-value="web:regular"]')!.click();
+    });
+    await flush();
+    expect(scopeTrigger.dataset.activeScope).toBe("web:regular");
+    expect(host.querySelector('[data-testid="uil-scope-strip"]')).toBeNull();
+
+    // Open unified Device dropdown and switch Preview-Only viewport to Phone -> editingScope stays Web Desktop & mismatch strip appears
+    await act(async () => scopeTrigger.click());
+    await flush();
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
     });
     await flush();
 
-    expect(host.querySelector<HTMLElement>('[data-testid="uil-scope-trigger"]')?.dataset.activeScope).toBe("web:regular");
+    expect(scopeTrigger.dataset.activeScope).toBe("web:regular");
+    expect(host.querySelector('[data-testid="uil-scope-strip"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-editing-scope-badge"]')?.textContent).toContain("Web Desktop");
     expect(host.querySelector('[data-testid="uil-preview-target-badge"]')?.textContent).toContain("Web Phone");
     const switchBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-switch-editing-scope-btn"]')!;
     expect(switchBtn).not.toBeNull();
@@ -425,26 +453,54 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     expect(patchSpy).toHaveBeenCalledTimes(1);
     expect(patchSpy.mock.calls[0][0].scope).toBe("web:regular");
 
-    // Click explicit one-click switch -> editingScope becomes web:compact & mismatch clears
+    // Click explicit one-click switch -> editingScope becomes web:compact & mismatch strip disappears
     await act(async () => switchBtn.click());
     await flush();
-    expect(host.querySelector<HTMLElement>('[data-testid="uil-scope-trigger"]')?.dataset.activeScope).toBe("web:compact");
-    expect(host.querySelector('[data-testid="uil-scope-mismatch-notice"]')).toBeNull();
+    expect(scopeTrigger.dataset.activeScope).toBe("web:compact");
+    expect(host.querySelector('[data-testid="uil-scope-strip"]')).toBeNull();
 
-    // Switch previewHost to iOS -> editingScope stays web:compact, mismatch suggests ios:compact (iPhone)
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-host-trigger"]')!.click();
-    });
+    // Switch Preview-Only host to iOS -> editingScope stays web:compact, mismatch suggests ios:compact (iPhone)
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-preview-host-option="ios"]')!.click();
     });
     await flush();
 
-    expect(host.querySelector<HTMLElement>('[data-testid="uil-scope-trigger"]')?.dataset.activeScope).toBe("web:compact");
+    expect(scopeTrigger.dataset.activeScope).toBe("web:compact");
     expect(host.querySelector('[data-testid="uil-preview-target-badge"]')?.textContent).toContain("iPhone");
     expect(
       host.querySelector<HTMLButtonElement>('[data-testid="uil-switch-editing-scope-btn"]')?.dataset.suggestedScope,
     ).toBe("ios:compact");
+  });
+
+  it("keeps the direction badge preview and search in sync with local toggle only while read-only", async () => {
+    const id = "core/navigation.conversation-row-direction-badge";
+    localStorage.setItem("persona.ui-layout.advanced-options", "1");
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(undefined);
+    vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue("unsupported");
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const input = host.querySelector<HTMLInputElement>('[data-testid="uil-search-input"]')!;
+    await act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "direction badge");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const preview = () => host.querySelector<HTMLElement>(`[data-ui-placement="${id}"]`);
+    const status = () => host.querySelector<HTMLElement>(`[data-search-result="${id}"]`)?.dataset.searchStatus;
+    expect(status()).toBe("visible");
+    expect(preview()).not.toBeNull();
+    expect(preview()?.dataset.uiGhost).toBeUndefined();
+    act(() => setSidebarRowDisplayOption("directionBadge", false));
+    expect(status()).toBe("hidden");
+    expect(preview()).toBeNull();
+
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(makeStudioSnapshot());
+    vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue(undefined);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    expect(status()).toBe("visible");
+    expect(preview()).not.toBeNull();
   });
 
   it("searches by trilingual aliases, dynamic extension pages, and hidden items, locating without changing editingScope (12.1)", async () => {
@@ -466,6 +522,14 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
 
     // 1. Alias search: "百分比" -> finds Context Meter
     await setQuery("百分比");
+    expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
+    // Enter and Escape that belong to an input method neither pick the result nor clear the words
+    const outside = vi.fn();
+    window.addEventListener("keydown", outside);
+    for (const key of ["Enter", "Escape"]) await acceptCandidate(searchInput, key);
+    window.removeEventListener("keydown", outside);
+    expect(outside).not.toHaveBeenCalled();
+    expect(searchInput.value).toBe("百分比");
     expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
 
     // 2. Alias search: "分支" -> finds Workspace & Branch; "额度" -> finds Quota; "权限" -> finds Permission Mode
@@ -509,11 +573,19 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await flush();
 
     expect(host.querySelector<HTMLElement>('[data-testid="uil-scope-trigger"]')?.dataset.activeScope).toBe("web:regular");
-    expect(host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-testid="uil-scope-mismatch-notice"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-preview-target-badge"]')?.textContent).toContain("Web Phone");
+
+    // 7. Integrated Region Directory button inside search browses all domains and jumps cleanly
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-locate-trigger"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-regions-directory"]')).not.toBeNull();
+    expect(host.querySelector('[data-locate-slot="core/conversation.header"]')).not.toBeNull();
   });
 
-  it("opens CopyDiffDialog with structured metrics & details and applies compatible ops atomically with target history (12.5)", async () => {
+  it("opens CopyDiffDialog with structured metrics & details via Tools menu and applies compatible ops atomically with target history (12.5)", async () => {
     const patchSpy = vi
       .spyOn(client, "patchPublicUIPlacements")
       .mockResolvedValue({ status: "saved", revision: uIPlacementRevision("rev-12") });
@@ -521,7 +593,10 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
 
-    // Open Copy to… menu and pick iPhone (ios:compact)
+    // Open Tools menu -> Copy to… -> pick iPhone (ios:compact)
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click();
+    });
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-copy-scope-trigger"]')!.click();
     });

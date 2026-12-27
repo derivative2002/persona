@@ -5,6 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { onDraftEvent } from "../../lib/drafts";
 import type { Session } from "../../lib/types";
 
 const hub = vi.hoisted(() => ({
@@ -74,23 +75,103 @@ afterEach(() => {
 });
 
 describe("All Persona chats rows", () => {
-  it("marks a pinned chat and the chat a to-do is being worked on, and nothing on the others", async () => {
-    hub.fetched = [conv("main"), conv("lead"), conv("with-todo", { todo: { id: "t1", title: "给物业的报修邮件" } }), conv("plain")];
+  it("keeps a row's More button visible where the device cannot hover (#40784)", async () => {
+    hub.fetched = [conv("main"), conv("plain")];
+    hub.state = { assistant: { machine_id: "server", main: "main", conversations: hub.fetched }, sessions: { server: hub.fetched } };
+    await mount();
+
+    const more = row("plain")?.parentElement?.querySelector(`button[aria-label='${t("assistant-history.more")}']`);
+    expect(more).not.toBeNull();
+    const classes = (more as HTMLElement).className.split(/\s+/);
+    // with a mouse: hidden until the row is hovered or the button is focused
+    expect(classes).toEqual(expect.arrayContaining(["sm:opacity-0", "sm:group-hover:opacity-100", "sm:focus-visible:opacity-100"]));
+    // on a touch screen group-hover never matches, so the button has to show by itself
+    expect(classes).toContain("[@media(hover:none)]:opacity-100");
+  });
+
+  it("distinguishes direction badges from ordinary pinned badges and to-do marks", async () => {
+    hub.fetched = [conv("main"), conv("lead"), conv("pinned"), conv("with-todo", { todo: { id: "t1", title: "给物业的报修邮件" } }), conv("plain")];
     hub.state = {
-      assistant: { machine_id: "server", main: "main", conversations: hub.fetched, leaders: ["lead"] },
+      assistant: {
+        machine_id: "server",
+        main: "main",
+        conversations: hub.fetched,
+        leaders: ["lead"],
+        pinned_conversations: [{ conversation_id: "pinned", machine_id: "server" }],
+      },
       sessions: { server: hub.fetched },
     };
     await mount();
 
-    expect(mark("lead", "row-pinned")).not.toBeNull();
-    expect(mark("lead", "row-pinned")?.getAttribute("title")).toBe(t("sidebar.pinned"));
+    expect(mark("lead", "row-direction")).not.toBeNull();
+    expect(mark("lead", "row-direction")?.getAttribute("title")).toBe(t("sidebar.direction_badge"));
+    expect(mark("lead", "row-pinned")).toBeNull();
+    expect(mark("pinned", "row-pinned")).not.toBeNull();
+    expect(mark("pinned", "row-pinned")?.getAttribute("title")).toBe(t("sidebar.pinned"));
+    expect(mark("pinned", "row-direction")).toBeNull();
     expect(mark("plain", "row-pinned")).toBeNull();
+    expect(mark("plain", "row-direction")).toBeNull();
     expect(mark("with-todo", "row-pinned")).toBeNull();
 
     // the to-do's title is what the mark says, as the sidebar row says it
     expect(mark("with-todo", "row-todo")?.getAttribute("aria-label")).toBe(t("sidebar.todo_tag", { title: "给物业的报修邮件" }));
     expect(mark("plain", "row-todo")).toBeNull();
     expect(mark("lead", "row-todo")).toBeNull();
+  });
+
+  it("says a draft left in a chat's box in place of its last message, as its sidebar row does, not while that box is open (#38161)", async () => {
+    hub.fetched = [
+      conv("main"),
+      conv("drafted", { last_text: "上次的回答" }),
+      conv("open-box", { last_text: "正在写的那个" }),
+      conv("plain", { last_text: "最近一条消息" }),
+    ];
+    hub.state = { assistant: { machine_id: "server", main: "main", conversations: hub.fetched }, sessions: { server: hub.fetched } };
+    localStorage.setItem("draft:server/drafted", "先跑一遍测试\n\n再看  覆盖率");
+    localStorage.setItem("draft:server/open-box", "写到一半");
+    const stop = onDraftEvent("server/open-box", () => {});
+    try {
+      await mount();
+      const draft = row("drafted")?.querySelector("[data-draft]");
+      expect(draft?.textContent).toBe("草稿：先跑一遍测试 再看 覆盖率");
+      expect(draft?.querySelector(".text-status-needs-ink")?.textContent).toBe("草稿：");
+      expect(row("drafted")?.textContent).not.toContain("上次的回答");
+      expect(row("open-box")?.querySelector("[data-draft]")).toBeNull();
+      expect(row("open-box")?.textContent).toContain("正在写的那个");
+      expect(row("plain")?.querySelector("[data-draft]")).toBeNull();
+      expect(row("plain")?.textContent).toContain("最近一条消息");
+    } finally {
+      stop();
+      localStorage.removeItem("draft:server/drafted");
+      localStorage.removeItem("draft:server/open-box");
+    }
+  });
+
+  it("shows both direction and pinned marks simultaneously on a pinned direction in orthogonal mode (#32533)", async () => {
+    hub.fetched = [conv("main"), conv("dir-pinned"), conv("dir-unpinned"), conv("plain-pinned")];
+    hub.state = {
+      assistant: {
+        machine_id: "server",
+        main: "main",
+        conversations: hub.fetched,
+        leaders: ["dir-pinned", "dir-unpinned"],
+        pinned_conversations: [
+          { conversation_id: "dir-pinned", machine_id: "server" },
+          { conversation_id: "plain-pinned", machine_id: "server" },
+        ],
+        conversation_pins_supported: true,
+        conversation_pins_orthogonal: true,
+      },
+      sessions: { server: hub.fetched },
+    };
+    await mount();
+
+    expect(mark("dir-pinned", "row-direction")).not.toBeNull();
+    expect(mark("dir-pinned", "row-pinned")).not.toBeNull();
+    expect(mark("dir-unpinned", "row-direction")).not.toBeNull();
+    expect(mark("dir-unpinned", "row-pinned")).toBeNull();
+    expect(mark("plain-pinned", "row-direction")).toBeNull();
+    expect(mark("plain-pinned", "row-pinned")).not.toBeNull();
   });
 });
 

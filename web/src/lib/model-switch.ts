@@ -3,16 +3,15 @@
 // composer open the panel when `/model` is entered. Applying sends POST …/modes {model} and then {effort}
 // (lib/session-panel.ts pickPlan), and the node types `/model <id>` into Claude Code through the same guards as a
 // message (server/internal/node/model_switch.go).
-import { t } from "../i18n";
 import { agentId, sessionAgent } from "./agent-kind";
-import { activityOf, backgroundWaiting, isStoppedAgent, sessionCan } from "./format";
+import { activityOf, isStoppedAgent, sessionCan } from "./format";
 import type { AgentModel } from "./launcher-models";
 import type { Session } from "./types";
 
 /** Whether `s` is a stopped or offline Claude Code terminal session whose permission mode, model,
  *  and effort can be saved now to take effect on its next start. */
 export function stoppedClaudeModes(s: Session | undefined): boolean {
-  if (!s || s.assistant || s.source_kind || s.agent_surface === "desktop") return false;
+  if (!s || s.assistant || s.source_kind || s.agent_surface === "desktop" || !sessionCan(s, "terminal")) return false;
   if (s.agent && s.agent !== "claude") return false;
   if (s.capabilities?.modes === false && s.capabilities?.model === false) return false;
   return isStoppedAgent(s) || activityOf(s) === "offline";
@@ -27,15 +26,6 @@ export function canSwitchModel(s: Session | undefined): boolean {
   if (s.source_kind) return false;
   if (s.agent && s.agent !== "claude") return false;
   return sessionCan(s, "send") && activityOf(s) !== "offline";
-}
-
-/** Why the model cannot be switched right now, "" when it can (the node refuses the same cases). Codex applies model
- *  and effort changes to the next turn without interrupting a running one. */
-export function modelBusy(s: Session): string {
-  if (agentId(sessionAgent(s).agent) === "codex") return "";
-  if (s.capabilities?.model && !s.pane_id && (s.source_kind === "claude_desktop" || s.capabilities.plugin_input)) return "";
-  const st = activityOf(s);
-  return (st === "working" && !backgroundWaiting(s)) || st === "needs_you" ? t("composer.busy") : "";
 }
 
 /** The node's name for the Codex App's launcher (#5726, server/internal/node/codexapp_new.go). */
@@ -94,7 +84,8 @@ export const isModelCommand = (draft: string) => draft.trim() === "/model";
 
 // ── opening the panel from the composer ──────────────────────────────────────
 
-type Opener = () => void;
+export type ModelPickerIntent = { intent: "switch-account"; launcher: string; model?: string };
+type Opener = (intent?: ModelPickerIntent) => void;
 const openers = new Map<string, Opener>();
 
 /** The model pill of the conversation `key` answers `/model` Enter with its panel; returns the unsubscribe. */
@@ -107,9 +98,10 @@ export function onModelPicker(key: string, open: Opener): () => void {
 
 /** Opens the conversation's model panel; false when it has none (the agent has no model switch): the composer then sends
  *  the text as it always did. */
-export function requestModelPicker(key: string): boolean {
+export function requestModelPicker(key: string, intent?: ModelPickerIntent): boolean {
   const open = openers.get(key);
   if (!open) return false;
-  open();
+  if (intent) open(intent);
+  else open();
   return true;
 }

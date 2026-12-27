@@ -10,10 +10,83 @@ flag and open the same saved reviews during the compatibility window (#30273).
 
 The program binds its HTTP socket before answering `initialize`. It reads the current time zone and language
 for each scheduling pass and each operation that needs them, without restarting or changing an operation already
-in progress. The zone is the one the manager names: the owner's, or the manager machine's own while the owner's is
-unset or invalid (`Manager.userLocation`). A name that does not load, or none from an older manager, reads UTC.
+in progress. The zone is the validated IANA name the manager publishes (`Hub.Timezone`). When the owner's zone is
+unset or invalid, the manager omits it and the program reads UTC (an older manager's `"Local"` name still loads).
 The appointment's availability supplies the time zone for quiet hours. Booking identity compares instants, not the
 displayed UTC offset.
+
+## Compare saved weeks in Assistant
+
+The standalone [Weekly Review marketplace package](../../extensions/weekly-review) offers
+four optional read tools in version 1.2. The installed provider must have these tools enabled.
+The standard built-in package keeps its existing behavior. No new review, meeting, call or
+notification is needed to compare history.
+
+| Ask Assistant | What the answer covers |
+| --- | --- |
+| “Compare the last two weekly reviews.” | The latest indexed ISO week and the week immediately before it. Specify two ISO weeks to compare a different pair. |
+| “Over the last six weeks, has unfinished work been piling up?” | Weekly counts, coverage and the latest value against the median of earlier comparable weeks. |
+| “Which items keep showing up as stalled? Show the titles here.” | Recurring labels in the latest visible stalled list. On supporting clients a separate card shows the titles and projects. |
+| “Which projects took up more of my work than four weeks ago? Show me their names.” | Tasks by project for the selected weeks, each project's latest share and its change in percentage points. |
+
+Trends and recurring items default to four calendar weeks. Both comparisons default
+to two. A range can span two to twelve calendar weeks, including gaps.
+The end week stays fixed even when it is missing, still being prepared or failed.
+The report keeps a measured zero distinct from an unavailable or disabled source.
+It compares local calendar windows with matching weekdays and cutoffs, so an hour
+lost or gained through daylight saving alone need not exclude a week. Overlaps
+and different cutoffs are reported without a numerical change.
+
+**How to read the figures**
+
+- **Completed** and **created** use the original review counts. **Stalled** includes
+  open items unchanged for at least three days as of that review's cutoff, including
+  the additional items counted under the displayed list.
+- **Worked on** sums the review's project groups, including its grouped remainder.
+  A task can appear in more than one week. These numbers cannot be added to count
+  distinct tasks across a month.
+- **Days with messages** and **weekend messages** come from the saved local hourly
+  counts. The busiest three hours use the same non-wrapping interval and earliest
+  tie break as the review. Sending messages is not a measure of time worked.
+- A median needs at least two comparable earlier measurements for that metric.
+  The range, sample count and change from the median appear alongside it.
+
+Repeated titles are leads for a follow-up. The same title and project may describe
+different tasks. An ambiguous pair appearing twice in one list is excluded. The
+review exposes at most eight stalled items, so a missing title proves nothing about
+completion. A warning identifies incomplete coverage.
+
+### Compare projects
+
+The `weeklyreview_projects` tool compares the latest week with the previous one.
+Set `end_week` and `against` to compare two specific ISO weeks. For a longer history
+use `weeks` in place of `against`. The first and last weeks define the change.
+At least two comparable earlier observations give a median and range. A project
+may appear only in the middle of the chosen history. The first twelve rows are
+ranked by the latest count, then the earlier count and then the saved name.
+The movement totals include every identifiable project.
+
+The saved effort page has room for six groups. With more projects, the last bar
+combines the remainder. A project missing from such a page has an unknown count.
+A complete page can establish a zero. Repeated, malformed and reserved labels stay
+out of the named list. All their tasks still contribute to the share denominator,
+including unassigned work. Shares are rounded to one decimal place before comparing
+percentage points. A week with no tasks has no defined share. Names match exactly,
+so changes in spelling or ownership can affect comparisons. Counts measure tasks
+and cannot establish how many hours someone spent on a project.
+
+### Private results
+
+The four tools are restricted to Assistant. Their text contains numbers, saved
+periods and explanations. Task titles, project labels, messages, meeting notes
+and narration stay out of the model text. Only an explicit request for titles
+(`show_titles`) or project names (`show_projects`) on a host with `tool_views` can
+return a plain, action-free list of matching labels. Version 1.2 sets `no_cache`
+on both lists. Version 1.1 omitted that instruction on the stalled-item list.
+Upgrading protects new results and does not clear any previously cached content.
+On an older host, open the saved reviews to see the entries. The reader verifies
+the index revision after loading the requested weeks, retries one concurrent
+replacement and rejects a second change.
 
 ## What a review is
 
@@ -102,8 +175,10 @@ never as instructions. A day with nothing to read needs no model call.
 
 - A whole day's digest is kept as `digest.<date>` for up to 35 days. Reuse requires the same source switches, time
   zone and language. A day not over yet (a review on Friday afternoon) is condensed up to the moment and not kept.
-  A truncated activity read leaves that day uncached and marks coverage incomplete instead of counting a partial
-  slice as a whole day. Other complete days remain usable.
+  A source cut short by its bound (a busy day always is: each Agent keeps its latest few turns) still feeds the
+  digest: the input names the cut-short parts as `incomplete`, the model ends with a point saying what the record
+  leaves out, and the kept digest lists them as `missing`. The sources page marks those sources incomplete. Failing
+  the day instead would lose it for good, since every retry meets the same bound (#34494).
 - While the review is scheduled (`enabled`), yesterday is digested from 03:00 each morning, so the week's review finds
   its days ready; a failed try waits an hour.
 - A day whose source cannot be read, or whose model call fails, is not kept: it is read again next time. The sources
@@ -278,6 +353,19 @@ settings and meeting controls need the module to be active.
 The installation's private storage holds settings, the index, complete reviews, digests, scheduling and notification
 markers, and the meeting clock. The manager owns the personal to-do, appointment and call receipt.
 
+### Meeting changes during rollback (#31852)
+
+People who move, finish or delete a meeting on v0.17.0 keep that change when the current Manager returns.
+During Phase A the Manager writes the appointment and its personal reminder together. Availability uses the
+reminder's current slot even before the first read of that booking. On read, the Manager verifies its writer
+lease and the installation before repairing a changed projection. The original binding and call receipts survive.
+
+The expected reminder ID in `todo_appointments.projected_todo_id` survives a deletion that clears `todo_id`.
+An empty string identifies an explicitly standalone booking. NULL means the writer predates the marker.
+If both IDs are NULL and a due time remains, the Manager withholds the call and keeps the row for diagnosis.
+A live personal reminder with a changed revision can supply a rollback edit. At equal revisions, divergent
+values require an already verified link. An unverified pair cannot authorize a call.
+
 ### Extension cutover (#30447)
 
 People upgrading keep their reviews, preferences and booked meetings, including when using an older app. The new
@@ -288,9 +376,15 @@ rings meetings; there is no second scheduler or dual write.
   and time zone. A missing preference is not evidence of a fresh install.
   Existing managers keep the default-on module unless disabled; a fresh install with no prior choice stays off.
   The separate automatic preparation preference still defaults to off.
-- Under the manager writer lease, the first import rebuilds the newest 26 index entries from live weekly records,
+- Under the manager writer lease, the first import rebuilds up to 26 index entries from live weekly records,
   stores large reviews as complete key-bound blobs, and adopts open personal appointments and their calls in place,
   including bookings retained while regenerating a `preparing` review.
+  Booked and preparing reviews take priority over the previous clock and ordinary history. If one cannot
+  be indexed, the import rolls back. The clock breaks ties before the newest remaining weeks are selected.
+  For a partial import, inspect the `weekly-review` row in `extension_import_sources` whose `setting` is
+  `migrations.weekly_review.v1.history`. Its `imported` count and `omitted` map cover review records only.
+  Each omitted week names the limiting budget (`history_limit`, `data_limit`, `index_limit`) or bad input
+  (`invalid_week`, `invalid_review`). Look up the original under `weekly_review.review.<week>` in the same table.
   The installation, activation, storage and `migrations.weekly_review.v1` commit together. The marker outlives purge;
   a later install starts empty. A failed import leaves the source untouched and the slot unavailable until a retry
   on registry load. An existing installation wins without replaying the old settings.

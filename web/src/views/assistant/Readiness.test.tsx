@@ -25,7 +25,7 @@ vi.mock("../../lib/store", async (importOriginal) => {
   };
 });
 
-const { PersonaAssistant } = await import("../PersonaAssistant");
+const { PersonaAssistant } = await import("../shell/overlays/PersonaAssistant");
 const { resetReadiness, actionLabel } = await import("../../lib/readiness");
 const { getState } = await import("../../lib/store");
 
@@ -299,6 +299,29 @@ describe("the main conversation's readiness", () => {
     expect(retryBtn).toBeDefined();
     await act(async () => retryBtn!.click());
     expect(onRetry).toHaveBeenCalledTimes(1);
+    act(() => cardRoot.unmount());
+    cardHost.remove();
+  });
+
+  it("keeps Retry busy while what it started runs, and takes no second press meanwhile", async () => {
+    const { FailureCard } = await import("./Readiness");
+    let done!: () => void;
+    const onRetry = vi.fn(() => new Promise<void>((r) => (done = r)));
+    const cardHost = document.createElement("div");
+    document.body.append(cardHost);
+    const cardRoot = createRoot(cardHost);
+    await act(async () => {
+      cardRoot.render(<FailureCard failure={{ code: "node_reconnecting", error: "与电脑的连接正在重连", retryable: true }} onClose={() => {}} onHelp={() => {}} onRetry={onRetry} />);
+    });
+    const retryBtn = () => [...cardHost.querySelectorAll("button")].find((b) => b.textContent?.includes("重试"))!;
+    await act(async () => retryBtn().click());
+    expect(retryBtn().getAttribute("aria-busy")).toBe("true");
+    expect(retryBtn().disabled).toBe(true);
+    await act(async () => retryBtn().click());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    await act(async () => done());
+    expect(retryBtn().getAttribute("aria-busy")).toBeNull();
+    expect(retryBtn().disabled).toBe(false);
     act(() => cardRoot.unmount());
     cardHost.remove();
   });

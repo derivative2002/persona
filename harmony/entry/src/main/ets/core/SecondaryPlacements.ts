@@ -1,13 +1,13 @@
-import { harmonyPlacementRows, nativeActionOrder, nativePlacementActions, placementResetPatch,
-  placementVisibilityPatch } from './UIPlacementProjection';
+import { harmonyPlacementRows, harmonyPlacementScope, nativeActionOrder, nativePlacementActions, placementResetPatch,
+  placementVisibilityPatch, resolveUIPlacementBuckets, scopedOverride } from './UIPlacementProjection';
 import type { NativePlacementActions, UIPlacementChoice, UIPlacementFormFactor, UIPlacementOption, UIPlacementRegion,
   UIPlacementRow } from './UIPlacementProjection';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
-import type { UIPlacementID, UIPlacementOp, UIPlacementPatch, UIPlacementVisibility } from '../models/UIPlacementsWire';
+import type { UIPlacementBucket, UIPlacementID, UIPlacementOp, UIPlacementPatch, UIPlacementTarget, UIPlacementVariantChoices, UIPlacementVisibility } from '../models/UIPlacementsWire';
 
-export type SecondaryPlacementGroup = 'inbox' | 'tasks' | 'agents' | 'terminal' | 'files';
-export type SecondaryPlacementSection = 'inboxList' | 'inboxDetail' | 'taskBoard' | 'taskDetail' |
+export type SecondaryPlacementGroup = 'sidebar' | 'inbox' | 'tasks' | 'agents' | 'terminal' | 'files';
+export type SecondaryPlacementSection = 'sidebarConversations' | 'inboxList' | 'inboxDetail' | 'taskBoard' | 'taskDetail' |
   'agentDirectory' | 'agentRow' | 'worktree' | 'agentHistory' | 'terminal' | 'filePreview' | 'fileBrowser' | 'workspaceTabs';
 
 interface SecondaryOption extends UIPlacementOption {
@@ -30,13 +30,17 @@ function option(id: UIPlacementID, label: string, defaultVisibility: UIPlacement
 
 function region(section: SecondaryPlacementSection, group: SecondaryPlacementGroup, id: string, label: string,
   options: SecondaryOption[]): SecondaryRegion {
-  return { section, group, label, region: { id, entries: options.map((action: SecondaryOption) => action.id), variants: [] },
+  const variants = section === 'sidebarConversations' ? ['default', 'three-column'] : [];
+  return { section, group, label, region: { id, entries: options.map((action: SecondaryOption) => action.id), variants },
     options };
 }
 
 // Bundled positions keep the native arrangement before a Hub accepts the catalog binding.
 // The Manager recommendation supplies the live binding inventory and accepted edits.
 const regions: SecondaryRegion[] = [
+  region('sidebarConversations', 'sidebar', 'core/navigation.sidebar-conversations', 'conversation_layout_conversation_list', [
+    option('core/navigation.conversation-row-direction-badge', 'conversation_layout_direction_badge', 'hidden'),
+  ]),
   region('inboxList', 'inbox', 'core/inbox.list-toolbar', 'conversation_layout_inbox_list', [
     option('core/inbox.filters', 'agent_filter_button'),
     option('core/inbox.search', 'search'),
@@ -159,6 +163,12 @@ export function secondaryPlacementLayout(read: UIPlacementRead | undefined, form
   return nativePlacementActions(read, value.region, formFactor, optionsFor(value, formFactor), false);
 }
 
+export function showDirectionBadges(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor,
+  orthogonalPins: boolean): boolean {
+  return orthogonalPins && secondaryPlacementLayout(read, formFactor, 'sidebarConversations')
+    .visibility.get('core/navigation.conversation-row-direction-badge') === 'pinned';
+}
+
 export function secondaryPlacementRows(read: UIPlacementRead | undefined, formFactor: UIPlacementFormFactor,
   status: UIPlacementEditorStatus, section: SecondaryPlacementSection): UIPlacementRow[] {
   const value = regionFor(section);
@@ -171,12 +181,117 @@ export function secondaryPlacementPatch(read: UIPlacementRead, formFactor: UIPla
   return placementVisibilityPatch(read, regionFor(section).region, formFactor, id, choice, true);
 }
 
+export type SidebarConversationVariant = 'default' | 'three-column';
+export type SidebarConversationVariantChoice = SidebarConversationVariant | 'restore';
+
+export interface SidebarConversationVariantEditor {
+  variant: SidebarConversationVariant;
+  choices: SidebarConversationVariantChoice[];
+}
+
+function sidebarConversationScopes(formFactor: UIPlacementFormFactor): string[] {
+  return ['global', formFactor, harmonyPlacementScope(formFactor)];
+}
+
+/**
+ * Resolve the effective HarmonyOS sidebar conversation layout (#41320):
+ * 1. An explicit `ui_placements` override (`default` / `compact` / `three-column`) always wins.
+ * 2. Otherwise, if the retired `sidebar_derived_nav` lab was enabled (server `true` or legacy local storage `"1"`),
+ *    preserve `three-column`.
+ * 3. Otherwise default to single-column (`default`).
+ */
+export function sidebarConversationsVariant(
+  read: UIPlacementRead | undefined,
+  formFactor: UIPlacementFormFactor,
+  legacyServerOptIn?: boolean,
+  legacyLocalOptIn?: boolean,
+): SidebarConversationVariant {
+  const sidebarRegion = regionFor('sidebarConversations').region;
+  const scopes = sidebarConversationScopes(formFactor);
+  if (read) {
+    let explicitVariant: string | undefined = undefined;
+    for (const scope of scopes) {
+      const bucket: UIPlacementBucket | undefined = read.layout.overrides.find(
+        (candidate: UIPlacementBucket) => candidate?.scope === scope && candidate.region_id === sidebarRegion.id,
+      );
+      if (bucket?.variant !== undefined) explicitVariant = bucket.variant;
+    }
+    if (explicitVariant === 'three-column') return 'three-column';
+    if (explicitVariant === 'default' || explicitVariant === 'compact') return 'default';
+  }
+  if (legacyServerOptIn === true || legacyLocalOptIn === true) {
+    return 'three-column';
+  }
+  return 'default';
+}
+
+export function isSidebarThreeColumnActive(
+  read: UIPlacementRead | undefined,
+  formFactor: UIPlacementFormFactor,
+  legacyServerOptIn?: boolean,
+  legacyLocalOptIn?: boolean,
+): boolean {
+  return sidebarConversationsVariant(read, formFactor, legacyServerOptIn, legacyLocalOptIn) === 'three-column';
+}
+
+export function sidebarConversationsVariantEditor(
+  read: UIPlacementRead | undefined,
+  formFactor: UIPlacementFormFactor,
+  legacyServerOptIn?: boolean,
+  legacyLocalOptIn?: boolean,
+): SidebarConversationVariantEditor | undefined {
+  if (!read?.recommendation.digest || !Array.isArray(read.recommendation.variant_choices)) return undefined;
+  const sidebarRegion = regionFor('sidebarConversations').region;
+  const scopes = sidebarConversationScopes(formFactor);
+  let offered: string[] | undefined = undefined;
+  for (const scope of scopes) {
+    const choice: UIPlacementVariantChoices | undefined = read.recommendation.variant_choices.find(
+      (candidate: UIPlacementVariantChoices) => candidate?.scope === scope && candidate.region_id === sidebarRegion.id,
+    );
+    if (Array.isArray(choice?.variants)) offered = choice!.variants;
+  }
+  if (!offered) return undefined;
+  const choices: SidebarConversationVariantChoice[] = [];
+  if (offered.includes('default')) choices.push('default');
+  if (offered.includes('three-column')) choices.push('three-column');
+  if (choices.length < 2) return undefined;
+  const local = scopedOverride(read, sidebarRegion, formFactor);
+  if (local?.variant === 'default' || local?.variant === 'three-column') {
+    choices.push('restore');
+  }
+  return {
+    variant: sidebarConversationsVariant(read, formFactor, legacyServerOptIn, legacyLocalOptIn),
+    choices,
+  };
+}
+
+export function sidebarConversationsVariantPatch(
+  read: UIPlacementRead,
+  formFactor: UIPlacementFormFactor,
+  choice: SidebarConversationVariantChoice,
+): UIPlacementPatch | undefined {
+  if (!sidebarConversationsVariantEditor(read, formFactor)?.choices.includes(choice)) return undefined;
+  const sidebarRegion = regionFor('sidebarConversations').region;
+  const target: UIPlacementTarget = { scope: harmonyPlacementScope(formFactor), region_id: sidebarRegion.id };
+  const operations: UIPlacementOp[] = choice === 'restore'
+    ? [{ op: 'clear_override', target, leaf: 'variant' }]
+    : [{ op: 'set_variant', target, variant: choice }];
+  return { owner: read.layout.owner, revision: read.layout.revision, operations };
+}
+
 export function secondaryPlacementReset(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
   group: SecondaryPlacementGroup): UIPlacementPatch | undefined {
   const operations: UIPlacementOp[] = [];
   for (const section of secondaryPlacementSections(group)) {
-    const patch = placementResetPatch(read, regionFor(section).region, formFactor);
+    const reg = regionFor(section).region;
+    const patch = placementResetPatch(read, reg, formFactor);
     if (patch) operations.push(...patch.operations);
+    if (section === 'sidebarConversations') {
+      const local = scopedOverride(read, reg, formFactor);
+      if (local?.variant !== undefined && resolveUIPlacementBuckets(reg, formFactor, read.recommendation.baseline)) {
+        operations.push({ op: 'clear_override', target: { scope: harmonyPlacementScope(formFactor), region_id: reg.id }, leaf: 'variant' });
+      }
+    }
   }
   return operations.length > 0 ? { owner: read.layout.owner, revision: read.layout.revision, operations } : undefined;
 }

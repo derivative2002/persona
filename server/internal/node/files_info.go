@@ -4,30 +4,16 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/user"
 	"path/filepath"
-	"strconv"
-	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/machineops/local/fileinfo"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 // The file page's Info sheet (#5827, docs/protocol/protocol.md "File details and links"): fs.stat with detail adds what
-// Finder's Get Info shows: the permission bits, the owner and group, the times, a folder's number of items, and for a
-// symlink what it says, where it leads and whether that is there, and for a file the type the file page opens it as (its
-// first bytes read where the name cannot tell, #7974). Nothing is read that fs.stat would refuse: the path passes the
-// same guard, and a link is looked at as itself first (its folder resolved, the link not followed).
-
-// maxInfoItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
-const maxInfoItems = 10000
-
-// fileOwner is the uid, gid and the times only the system's own stat has (fileInfoSys, per platform).
-type fileOwner struct {
-	uid, gid   int
-	ok         bool
-	ctime      time.Time
-	birth      time.Time // zero where the file system or the platform does not keep it
-	birthKnown bool
-}
+// Finder's Get Info shows. The platform stat/name/count core lives in machineops/local/fileinfo; this file keeps the
+// Node path guard and the PathStat projection.
 
 func (n *Node) statDetail(asked, cwd string) PathStat {
 	s := PathStat{Path: asked, Kind: "missing"}
@@ -79,108 +65,34 @@ func (n *Node) statDetail(asked, cwd string) PathStat {
 		s.Kind = "link"
 	case info.IsDir():
 		s.Kind = "dir"
-		s.Items, s.ItemsMore = countItems(at)
+		s.Items, s.ItemsMore = fileinfo.CountItems(at)
 	default:
 		// A device node, socket or pipe is "device"/"other", never a regular file card (#ux-review D8).
-		s.Kind = pathKindOf(info.Mode(), false)
+		s.Kind = workspace.PathKindOf(info.Mode(), false)
 		if s.Kind == "file" {
 			s.Size = info.Size()
 			if info.Mode().IsRegular() {
-				s.Mime = mimeAt(p, at)
+				s.Mime = workspace.MimeAt(p, at)
 			}
 		}
 	}
-	mode := unixMode(info.Mode())
+	mode := fileinfo.UnixMode(info.Mode())
 	s.Mode = &mode
 	mt := info.ModTime()
 	s.ModTime = &mt
-	if o := fileInfoSys(info, at); o.ok {
-		s.Owner, s.Group = userName(o.uid), groupName(o.gid)
-		if !o.ctime.IsZero() {
-			s.ChangeTime = &o.ctime
+	if o := fileinfo.Sys(info, at); o.OK() {
+		s.Owner, s.Group = fileinfo.UserName(o.UID()), fileinfo.GroupName(o.GID())
+		if ctime := o.ChangeTime(); !ctime.IsZero() {
+			s.ChangeTime = &ctime
 		}
-		if o.birthKnown && !o.birth.IsZero() {
-			s.BirthTime = &o.birth
+		if birth := o.Birth(); o.BirthKnown() && !birth.IsZero() {
+			s.BirthTime = &birth
 		}
-	} else if bt := o.birth; o.birthKnown && !bt.IsZero() { // Windows: no owner here, a creation time
-		s.BirthTime = &bt
+	} else if birth := o.Birth(); o.BirthKnown() && !birth.IsZero() { // Windows: no owner here, a creation time
+		s.BirthTime = &birth
 	}
 	return s
 }
 
-// unixMode is a FileMode's permission bits as chmod takes them, with setuid, setgid and sticky.
-func unixMode(m fs.FileMode) int {
-	bits := int(m.Perm())
-	if m&fs.ModeSetuid != 0 {
-		bits |= 0o4000
-	}
-	if m&fs.ModeSetgid != 0 {
-		bits |= 0o2000
-	}
-	if m&fs.ModeSticky != 0 {
-		bits |= 0o1000
-	}
-	return bits
-}
-
-// countItems counts a folder's entries, up to maxInfoItems (more: true).
-func countItems(dir string) (*int, bool) {
-	f, err := os.Open(dir)
-	if err != nil {
-		return nil, false
-	}
-	defer f.Close()
-	count := 0
-	for count <= maxInfoItems {
-		names, err := f.Readdirnames(1000)
-		count += len(names)
-		if err != nil {
-			break
-		}
-	}
-	if count > maxInfoItems {
-		c := maxInfoItems
-		return &c, true
-	}
-	return &count, false
-}
-
-var (
-	namesMu sync.Mutex
-	users   = map[int]string{}
-	groups  = map[int]string{}
-)
-
-// userName is a uid's name: this process's own user from user.Current (which also works without cgo), others from the
-// system's tables, else the number.
-func userName(uid int) string {
-	namesMu.Lock()
-	defer namesMu.Unlock()
-	if name, ok := users[uid]; ok {
-		return name
-	}
-	name := strconv.Itoa(uid)
-	if uid == os.Getuid() {
-		if u, err := user.Current(); err == nil && u.Username != "" {
-			name = u.Username
-		}
-	} else if u, err := user.LookupId(name); err == nil && u.Username != "" {
-		name = u.Username
-	}
-	users[uid] = name
-	return name
-}
-
-func groupName(gid int) string {
-	namesMu.Lock()
-	defer namesMu.Unlock()
-	if name, ok := groups[gid]; ok {
-		return name
-	}
-	name := strconv.Itoa(gid)
-	if g, err := user.LookupGroupId(name); err == nil && g.Name != "" {
-		name = g.Name
-	}
-	groups[gid] = name
-	return name
-}
+// fileChangeTime forwards to fileinfo.ChangeTime for root callers outside this slice.
+func fileChangeTime(info os.FileInfo) time.Time { return fileinfo.ChangeTime(info) }

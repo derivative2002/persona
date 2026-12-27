@@ -38,6 +38,13 @@ func init() {
 			}
 			return c
 		},
+		NewWithTokens: func(appID string, tokens botcard.TokenSource, domain string, h *http.Client) botport.Client {
+			c := feishubot.NewWithTokens(appID, tokens, domain)
+			if h != nil {
+				c = c.WithHTTP(h)
+			}
+			return c
+		},
 		NewConn: func(api botport.Client, handler botcard.Handler, logf func(string, ...any)) botport.Conn {
 			return feishubot.NewConn(api.(*feishubot.Client), handler, logf)
 		},
@@ -66,7 +73,9 @@ func init() {
 			return meetingbot.NewService(h)
 		},
 	})
-	larkhost.Provide(lark.Module{}.Info().ID, func(h larkhost.Host) larkhost.Layer { return lark.New(h) })
+	larkhost.Provide(lark.Module{}.Info().ID, func(h larkhost.Host, given larkhost.Start) larkhost.Layer {
+		return lark.New(h, lark.Start(given))
+	})
 	cliport.Provide(lark.Module{}.Info().ID, cliport.Provider{
 		NewRunner:    func(cfg cliwire.Config) cliport.Runner { return larkcli.New(cfg) },
 		NewConnector: func(cfg cliwire.Config) cliport.Connector { return larkconnector.New(cfg) },

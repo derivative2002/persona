@@ -37,6 +37,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import persona.feature.settings.detectedPhoneSystem
+import persona.platform.phonetools.control.PhoneControlAccessibilityRecovery
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /**
@@ -121,6 +122,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     override val compatibility: StateFlow<HubCompat> = mutableCompatibility.asStateFlow()
     override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
     private var started = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var startup: Job? = null
     /**
      * Live cadence: the app is in front, the floating capsule is usable on an unlocked screen, or the digital assistant
@@ -225,11 +227,19 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
             send(session, text, clientMessageId, clearDraft, launcher, model, null)
         override suspend fun send(
             session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?, via: String?,
+        ) = send(session, text, clientMessageId, clearDraft, launcher, model, via, emptyList())
+        override suspend fun send(
+            session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?,
+            via: String?, images: List<persona.core.contracts.ImagePayload>,
+        ) = send(session, text, clientMessageId, clearDraft, launcher, model, via, images, null)
+        override suspend fun send(
+            session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?,
+            via: String?, images: List<persona.core.contracts.ImagePayload>, steer: Boolean?,
         ) {
             gate.withLock {
                 val group = groupOf(session.machineId) ?: throw IllegalStateException(AppText.get(R.string.app_error_pair_first))
                 checkNotNull(group.data) { AppText.get(R.string.app_error_pair_first) }.messages.send(
-                    GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model, via)
+                    GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model, via, images, steer)
             }
         }
         override suspend fun sendApplyingSwitch(session: SessionKey, text: String, clientMessageId: String) {
@@ -278,12 +288,14 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         appForeground = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         foreground = appForeground || capsuleAttention || assistAttention
         scope.launch(Dispatchers.Main) { AssistOverlayPresence.visible.collect(::setAssistAttention) }
-        manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+        val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = refreshNetwork()
             override fun onLost(network: Network) = refreshNetwork()
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = refreshNetwork()
             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = refreshNetwork()
-        })
+        }
+        manager.registerDefaultNetworkCallback(callback)
+        networkCallback = callback
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 clearUnversionedPairingData(app)
@@ -298,6 +310,26 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         // Publish the barrier before the restore can begin, so settled() cannot miss it.
         startup = job
         job.start()
+    }
+
+    internal fun stop() {
+        if (!started) return
+        started = false
+        val job = startup
+        job?.cancel()
+        val callback = networkCallback
+        networkCallback = null
+        try {
+            ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
+            try {
+                callback?.let(manager::unregisterNetworkCallback)
+            } catch (_: IllegalArgumentException) {
+                // The callback was already unregistered.
+            }
+            runBlocking { withTimeoutOrNull(2_000) { job?.join() } }
+        } finally {
+            ways.close()
+        }
     }
 
     private fun failClosed() {
@@ -327,14 +359,24 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
      * Replaces every pairing with [credentials] (already verified and encrypted by the pairing flow); [access] is the
      * Cloudflare Access service token the pairing was made with.
      */
-    suspend fun pair(credentials: HubCredentials, access: HubAccess? = null) = gate.withLock {
-        addLocked(credentials, access = access, replaceAll = true)
+    suspend fun pair(
+        credentials: HubCredentials,
+        access: HubAccess? = null,
+        hubName: String? = null,
+        mesh: List<MeshHub>? = null,
+    ) = gate.withLock {
+        addLocked(credentials, hubName = hubName, access = access, mesh = mesh, replaceAll = true)
         app.pairings.clear()
     }
 
     /** Adds a hub next to the existing ones: into the group its mesh puts it in, else as a new group. */
-    suspend fun addHub(credentials: HubCredentials, access: HubAccess? = null): String? = gate.withLock {
-        addLocked(credentials, access = access).also { app.pairings.clear() }
+    suspend fun addHub(
+        credentials: HubCredentials,
+        access: HubAccess? = null,
+        hubName: String? = null,
+        mesh: List<MeshHub>? = null,
+    ): String? = gate.withLock {
+        addLocked(credentials, hubName = hubName, access = access, mesh = mesh).also { app.pairings.clear() }
     }
 
     private suspend fun pairLegacyLocked(pairing: Pairing) {
@@ -348,7 +390,11 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     }
 
     private suspend fun addLocked(
-        credentials: HubCredentials, hubName: String? = null, access: HubAccess? = null, replaceAll: Boolean = false,
+        credentials: HubCredentials,
+        hubName: String? = null,
+        access: HubAccess? = null,
+        mesh: List<MeshHub>? = null,
+        replaceAll: Boolean = false,
     ): String? {
         require(credentials.hubAddress.isNotBlank() && credentials.deviceToken.isNotBlank())
         val saved = try {
@@ -374,7 +420,15 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
             .distinctBy { endpointKey(it.url) }.map { it.url }
         if (replaceAll) cleanupLocked()
         val stored = dataStore.storeHub(credentials.copy(candidateAddresses = addresses), access, overrides)
-        val change = dataStore.change { it.addPairedHub(StoredScope.of(stored), hubName, System.currentTimeMillis()) }
+        val now = System.currentTimeMillis()
+        val change = dataStore.change { doc ->
+            val added = doc.addPairedHub(StoredScope.of(stored), hubName, now)
+            if (mesh.isNullOrEmpty()) added
+            else {
+                val learned = added.document.learn(credentials.hubId, hubName, mesh, now)
+                RegistryChange(learned.document, erasures(doc, learned.document), learned.group ?: added.group)
+            }
+        }
         lastRevoked = false
         applyLocked(change.document, change.erase)
         return change.group
@@ -391,6 +445,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         // makes the hub drop this device's pushes and Live Activities; forgetting it here does not. The local cleanup
         // runs either way, so a hub that cannot be reached is not a reason to stay paired.
         revokeOnHubsLocked()
+        // Invalidate the recovery mirror before closing runtimes so a late settings write from the closing
+        // pairing cannot win the race and restore the master switch.
+        PhoneControlAccessibilityRecovery.onPairingClosed(app, null)
         closeAllLocked()
         persona.platform.notify.Notify.disconnect(app)
         ways.retain(emptySet())
@@ -469,6 +526,18 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                 current.value = null
                 app.showHub(null)
             }
+            // Retire the closing runtimes' recovery ownership before they close. A group can reopen with the same
+            // persistent storage scope (its home hub changed); that scope must stay eligible for the new runtime, so
+            // only a scope absent from the new document (and not waiting in a group move) is permanently erased.
+            val retainedStoragePaths = (document.groups.map { it.storage.path } +
+                document.moves.map { it.storage.path }).toSet()
+            leaving.map { it.data?.scope }.filterNotNull().distinct().forEach { scope ->
+                PhoneControlAccessibilityRecovery.onPairingClosed(
+                    app,
+                    scope,
+                    storageRetained = scope.path in retainedStoragePaths,
+                )
+            }
             leaving.forEach { beforeClose(it) }
             leaving.forEach { closeLocked(it) }
         }
@@ -477,7 +546,24 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
             val _ = runCatching {
                 persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScopes(erase.map { it.scope.path })
             }
-            try { dataStore.erase(erase) } catch (_: Exception) { Log.w("ConnectionRuntime", "Erasure deferred until restart") }
+            val erasedScopes = runCatching {
+                dataStore.erase(erase)
+                erase
+            }.getOrElse {
+                Log.w("ConnectionRuntime", "Erasure deferred until restart")
+                emptyList()
+            }
+            // Mirror the full scope erasure for remote-control recovery: a removed group must not leave a stale
+            // switch/intent that restores accessibility after the pairing is gone. The recovery object itself
+            // distinguishes a non-owner scope from the live one and only rejects the removed scope's late writes.
+            erasedScopes.forEach { erasure ->
+                // Only Erase.All means the scope (and its runtime) is gone. Erase.Credentials removes one hub from
+                // a still-live multi-hub group, and Erase.Data moves group data during a merge while the pairing
+                // remains; neither invalidates the pairing-owned recovery mirror.
+                if (erasure.erase == Erase.All) {
+                    PhoneControlAccessibilityRecovery.onPairingClosed(app, erasure.scope.scope)
+                }
+            }
         }
         val pairedHubs = document.groups.flatMap { group -> group.hubs.map { it.hubId } }.toSet()
         pairedTunnels.update { it.filterKeys(pairedHubs::contains) }

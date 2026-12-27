@@ -6,54 +6,24 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// assistant.main_compact_window (#7314): the main conversation is compacted at about this many tokens instead of its
-// model's whole window. It runs all day, so every turn re-reads its context and a start after the prompt cache expired
-// rewrites all of it; on a 1M model it was compacted only at 750K when idle, or near 1M by Claude Code. A direction's
-// lead conversation (assistant.leaders, supervise_leader.go) is held to it too (#15318): it runs on the main chat's
-// launcher, and the supervision messages of the tasks it hands out wake it so often that it was seldom idle long enough
-// for the idle compaction, so leads grew to 750K-970K before anything compacted them. The manager sends the window with
-// the starts and messages of those conversations (the main one's next to is_main); the node applies it to the
-// conversation it came with, on a managed launcher or an unmanaged native Claude Code launcher whose declared window
-// is larger or undeclared (node/assistant_compaction_policy.go capWindow). Every other conversation and every Agent
-// keeps its launcher's window.
-const (
-	defaultMainCompactWindow = 400_000
-	// minMainCompactWindow: the main conversation's fixed part (instructions, tools, the snapshot) is tens of thousands of
-	// tokens and Claude Code compacts about 33K short of the window, so a smaller window would compact every few turns.
-	minMainCompactWindow = 100_000
-	// maxMainCompactWindow only catches a mistyped number: a window at or above the model's changes nothing.
-	maxMainCompactWindow = 10_000_000
-)
+const defaultMainCompactWindow = maincompact.DefaultWindow
 
-func validMainCompactWindow(w int) bool {
-	return w == 0 || w >= minMainCompactWindow && w <= maxMainCompactWindow
-}
+func validMainCompactWindow(w int) bool { return maincompact.ValidWindow(w) }
 
-// mainCompactWindowOf is the window in effect: the saved one, else defaultMainCompactWindow; 0 follows the launcher.
-func mainCompactWindowOf(v Settings) int {
-	if w := v.MainCompactWindow; w != nil && validMainCompactWindow(*w) {
-		return *w
-	}
-	return defaultMainCompactWindow
-}
+func mainCompactWindowOf(v Settings) int { return maincompact.GlobalWindow(v.MainCompactWindow) }
 
-// putMainCompactWindow puts the window in effect into p, a start or message for the main conversation (its is_main) or
-// for a direction's lead conversation (lead: isLeader); another conversation's carries none.
-func putMainCompactWindow(cfg Settings, p map[string]any, lead bool) {
-	if main, _ := p["is_main"].(bool); main || lead {
-		p["main_compact_window"] = mainCompactWindowOf(cfg)
-	} else {
-		delete(p, "main_compact_window")
-	}
+func putMainCompactWindow(ctx context.Context, s *Service, cfg Settings, machine, sid string, p map[string]any, tracked bool) {
+	s.models().PutMainCompactWindow(ctx, mainCompactWindowOf(cfg), machine, sid, p, tracked)
 }
 
 func (s *Service) setMainCompactWindow(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	var n *int // null is refused, not read as 0: that would turn the cap off
 	if err := json.Unmarshal(v, &n); err != nil || n == nil || !validMainCompactWindow(*n) {
-		return nil, errors.New("value must be 0 (follow the launcher) or a whole number of tokens, 100000–10000000")
+		return nil, maincompact.ErrInvalidWindow
 	}
 	w := *n
 	before := mainCompactWindowOf(s.settings(ctx))

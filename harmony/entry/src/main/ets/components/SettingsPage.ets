@@ -1,3 +1,5 @@
+import { SelectiveBackgroundUnreadRow } from './PhoneAgentSettingsPage';
+import { pendingModelNote } from '../core/QueuedModelChange';
 import { DeviceMark } from '../design/DeviceMark';
 import type { MachinePlatform } from '../models/DeviceIdentity';
 import { machinePlatform } from '../models/DeviceIdentity';
@@ -20,6 +22,12 @@ import { nativeNotifications, NativeNotifications } from '../platform/NativeNoti
 import { listScheduleTemplates } from '../core/ScheduleTemplates';
 import type { ScheduleTemplate } from '../core/ScheduleTemplates';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
+import { evaluateDefaultLauncherHealth } from '../core/LauncherFleetHealth';
+import type { DefaultLauncherHealthReport } from '../core/LauncherFleetHealth';
+import {
+  formatExtensionTurnOffWarningMessage,
+  parseExtensionTurnOffWarnings
+} from '../core/LarkBotTokenSource';
 import { SpeedOption, speedOptionsForSession } from '../core/ModelSpeed';
 import {
   applyTriageSwitch,
@@ -51,6 +59,22 @@ import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
 import { INTEGRATIONS_MANAGER_HEADER, parseSettingsMovedConflict } from '../core/IntegrationsV2';
 import { extractCodeIntelContributionsFromExtension } from '../core/CodeIntelligence';
 import { ScheduleTagBadges, ScheduleTagEditor, ScheduleTagFilter } from './ScheduleTags';
+import {
+  decodeScheduledRunPhase,
+  parseScheduledRunRecord,
+  resolveScheduleExecutionSummary,
+  resolveScheduledRunChatTarget,
+  resolveTaskLastOutcome,
+  scheduledRunPhaseLabelKey,
+  scheduledRunPhaseTone
+} from '../core/ScheduledRunOutcomes';
+import type { ScheduledRunPhase } from '../core/ScheduledRunOutcomes';
+import {
+  ackableTimestampForRoutineRun,
+  normalizeTimestampToIso,
+  projectRoutineRunOutcomes
+} from '../core/MainChatBackgroundDetach';
+import type { RoutineRunOutcomeProjection, ScheduledRunSummaryEntry } from '../core/MainChatBackgroundDetach';
 import { CronScheduleEditor } from './CronScheduleEditor';
 import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
 import { MeetingTapesPage } from './MeetingTapesPage';
@@ -194,6 +218,7 @@ export struct SettingsPage {
   @Local sessionModel: string = '';
   @Local serviceTier: string = '';
   @Local scheduleEditOpen: boolean = false;
+  private markRoutinesSeenToken: number = 0;
   @Local extensionPreviewOpen: boolean = false;
   @Local licenseNoticesOpen: boolean = false;
   @Local savedPromptsOpen: boolean = false;
@@ -282,7 +307,7 @@ export struct SettingsPage {
     return index < 0 ? 0 : index;
   }
 
-  aboutToAppear(): void { this.mounted = true; this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.syncInputRows(); this.loadSettingsPage(); this.loadLook(); }
+  aboutToAppear(): void { this.mounted = true; this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.orderScheduleRunBindings(); this.syncInputRows(); this.loadSettingsPage(); this.loadLook(); }
   private async loadLook(): Promise<void> {
     if (!this.mounted || !this.active || this.page !== 'appearance') return;
     const owner = this.model, scope = owner.scope(), generation = owner.connectionGeneration(), pairing = owner.pairingRevision();
@@ -351,16 +376,16 @@ export struct SettingsPage {
     row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
-  aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
+  aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.markRoutinesSeenToken++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
   @Monitor('management.extensionDetailMissing') extensionRemoved(): void { if (this.mounted && this.active && this.page === 'extension_detail' && this.management.extensionDetailMissing) this.onBack(); }
   @Monitor('active') machineVisibilityChanged(): void { this.appearanceRevision++; if (!this.active) { this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); } else if (this.mounted) { this.loadSettingsPage(); this.loadLook(); this.syncConnectorStartPoll(); } }
   @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
-  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.approvalPlainExplain = undefined; this.approvalExplainManager = ''; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
-  @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions', 'session_speed'].includes(this.page)) this.loadSettingsPage(); else if (this.mounted && this.active && ['models', 'privacy'].includes(this.page)) void this.loadApprovalPlainExplain(this.model); this.syncConnectorStartPoll(); }
+  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.approvalPlainExplain = undefined; this.approvalExplainManager = ''; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.markRoutinesSeenToken++; this.syncCatalogRows(); this.syncManagementRows(); this.orderScheduleRunBindings(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
+  @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; this.markRoutinesSeenToken++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions', 'session_speed'].includes(this.page)) this.loadSettingsPage(); else if (this.mounted && this.active && ['models', 'privacy'].includes(this.page)) void this.loadApprovalPlainExplain(this.model); this.syncConnectorStartPoll(); }
   @Monitor('management.catalogRows') catalogRowsChanged(): void { this.syncCatalogRows(); }
 
-  @Monitor('management.rows', 'management.scheduleRuns', 'management.channelDetail', 'management.selectedId', 'page', 'model.profile', 'machineOwner')
-  managementRowsChanged(): void { this.syncManagementRows(); this.syncConnectorStartPoll(); }
+  @Monitor('management.rows', 'management.scheduleRuns', 'management.scheduleRunsIncomplete', 'management.channelDetail', 'management.selectedId', 'page', 'model.profile', 'model.backgroundSeenRev', 'model.mainBackgroundToNotificationsRev', 'machineOwner')
+  managementRowsChanged(): void { this.syncManagementRows(); this.orderScheduleRunBindings(); this.syncConnectorStartPoll(); }
 
   @Monitor('management.extensionConfigFields', 'management.extensionSecretFields', 'management.authFields', 'management.connectorFields', 'management.channelFields', 'management.selectedId', 'page', 'model.profile')
   inputRowsChanged(): void { this.syncInputRows(); }
@@ -509,6 +534,10 @@ export struct SettingsPage {
   }
   private currentModeName(field: string): string {
     const value = Wire.text(this.model.selected.data(), field);
+    const queued = this.model.selected.modelQueue().pending;
+    if (field === 'model' && queued) {
+      return pendingModelNote(queued, this.modeName(field, value), this.management.providerModels, tr);
+    }
     if (!value && field === 'model') return tr('unknown');
     return value ? this.modeName(field, value) : tr('automatic');
   }
@@ -611,7 +640,7 @@ export struct SettingsPage {
   }
   private canOpenScreen(): boolean {
     const row = this.screenMachine(); if (!this.mounted || !this.active || !row || !this.machineOwner?.connected || this.model.demo || this.management.loading) return false;
-    return row.supportsScreen();
+    return this.machineOwner.screenShareModuleAllowed() && row.supportsScreen();
   }
   private async openMachineAdmin(): Promise<void> {
     const owner = this.machineOwner, row = this.screenMachine(), context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -791,13 +820,41 @@ export struct SettingsPage {
   private confirmExtensionRemove(): void {
     const revision = this.machineRevision, connection = this.model.connectionGeneration(), boundModel = this.model;
     const scope = this.model.scope(), owner = this.model.profile.manager, id = this.management.selectedId;
-    this.getUIContext().showAlertDialog({ title: tr('remove'), message: Wire.text(this.management.extensionDetail, 'name', id),
+    const warnings = parseExtensionTurnOffWarnings(this.management.extensionDetail);
+    const message = formatExtensionTurnOffWarningMessage(Wire.text(this.management.extensionDetail, 'name', id), warnings);
+    this.getUIContext().showAlertDialog({ title: tr('remove'), message: message,
       primaryButton: { value: tr('cancel'), action: () => {} }, secondaryButton: { value: tr('remove'), action: () => {
         if (this.mounted && this.active && this.machineRevision === revision && this.model === boundModel && this.model.connectionGeneration() === connection && this.model.scope() === scope && this.model.profile.manager === owner && this.management.selectedId === id)
           this.management.removeExtension(this.model).then((done: boolean) => {
             if (done && this.mounted && this.active && this.machineRevision === revision && this.model === boundModel && this.model.connectionGeneration() === connection && this.model.scope() === scope && this.model.profile.manager === owner && !Object.keys(this.management.operation).length) this.onBack();
           });
       } } });
+  }
+  private handleExtensionToggle(row: ManagementRow, value: boolean): void {
+    if (!value) {
+      const warnings = parseExtensionTurnOffWarnings(row.raw);
+      if (warnings.length > 0) {
+        const revision = this.machineRevision, connection = this.model.connectionGeneration(), boundModel = this.model;
+        const scope = this.model.scope(), owner = this.model.profile.manager;
+        this.getUIContext().showAlertDialog({
+          title: row.title,
+          message: formatExtensionTurnOffWarningMessage(row.title, warnings),
+          primaryButton: { value: tr('cancel'), action: () => {} },
+          secondaryButton: {
+            value: tr('confirm'),
+            action: () => {
+              if (this.mounted && this.active && this.machineRevision === revision && this.model === boundModel &&
+                this.model.connectionGeneration() === connection && this.model.scope() === scope &&
+                this.model.profile.manager === owner) {
+                void this.management.setExtensionEnabled(this.model, row, false);
+              }
+            }
+          }
+        });
+        return;
+      }
+    }
+    void this.management.setExtensionEnabled(this.model, row, value);
   }
   private confirmConnectorLogout(): void {
     const revision = this.machineRevision, connection = this.model.connectionGeneration(), boundModel = this.model;
@@ -870,6 +927,14 @@ export struct SettingsPage {
     return this.management.modelCatalogRows().find((row: Record<string, Object>): boolean => Wire.text(row, 'id') === 'agent.new');
   }
 
+  private defaultLauncherHealth(): DefaultLauncherHealthReport {
+    return evaluateDefaultLauncherHealth(
+      this.management.catalogPurposes,
+      this.management.providers,
+      this.management.data
+    );
+  }
+
   @Builder modelCatalogPage() {
     List({space:8}) {
       if (this.management.loading) ListItem() { LoadingProgress().height(30).width(30) }
@@ -886,6 +951,57 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(()=>{this.loadSettingsPage();})
       } }
+      if (this.defaultLauncherHealth().state !== 'healthy') {
+        ListItem() {
+          Column({ space: Tokens.spaceXs }) {
+            Row({ space: Tokens.spaceS }) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+                .fontSize('18vp')
+                .fontColor([this.defaultLauncherHealth().state === 'all_blocked' ? Colors.danger : Colors.needs])
+                .accessibilityLevel('no')
+              Text(tr(this.defaultLauncherHealth().state === 'all_blocked'
+                ? 'launcher_health_all_blocked_title'
+                : 'launcher_health_partial_blocked_title').replace('{launcher}', this.defaultLauncherHealth().launcher))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.defaultLauncherHealth().state === 'all_blocked' ? Colors.danger : Colors.needs)
+                .layoutWeight(1)
+            }.width('100%')
+            if (this.defaultLauncherHealth().affectedPurposes.length > 0) {
+              Text(tr('launcher_health_affected_purposes').replace('{purposes}', this.defaultLauncherHealth().affectedPurposes.join(', ')))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (this.defaultLauncherHealth().blockedSummary?.error) {
+              Text(this.defaultLauncherHealth().blockedSummary?.error || '')
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+            if (this.defaultLauncherHealth().recommendedFallback) {
+              Text(tr('launcher_health_recommended_fallback').replace('{fallback}', this.defaultLauncherHealth().recommendedFallback))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.ink)
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(Tokens.spaceM)
+          .backgroundColor(this.defaultLauncherHealth().state === 'all_blocked' ? Colors.dangerWash : Colors.needsWash)
+          .borderRadius(PhoneStyle.cardRadius)
+        }.id('models.launcher_health_banner')
+      }
       if (this.dailyModelRows.length) {
         ListItem() { PhoneSectionTitle({text:tr('collaboration_daily_models')}) }
         ForEach(this.dailyModelRows,(row:Record<string,Object>)=>{
@@ -988,6 +1104,31 @@ export struct SettingsPage {
           }
         })
       }
+      if (this.management.modelSwitchAllSupported && this.management.modelInheritanceRevision) {
+        ListItem() {
+          Column({ space: 2 }) {
+            Text(tr('wave61_switch_all_title'))
+              .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+            Text(tr('wave61_switch_all_models_page_hint'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding({ left: 16, right: 14, top: 11, bottom: 11 })
+          .backgroundColor(Colors.card(false))
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+          .shadow(PhoneStyle.cardElevation(this.env.dark))
+          .id('settings.model_switch_all.status_card')
+        }
+      }
       this.safetyApprovalSection()
       ListItem() { PhoneSectionTitle({text:tr('phone_settings_advanced')}) }
       if (this.manualAgentPurpose) {
@@ -1011,7 +1152,7 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(()=>this.onOpen('launchers')).id('settings-model-providers')
       }
-    }.width('100%').height('100%').padding({left:16,right:16,top:12,bottom:16}).backgroundColor(Colors.grouped)
+    }.id('settings.model.catalog').width('100%').height('100%').padding({left:16,right:16,top:12,bottom:16}).backgroundColor(Colors.grouped)
   }
 
   @Builder modelsPage() {
@@ -1061,6 +1202,7 @@ export struct SettingsPage {
               Select(this.selectOptions(this.management.providerModels.map((item: Record<string, Object>) => Wire.text(item, 'name', Wire.text(item, 'id'))))).attributeModifier(SelectStyles.inline)
                 .selected(this.modelIndex()).value(Wire.text(this.management.providerModels[this.modelIndex()] || {}, 'name', this.management.purposeDraft.model))
                 .onSelect((index: number) => this.management.changePurposeDraft('model', Wire.text(this.management.providerModels[index], 'id')))
+                .id('model-purpose-model')
             }
           }
           if (this.fieldSupported('effort') && this.effortOptions().length > 0) ListItem() {
@@ -1120,7 +1262,7 @@ export struct SettingsPage {
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
         }
-      }.width('100%').layoutWeight(1)
+      }.id('settings.model.editor').width('100%').layoutWeight(1)
     }.width('100%').height('100%').enabled(!this.management.saving)
   }
 
@@ -1179,7 +1321,7 @@ export struct SettingsPage {
             }
           }
           ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!this.management.saving &&
-            !this.management.loading && this.modeOptionsFor(field).includes(this.modeDraft(field)) && this.modeDraft(field) !== Wire.text(this.model.selected.data(), field))
+            !this.management.loading && this.modeOptionsFor(field).includes(this.modeDraft(field)) && this.management.modeWouldChange(this.model.selected, field, this.modeDraft(field)))
             .onClick(() => this.saveMode(field)) }
         }.width('100%')
       }
@@ -1444,6 +1586,21 @@ export struct SettingsPage {
               .fontColor(Colors.secondary).width('100%')
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
+        if (this.management.selectedScheduleRaw() && resolveScheduleExecutionSummary(this.management.selectedScheduleRaw(), tr).continuing) {
+          Column({ space: Tokens.spaceXs }) {
+            Text(resolveScheduleExecutionSummary(this.management.selectedScheduleRaw(), tr).summaryLine)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+          .width('100%')
+          .padding(Tokens.spaceM)
+          .backgroundColor(Colors.sheetCard)
+          .borderRadius(Tokens.radiusCard)
+          .id('schedule.form.execution_summary')
+        }
         Row() {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('enabled') }) }).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.management.scheduleDraft.enabled })
@@ -1475,11 +1632,149 @@ export struct SettingsPage {
     }
   }
 
+  private scheduleOutcomeColor(phase: ScheduledRunPhase): ResourceColor {
+    const tone = scheduledRunPhaseTone(phase);
+    if (tone === 'positive') return Colors.positive;
+    if (tone === 'danger') return Colors.danger;
+    if (tone === 'warning') return Colors.needs;
+    if (tone === 'progress') return Colors.link;
+    return Colors.secondary;
+  }
+
+  private scheduleTaskOutcomeLabel(raw: Record<string, Object>): string {
+    const outcome = resolveTaskLastOutcome(raw);
+    return outcome ? tr(outcome.labelKey) : '';
+  }
+
+  private scheduleRunPhaseOf(raw: Record<string, Object>): ScheduledRunPhase {
+    const parsed = parseScheduledRunRecord(raw);
+    if (parsed) return parsed.phase;
+    return decodeScheduledRunPhase(Wire.text(raw, 'phase'), Wire.text(raw, 'status') || Wire.text(raw, 'run_status'), {
+      deliveryUnknown: Wire.bool(raw, 'delivery_unknown'),
+      quiet: Wire.bool(raw, 'quiet'),
+      ownerSkipped: Wire.bool(raw, 'owner_skipped'),
+      conditionSkipped: Wire.bool(raw, 'condition_skipped'),
+      ended: Wire.bool(raw, 'ended')
+    });
+  }
+
+  private scheduleRunMetaText(raw: Record<string, Object>): string {
+    const parsed = parseScheduledRunRecord(raw);
+    const phase = parsed ? parsed.phase : this.scheduleRunPhaseOf(raw);
+    const at = parsed?.at || Wire.text(raw, 'last_phase_at') || Wire.text(raw, 'at') || Wire.text(raw, 'due');
+    const target = resolveScheduledRunChatTarget({
+      machineId: Wire.text(raw, 'machine_id'),
+      sessionId: Wire.text(raw, 'session_id'),
+      originMachineId: Wire.text(raw, 'origin_machine_id'),
+      originSessionId: Wire.text(raw, 'origin_session_id')
+    });
+    const parts: string[] = [tr(scheduledRunPhaseLabelKey(phase))];
+    if (at) parts.push(this.scheduleTime(at));
+    if (target?.kind === 'source') parts.push(tr(target.labelKey));
+    return parts.filter((v: string) => !!v).join(' · ');
+  }
+
   private scheduleTime(value:string): string {
     if (!value) return '';
     const date = new Date(value);
     if (!Number.isFinite(date.getTime())) return value;
     return date.toLocaleDateString() + ' · ' + String(date.getHours()).padStart(2,'0') + ':' + String(date.getMinutes()).padStart(2,'0');
+  }
+
+  private routinesDetachEnabled(): boolean {
+    const _rev = this.model.mainBackgroundToNotificationsRev;
+    void _rev;
+    return this.model.mainBackgroundToNotificationsFor(this.model.profile.manager);
+  }
+
+  private scheduleRunSummaryEntry(row: ManagementRow): ScheduledRunSummaryEntry {
+    const raw = row.raw;
+    const phase = this.scheduleRunPhaseOf(raw);
+    const completedAt = normalizeTimestampToIso(Wire.text(raw, 'completed_at'));
+    const lastPhaseAt = normalizeTimestampToIso(Wire.text(raw, 'last_phase_at'));
+    const at = normalizeTimestampToIso(Wire.text(raw, 'at') || Wire.text(raw, 'due'));
+    const effectiveIso = completedAt || lastPhaseAt || at || '';
+    const rawStatus = Wire.text(raw, 'status') || Wire.text(raw, 'run_status');
+    const summary = Wire.text(raw, 'summary').trim();
+    const settledSuccess = phase === 'succeeded' ||
+      (phase === 'legacy_ran' && rawStatus === 'ok' && Boolean(completedAt || summary));
+    return {
+      id: row.id,
+      failed: phase === 'failed',
+      quiet: Wire.bool(raw, 'quiet') || Wire.bool(raw, 'owner_skipped') || Wire.bool(raw, 'condition_skipped') ||
+        Wire.bool(raw, 'ended') || phase === 'skipped',
+      settledSuccess: settledSuccess,
+      completedAt: effectiveIso,
+      summary: summary
+    };
+  }
+
+  private routineOutcomeProjection(): RoutineRunOutcomeProjection {
+    const _seenRev = this.model.backgroundSeenRev;
+    void _seenRev;
+    const entries: ScheduledRunSummaryEntry[] = this.scheduleRunBindings.map((binding: BoundRow<ManagementRow>): ScheduledRunSummaryEntry =>
+      this.scheduleRunSummaryEntry(binding.value));
+    const seenAt = this.model.routinesBackgroundSeenAt(this.model.profile.manager);
+    return projectRoutineRunOutcomes(entries, seenAt, {
+      scheduleIncomplete: this.management.scheduleRunsIncomplete
+    });
+  }
+
+  private orderScheduleRunBindings(): void {
+    if (this.page !== 'schedules' || !this.routinesDetachEnabled() || this.scheduleRunBindings.length <= 1) return;
+    const projection = this.routineOutcomeProjection();
+    const byId = new Map<string, BoundRow<ManagementRow>>();
+    for (let i = 0; i < this.scheduleRunBindings.length; i++) {
+      const binding = this.scheduleRunBindings[i];
+      if (!byId.has(binding.value.id)) byId.set(binding.value.id, binding);
+    }
+    const ordered: BoundRow<ManagementRow>[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < projection.orderedIds.length; i++) {
+      const id = projection.orderedIds[i];
+      const binding = byId.get(id);
+      if (binding && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(binding);
+      }
+    }
+    for (let i = 0; i < this.scheduleRunBindings.length; i++) {
+      const binding = this.scheduleRunBindings[i];
+      if (!seen.has(binding.value.id)) {
+        seen.add(binding.value.id);
+        ordered.push(binding);
+      }
+    }
+    this.scheduleRunBindings = ordered;
+  }
+
+  private scheduleHistoryTrailingLabel(): string {
+    if (!this.routinesDetachEnabled() || !this.scheduleRunBindings.length) return '';
+    const projection = this.routineOutcomeProjection();
+    if (projection.unseenAckableCount > 0) {
+      return tr('background_activity_unseen_badge').replace('{count}', String(projection.unseenAckableCount));
+    }
+    if (projection.failedCount === 0 && !projection.partition.failOpenAllVisible &&
+      this.model.routinesBackgroundSeenAt(this.model.profile.manager)) {
+      return tr('background_activity_all_seen');
+    }
+    return '';
+  }
+
+  private acknowledgeRoutineRunSeen(row: ManagementRow): void {
+    if (!this.mounted || this.model.demo || !this.routinesDetachEnabled()) return;
+    const manager = this.model.profile.manager;
+    const seenAt = this.model.routinesBackgroundSeenAt(manager);
+    const ackIso = ackableTimestampForRoutineRun(this.scheduleRunSummaryEntry(row), seenAt);
+    if (!ackIso) return;
+    const generation = this.model.connectionGeneration();
+    const scope = this.model.scope();
+    const token = ++this.markRoutinesSeenToken;
+    void this.model.markBackgroundActivitySeen('routines', ackIso, '', manager)
+      .then((): void => {
+        if (!this.mounted || this.markRoutinesSeenToken !== token || !this.model.owns(generation, scope)) return;
+      })
+      .catch((): void => {});
   }
   @Builder scheduleMenu(row:ManagementRow) {
     Menu() {
@@ -1510,8 +1805,11 @@ export struct SettingsPage {
           }.constraintSize({minHeight:38}).padding({left:13,right:13,top:Tokens.spaceXs,bottom:Tokens.spaceXs}).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.surface)
             .responseRegion({ x: 0, y: -3, width: '100%', height: Tokens.controlBar }).bindMenu(this.scheduleCreateMenu).id('schedules.create')
           Blank().layoutWeight(1)
-          Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink]) }
-            .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('refresh'))
+          Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.refresh).fontSize('17vp').fontColor([Colors.ink]) }
+            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: 19 })
+            .shadow(PhoneStyle.floatingElevation(this.env.dark))
+            .accessibilityText(tr('refresh'))
             .responseRegion(ButtonStyles.touchRegion(38))
             .onClick(() => this.management.load('schedules',this.model)).id('schedules.refresh')
         }.width('100%')
@@ -1523,19 +1821,20 @@ export struct SettingsPage {
       ForEach(this.visibleSchedules, (binding: BoundRow<ManagementRow>) => {
         ListItem() {
           Column() {
-            Row({space:10}) {
-              Stack() { SymbolGlyph(Symbols.calendar).fontSize('18vp').fontColor([Colors.teal]) }.width(32).height(32).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+            Row({space:8}) {
+              Stack() { SymbolGlyph(Symbols.calendar).fontSize('16vp').fontColor([Colors.teal]) }.width(28).height(28).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
               Column({space:4}) {
                 Text(binding.value.title)
                   .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('cardTitle'))
                   .maxFontScale(Tokens.typeMaxScale('cardTitle'))
                   .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-                if (Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron') || binding.value.detail || Wire.text(binding.value.raw,'last_status'))
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron') || binding.value.detail || this.scheduleTaskOutcomeLabel(binding.value.raw))
                   Text(
                     [
                       Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron'),
-                      this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status')
+                      this.scheduleTime(binding.value.detail) || this.scheduleTaskOutcomeLabel(binding.value.raw)
                     ].filter((v: string) => !!v).join(' · ')
                   )
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -1543,14 +1842,31 @@ export struct SettingsPage {
                     .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontFeature(Tokens.tabularNumerals)
                     .fontColor(Colors.secondary).maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (resolveScheduleExecutionSummary(binding.value.raw, tr).continuing) {
+                  Text(resolveScheduleExecutionSummary(binding.value.raw, tr).summaryLine)
+                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.secondary)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .id('schedule.execution.' + binding.value.id)
+                }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({type:ToggleType.Switch,isOn:Wire.bool(binding.value.raw,'enabled')}).selectedColor(Colors.positive)
                 .onChange((enabled:boolean) => { Haptics.tap(); this.management.setScheduleEnabled(this.model,binding.value,enabled); }).accessibilityText(binding.value.title)
-              Button({type:ButtonType.Circle}) { Image(Symbols.more).width(18).height(18).fillColor(Colors.secondary) }
-                .width(31).height(31).padding(0).backgroundColor(Colors.control).accessibilityText(tr('more'))
-                .responseRegion(ButtonStyles.touchRegion(31)).bindMenu(this.scheduleMenu(binding.value))
+              Button({type:ButtonType.Circle}) {
+                Row({ space: 2.5 }) {
+                  Circle().width(3).height(3).fill(Colors.secondary)
+                  Circle().width(3).height(3).fill(Colors.secondary)
+                  Circle().width(3).height(3).fill(Colors.secondary)
+                }.accessibilityLevel('no')
+              }
+                .width(28).height(28).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('more'))
+                .responseRegion(ButtonStyles.touchRegion(28)).bindMenu(this.scheduleMenu(binding.value))
                 .id('schedule.menu.' + binding.value.id)
-            }.width('100%')
+            }.width('100%').alignItems(VerticalAlign.Center)
             if (binding.value.scheduleTags.length) {
               ScheduleTagBadges({ tags: binding.value.scheduleTags }).margin({ top: Tokens.spaceS })
             }
@@ -1571,90 +1887,97 @@ export struct SettingsPage {
             .fontColor(Colors.secondary).padding(16).width('100%').backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
         }
       ListItem() {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: Tokens.inset }) {
-            Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph($r('sys.symbol.eye')).fontSize('17vp').fontColor([Colors.ai]).accessibilityLevel('no')
-            }.width(32).height(32).backgroundColor(Colors.aiWash).borderRadius(Tokens.radiusControl)
-            Column({ space: 2 }) {
-              Text(tr('assistant_watches_title'))
-                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('cardTitle'))
-                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.ink)
-                .width('100%')
-              Text(tr('assistant_watches_settings_hint'))
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-                .fontColor(Colors.secondary)
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            SymbolGlyph(Symbols.expand).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+        Column({ space: 0 }) {
+          Column({ space: 0 }) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              Stack({ alignContent: Alignment.Center }) {
+                SymbolGlyph($r('sys.symbol.eye')).fontSize('17vp').fontColor([Colors.ai]).accessibilityLevel('no')
+              }.width(32).height(32).backgroundColor(Colors.aiWash).borderRadius(Tokens.radiusControl)
+              Column({ space: 2 }) {
+                Text(tr('assistant_watches_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Text(tr('assistant_watches_settings_hint'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontColor(Colors.secondary)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.touch })
+            .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
+          }
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .width('100%')
+          .backgroundColor(Color.Transparent)
+          .onClick(() => {
+            Haptics.tap();
+            this.onOpen('assistant_watches');
+          })
+          .id('schedules.watches')
+          Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: Tokens.spaceL + 32 + Tokens.inset, right: Tokens.spaceL })
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              Stack({ alignContent: Alignment.Center }) {
+                SymbolGlyph($r('sys.symbol.bell')).fontSize('17vp').fontColor([Colors.link]).accessibilityLevel('no')
+              }.width(32).height(32).backgroundColor(Colors.needsWash).borderRadius(Tokens.radiusControl)
+              Column({ space: 2 }) {
+                Text(tr('inbox_history_link_label'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Text(tr('inbox_history_palette_title'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontColor(Colors.secondary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.touch })
+            .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
+          }
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .width('100%')
+          .backgroundColor(Color.Transparent)
+          .onClick(() => {
+            Haptics.tap();
+            this.onOpen('assistant_notifications');
+          })
+          .id('schedules.notifications_history')
           }
           .width('100%')
-          .constraintSize({ minHeight: Tokens.touch })
-          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
+          .borderRadius(PhoneStyle.cardRadius)
+          .clip(true)
         }
-        .buttonStyle(ButtonStyleMode.TEXTUAL)
         .width('100%')
         .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
-        .onClick(() => {
-          Haptics.tap();
-          this.onOpen('assistant_watches');
-        })
-        .id('schedules.watches')
       }
-      ListItem() {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: Tokens.inset }) {
-            Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph($r('sys.symbol.bell')).fontSize('17vp').fontColor([Colors.link]).accessibilityLevel('no')
-            }.width(32).height(32).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
-            Column({ space: 2 }) {
-              Text(tr('inbox_history_link_label'))
-                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('cardTitle'))
-                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.ink)
-                .width('100%')
-              Text(tr('inbox_history_palette_title'))
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-                .fontColor(Colors.secondary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            SymbolGlyph(Symbols.expand).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
-          }
-          .width('100%')
-          .constraintSize({ minHeight: Tokens.touch })
-          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
-        }
-        .buttonStyle(ButtonStyleMode.TEXTUAL)
-        .width('100%')
-        .backgroundColor(Colors.surface)
-        .borderRadius(PhoneStyle.cardRadius)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
-        .shadow(PhoneStyle.cardElevation(this.env.dark))
-        .onClick(() => {
-          Haptics.tap();
-          this.onOpen('assistant_notifications');
-        })
-        .id('schedules.notifications_history')
+      if (this.scheduleRunBindings.length) ListItem() {
+        PhoneSectionTitle({ text: tr('phone_history'), trailing: this.scheduleHistoryTrailingLabel() })
       }
-      if (this.scheduleRunBindings.length) ListItem() { PhoneSectionTitle({text:tr('phone_history')}) }
       ForEach(this.scheduleRunBindings, (binding: BoundRow<ManagementRow>) => {
         ListItem() {
           Row({space:10}) {
@@ -1664,19 +1987,35 @@ export struct SettingsPage {
                 .minFontScale(Tokens.typeMinScale('bodyUi'))
                 .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                 .fontColor(Colors.ink).maxLines(2)
-              Text([Wire.text(binding.value.raw,'status'),this.scheduleTime(Wire.text(binding.value.raw,'at') || Wire.text(binding.value.raw,'due'))].filter((v:string) => !!v).join(' · '))
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(this.scheduleRunMetaText(binding.value.raw))
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontFeature(Tokens.tabularNumerals)
-                .fontColor(Colors.secondary)
+                .fontColor(this.scheduleOutcomeColor(this.scheduleRunPhaseOf(binding.value.raw)))
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.secondary])
           }.padding(13).width('100%').backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
         }.id('schedule.run.' + binding.value.id)
-          .onClick(() => { const target = this.management.scheduleRunChat(this.model, binding.value); if (target) this.onChat(target); })
+          .onClick(() => {
+            const target = this.management.scheduleRunChat(this.model, binding.value);
+            if (target) {
+              this.acknowledgeRoutineRunSeen(binding.value);
+              this.onChat(target);
+            }
+          })
       }, (binding: BoundRow<ManagementRow>) => binding.key)
-      if (this.management.loading) ListItem() { LoadingProgress().width(28).height(28) }
+      if (this.management.loading && !this.visibleSchedules.length) ListItem() {
+        Row({ space: Tokens.spaceS }) {
+          LoadingProgress().width(18).height(18).color(Colors.secondary)
+          Text(tr('loading'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }.width('100%').padding({ left: Tokens.spaceXs, top: Tokens.spaceXs, bottom: Tokens.spaceXs }).alignItems(VerticalAlign.Center)
+      }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -1684,7 +2023,7 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.danger).padding(Tokens.inset)
       }
-    }.width('100%').height('100%').padding({left:16,right:16,top:6,bottom:12}).backgroundColor(Colors.grouped)
+    }.scrollBar(BarState.Off).contentEndOffset(36).width('100%').height('100%').padding({left:16,right:16,top:6,bottom:12}).backgroundColor(Colors.grouped)
       .bindSheet($$this.scheduleEditOpen, this.scheduleForm(), { title: { title: tr(this.management.scheduleDraft.id ? 'edit' : 'create') }, height: SheetSize.LARGE, showClose: true,
         onDisappear: (): void => { this.management.cancelSchedule(); } })
   }
@@ -2218,6 +2557,30 @@ export struct SettingsPage {
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .padding(Tokens.inset)
+      }
+      if (parseExtensionTurnOffWarnings(this.management.extensionDetail).length > 0) ListItem() {
+        Column({ space: Tokens.spaceXs }) {
+          Text(tr('extension_turn_off_warning_title'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.needs)
+            .width('100%')
+          ForEach(parseExtensionTurnOffWarnings(this.management.extensionDetail), (warningText: string) => {
+            Text(warningText)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }, (warningText: string) => warningText)
+        }
+        .width('100%')
+        .padding(Tokens.spaceM)
+        .backgroundColor(Colors.needsWash)
+        .borderRadius(PhoneStyle.cardRadius)
+        .id('extension.turn_off_warnings')
       }
       this.extensionOperationPanel()
       if (this.management.extensionConfigFields.length > 0 && this.management.extensionSchemaSupported) {
@@ -3719,7 +4082,7 @@ export struct SettingsPage {
                 .onClick(() => this.openDetail(page === 'extensions' ? 'extension_detail' : 'connector_detail', binding.value))
               Toggle({ type: ToggleType.Switch, isOn: this.rowEnabled(binding.value) })
                 .selectedColor(Colors.positive)
-                .onChange((value: boolean) => page === 'extensions' ? this.management.setExtensionEnabled(this.model, binding.value, value) : this.management.setConnectorSetting(this.model, binding.value, 'enabled', value))
+                .onChange((value: boolean) => page === 'extensions' ? this.handleExtensionToggle(binding.value, value) : this.management.setConnectorSetting(this.model, binding.value, 'enabled', value))
                 .accessibilityText(binding.value.title)
             }
 
@@ -4191,11 +4554,55 @@ export struct SettingsPage {
                 .id('appearance.next-suggestions')
             }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
           }
+          if (this.model.interjectBackgroundSupported) {
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+            Row({ space: Tokens.inset }) {
+              Column({ space: Tokens.fine }) {
+                Text(tr('follow_up_behavior_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Text(tr('follow_up_behavior_note'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Select([{ value: tr('follow_up_behavior_queue') }, { value: tr('follow_up_behavior_steer') }])
+                .attributeModifier(SelectStyles.inline)
+                .selected(this.model.interjectBackground ? 1 : 0)
+                .value(tr(this.model.interjectBackground ? 'follow_up_behavior_steer' : 'follow_up_behavior_queue'))
+                .flexShrink(0)
+                .enabled(!this.model.interjectBackgroundSaving && (this.model.connected || this.model.demo))
+                .onSelect((index: number) => {
+                  const next = index === 1;
+                  if (next !== this.model.interjectBackground) {
+                    Haptics.selection();
+                    this.model.setInterjectBackground(next).then((ok: boolean) => {
+                      if (!ok && this.model.interjectBackgroundError) {
+                        toastCenter.error(this.model.interjectBackgroundError === 'follow_up_toggle_unconfirmed'
+                          ? tr('follow_up_toggle_unconfirmed')
+                          : tr('follow_up_toggle_failed').replace('{error}', this.model.interjectBackgroundError));
+                      }
+                    }).catch(() => undefined);
+                  }
+                })
+                .accessibilityText(tr('follow_up_behavior_title'))
+                .id('appearance.follow-up-behavior')
+            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
+          }
           if (this.model.agentsDisplaySupported) {
             this.agentsDisplayToggle('agents_use_herdr_tab_name', 'agents_use_herdr_tab_name_hint', this.model.useHerdrTabName, this.model.agentsDisplaySaving, true, (v: boolean) => { this.model.setUseHerdrTabName(v); })
           }
           if (this.model.hideAgentIntroducedUnreadSupported) {
-            this.agentsDisplayToggle('agents_hide_agent_introduced_unread', 'agents_hide_agent_introduced_unread_hint', this.model.hideAgentIntroducedUnread, this.model.hideAgentIntroducedUnreadSaving, false, (v: boolean) => { this.model.setHideAgentIntroducedUnread(v); })
+            this.agentsDisplayToggle('agents_hide_agent_introduced_unread', 'agents_hide_agent_introduced_unread_hint', this.model.broadHideAgentIntroducedUnread, this.model.hideAgentIntroducedUnreadSaving, false, (v: boolean) => { this.model.setHideAgentIntroducedUnread(v); })
+          }
+          if (this.model.hideBackgroundUnreadSupported) {
+            SelectiveBackgroundUnreadRow({ model: this.model, identity: 'appearance.hide-background-unread' })
           }
           if (this.model.keepSeenUnreadSupported) {
             Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
@@ -4586,7 +4993,6 @@ export struct SettingsPage {
               Text(
                 tr('pushkit_diag_token_preview')
                   .replace('{masked}', this.pushKitSnapshotView().maskedToken)
-                  .replace('{fingerprint}', this.pushKitSnapshotView().tokenFingerprint)
                   .replace('{length}', String(this.pushKitSnapshotView().tokenLength))
                   .replace('{messages}', String(this.pushKitSnapshotView().messageCount))
               )
@@ -4771,7 +5177,7 @@ export struct SettingsPage {
 
   build() {
     Column() {
-      if (this.management.loading) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
+      if (this.management.loading && this.page !== 'schedules') LoadingProgress().height(20).width(20).color(Colors.secondary).margin({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
       if (this.page === 'models') this.modelCatalogPage()
       else if (this.page === 'model_purpose') this.modelsPage()
       else if (this.page === 'translation') TranslationSettingsSheet({
@@ -4829,7 +5235,7 @@ export struct SettingsPage {
         })
       }
       else this.delegatedPage()
-      if (this.management.error && !['', 'models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'repositories', 'skills', 'settings_v2'].includes(this.page) && !isSettingsV2CategoryPage(this.page))
+      if (this.management.error && !['', 'models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'repositories', 'skills'].includes(this.page) && this.page !== 'settings_v2' && !isSettingsV2CategoryPage(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

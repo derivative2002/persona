@@ -1,4 +1,5 @@
-// Package autofresh is the idle automatic fresh_segment rotation of long-lived assistant conversations
+// Package autofresh opens a fresh segment for Assistant conversations after a permanent
+// compaction refusal or under the optional idle rotation policy for long-lived conversations
 // (docs/assistant/assistant.md "Automatic idle fresh-segment rotation"): a loop that once a minute looks at the main
 // conversation and the direction leaders the policy names, finds those idle enough, probes their active segment's
 // compactions and items, and opens an automatic conversations_switch batch that moves each onto a clean empty physical
@@ -6,8 +7,8 @@
 // rotation's receipt a conversation shows. It moved out of the root package as one component (#7891): it reaches the
 // rest of the assistant only through its Host, and the root reaches it only through its exported names. It holds no
 // state of its own: its book is the conversation switch book's (convswitch's Rotations), and the policy it runs under
-// stays in the root, read from the owner's settings and the manager's config (autofresh_wire.go,
-// auto_fresh_segment_settings.go).
+// stays in the root, read from the owner's settings and the manager's config
+// (auto_fresh_segment_settings.go).
 //
 //persona:layer application
 package autofresh
@@ -22,7 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +31,8 @@ import (
 // Host is what the rotation takes from the rest of the assistant: the platform's base, the books it works with (the
 // conversation switches, the logical history, the models, the main conversation's compaction), and what it asks of
 // the settings, the directions and the conversations, each in its own words (docs/server/architecture.md "The
-// assistant root package"). The root's autofresh_wire.go implements it.
+// assistant root package"). The root's auto_fresh_segment_settings.go supplies the narrow ports; kernel/assembly
+// implements the Host and registers the minute loop.
 type Host interface {
 	platform.Base
 
@@ -53,7 +55,7 @@ type Host interface {
 	// IsStopping says whether the assistant is shutting down.
 	IsStopping() bool
 	// IsZeroTurnPreparedSegment says whether seg is a segment a switch prepared that has taken no model turn yet.
-	IsZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool
+	IsZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool
 	// LogicalHistory is the logical history, whose physical call reads a segment's items from its machine.
 	LogicalHistory() *logicalhistory.Component
 	// MainAutoCompact is the main conversation's automatic compaction book: whether one runs, and when its last input

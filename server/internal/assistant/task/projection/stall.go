@@ -7,6 +7,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// WorkedSince says c is at work and has moved since at, or a turn of it ended since that no error cut off. A turn without a Work record,
+// which no Assistant conversation has, ended when c was last updated (fleetstate.EndedAt).
+func WorkedSince(c proto.Session, at time.Time) bool {
+	ended := c.UpdatedAt
+	if c.Work != nil && !c.Work.TurnAt.IsZero() {
+		ended = c.Work.TurnAt
+	}
+	return c.State == proto.StateWorking && LastSessionProgress(c).After(at) || c.TurnError == "" && ended.After(at)
+}
+
 // LastSessionProgress is the latest activity that the supervision timeout clock observes.
 func LastSessionProgress(c proto.Session) time.Time {
 	at := c.UpdatedAt
@@ -38,7 +48,7 @@ func LastSessionProgress(c proto.Session) time.Time {
 		}
 		advance(a.UpdatedAt)
 	}
-	for _, b := range c.Background {
+	for b := range c.BlockingBackground() {
 		advance(b.StartedAt)
 	}
 	return at
@@ -72,7 +82,7 @@ func AliveBackgroundWork(c proto.Session, now time.Time) bool {
 			return true
 		}
 	}
-	for _, t := range c.Background {
+	for t := range c.BlockingBackground() {
 		switch t.Kind {
 		case "workflow", "agent":
 			return true
@@ -98,7 +108,7 @@ func ForegroundStallSince(s *proto.Session, now time.Time) time.Time {
 	since := s.ForegroundStalledSince.Time()
 	if since.IsZero() || since.After(now) || s.Status != proto.StatusWorking || s.State != proto.StateWorking ||
 		s.PaneID == "" || s.Starting || s.Assistant || s.IsSubagent || s.PendingInteractions != 0 ||
-		s.BackgroundWorking || len(s.Background) > 0 || AliveBackgroundWork(*s, now) {
+		s.BackgroundWorking || s.BlockingBackgroundCount() > 0 || AliveBackgroundWork(*s, now) {
 		return time.Time{}
 	}
 	children := s.Children()

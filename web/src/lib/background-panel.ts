@@ -5,7 +5,7 @@
 import { useSyncExternalStore } from "react";
 import { getPanel, openPanel, type Panel } from "./panel";
 import type { Session } from "./types";
-import { otherBackground, recentWorkflows } from "./workflows";
+import { otherBackground, recentWorkflows } from "./workflow-reads";
 import { byTime } from "./times";
 
 export type BackgroundPanel = Extract<Panel, { kind: "background" }>;
@@ -28,7 +28,7 @@ export function toggleBackgroundPanel(mid: string, sid: string) {
 }
 
 /** Whether the session has anything the panel lists now: a /loop, a background task, or a workflow run that runs or ended
- *  within the day the node keeps it (lib/workflows.ts recentWorkflows). The header's button shows only then. */
+ *  within the day the node keeps it (lib/workflow-reads.ts recentWorkflows). The header's button shows only then. */
 export function hasBackgroundWork(s: Session | undefined, now: number): boolean {
   if (!s) return false;
   return Boolean(s.loop) || otherBackground(s).length > 0 || (s.background_ended?.length ?? 0) > 0 || recentWorkflows(s, now).length > 0;
@@ -53,7 +53,7 @@ export function latestWorkflowRun(s: Session | undefined, now = Date.now()): str
 /** What only the chat page can do for its panel: stop the /loop (a message the page sends, in its outbox) and bring a
  *  workflow's launching call into view in the chat. The page provides them while it shows the session (ChatView). */
 export interface BackgroundChat {
-  stopLoop: () => void;
+  stopLoop: (instruction: string) => void;
   jumpToCall?: (call: string) => void;
   /** Whether the parent chat currently holds a launching tool call or placed child card for `call`. */
   hasCall?: (call: string) => boolean;

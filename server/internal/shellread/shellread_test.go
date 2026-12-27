@@ -2,8 +2,19 @@ package shellread
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+
+	"pgregory.net/rapid"
 )
+
+func TestFixedLoopSyntax(t *testing.T) {
+	for line, want := range map[string]bool{`for f in a b; do cat "$f"; done`: true, `for f in a; do cat ${f:-b}; done`: false, `for f in a; do cat $f > out; done`: false, `for f in a; do cat $(id); done`: false, `for f in a; do cat "$f"; done &`: false} {
+		if Command(line) != want {
+			t.Errorf("unexpected verdict for %s", line)
+		}
+	}
+}
 
 func TestCommandReadOnly(t *testing.T) {
 	for _, line := range []string{
@@ -122,7 +133,7 @@ func TestCommandNotReadOnly(t *testing.T) {
 		"(ls)",
 		"{ ls; }",
 		"if true; then ls; fi",
-		"for f in a; do cat $f; done",
+		"for f in a; do cat $other; done",
 		"while true; do ls; done",
 		"[[ -f x ]] && ls",
 		// Globs that could expand to an option, braces, here-documents, paths to programs.
@@ -351,4 +362,489 @@ func TestCommandReadOnlyMoreFalsePositives(t *testing.T) {
 			t.Errorf("Command(%q) = true, want not proven", line)
 		}
 	}
+}
+
+func TestReadOnlySharedInspections(t *testing.T) {
+	for line, want := range map[string]bool{"gh pr checks 12": true, "gh run view 23": true, "docker ps": true, "ps -ef": true, "gh pr merge 1": false, "docker ps > output": false, "gh pr checks $ID": false, "ps e": false} {
+		if Command(line) != want {
+			t.Error(line)
+		}
+	}
+}
+
+func TestCommandReadOnlyFileQueriesAndFd(t *testing.T) {
+	for _, line := range []string{
+		// Read-only sed/awk/yq with file operands.
+		"sed -n '1,20p' README.md",
+		"sed -n '1,20p' a.txt b.txt",
+		"sed -e 's/foo/bar/g' README.md",
+		"sed -n -e '1,5p' -e '10,15p' README.md",
+		"sed -n '1,20p' -- -weird.txt",
+		"sed -n -- '1,20p' README.md",
+		"sed -n '1,20p' -",
+		"awk '{print $1}' report.txt",
+		"awk -F: '{print $1, $2}' /etc/hosts",
+		"awk -F ',' '{print $1, $NF}' a.csv b.csv",
+		"awk '{print $1}' -- -report.txt",
+		"awk -- '{print $1}' report.txt",
+		"yq '.version' config.yaml",
+		"yq eval '.items[0].name' a.yaml b.yaml",
+		"yq e '.metadata.name' deploy.yaml",
+		"yq '.version' -- -config.yaml",
+		// Read-only fd / fdfind invocations.
+		"fd -e go",
+		"fd -H -d 2 --type f README src/",
+		"fd --extension=ts --exclude node_modules src",
+		"fdfind -t f --max-depth 3 .",
+		"fd -- -x src",
+	} {
+		if !Command(line) {
+			t.Errorf("Command(%q) = false, want read-only", line)
+		}
+	}
+
+	// Ensure write, in-place, script-file, variable-assignment, and exec forms remain rejected.
+	for _, line := range []string{
+		"sed -i 's/a/b/' README.md",
+		"sed -i '' 's/a/b/' README.md",
+		"sed 's/a/b/' -i README.md",
+		"sed -e '1,5p' README.md -i",
+		"sed -f script.sed README.md",
+		"sed 's/a/b/w out.txt' README.md",
+		"awk '{print $1}' -i inplace report.txt",
+		"awk '{print $1}' -f evil.awk report.txt",
+		"awk '{print $1}' OFS=x report.txt",
+		"awk '{print $1}' -- OFS=x report.txt",
+		"awk '{system(\"id\")}' report.txt",
+		"awk '{print $1 > \"out.txt\"}' report.txt",
+		"yq -i '.version = \"2\"' config.yaml",
+		"yq '.version' -i config.yaml",
+		"yq '.version' --inplace config.yaml",
+		"fd -x rm",
+		"fd -X rm",
+		"fd --exec rm",
+		"fd --exec-batch rm",
+		"fd -H -x cat",
+		"fd --unknown src",
+		"fd -e",
+		"fd --type",
+	} {
+		if Command(line) {
+			t.Errorf("Command(%q) = true, want not proven", line)
+		}
+	}
+
+	// StreamFilter and YqQuery remain strictly stdin-only for existing callers.
+	for _, words := range [][]string{
+		{"sed", "-n", "1,20p", "README.md"},
+		{"awk", "{print $1}", "report.txt"},
+	} {
+		if StreamFilter(words) {
+			t.Errorf("StreamFilter(%q) = true, want stdin-only false", words)
+		}
+	}
+	if YqQuery([]string{"yq", ".version", "config.yaml"}) {
+		t.Error("YqQuery with file operand = true, want stdin-only false")
+	}
+}
+
+func TestAttachedShortOptionValuesAndSedQuitStatus(t *testing.T) {
+	for _, line := range []string{
+		"rg -g'*.go' -ne --pre notes.txt",
+		"rg -ng'*.go' -- --pre notes.txt",
+		"rg -tgo -e --pre notes.txt",
+		"rg -A2 -- --pre notes.txt",
+		"rg -e--pre -- --pre=cat notes.txt",
+		"sort -t: -- --output",
+		"tree -L2 -- --output",
+		"file -F: -- --compile",
+		"sed -n '1Q2' README.md",
+		"sed -n '1Q 2' README.md",
+		"sed -n '1q2' README.md",
+		"sed -n '1q 2;p' README.md",
+		"cat README.md | sed -n '1Q2'",
+	} {
+		if !Command(line) {
+			t.Errorf("Command(%q) = false, want read-only", line)
+		}
+	}
+
+	for _, line := range []string{
+		"rg -ng -ne --pre=cat pattern notes.txt",
+		"rg -g -ne --pre=cat pattern notes.txt",
+		"rg -g -- --pre=cat pattern notes.txt",
+		"rg -Z -e --pre=cat notes.txt",
+		"sort -t -- --output=x file.txt",
+		"tree -L -- --output=x .",
+		"file -F -- --compile a.txt",
+		"sed -n '1q2w out.txt' README.md",
+		"sed -n '1Q -1' README.md",
+		"cat README.md | sed -n '1q2w out.txt'",
+	} {
+		if Command(line) {
+			t.Errorf("Command(%q) = true, want refused", line)
+		}
+	}
+}
+
+func TestGitHubQuerySpaceSeparatedLongValueFlags(t *testing.T) {
+	for _, line := range []string{
+		"gh pr list --search '-review:approved'",
+		"gh issue list --search '-no:assignee'",
+		"gh pr list --search '-org:acme'",
+		"gh pr view 42 --json body --template '- {{.body}}'",
+		"gh pr list --json number --jq '- .[].owner'",
+		"gh issue list --label '-wontfix'",
+		"gh pr list --head '-worktree-fix'",
+		"gh pr diff 42 --exclude '-old/*'",
+		"gh run list --workflow '-owner-ci.yml'",
+		"gh label list --search '-wontfix'",
+		"gh repo list --topic '-workflow'",
+		"gh search prs fix --label '-wontfix' --template '- {{.author.login}}'",
+		"gh search issues bug --milestone '-ongoing'",
+		"gh search code query --filename '-work.go'",
+		"gh search commits fix --author-name '-owen'",
+		"gh search repos persona --topic '-workflow'",
+		"gh workflow view ci.yml --ref '-work'",
+		"gh pr list --json",
+	} {
+		if !Command(line) {
+			t.Errorf("Command(%q) = false, want read-only", line)
+		}
+	}
+
+	for _, line := range []string{
+		"gh pr list --draft --web",
+		"gh pr list --draft -w",
+		"gh pr checks 42 --required --watch",
+		"gh pr checks 42 --fail-fast --web",
+		"gh run view 42 --log --web",
+		"gh run view 42 --verbose -w",
+		"gh pr view 42 --comments -w",
+		"gh issue view 42 --comments --web",
+		"gh pr diff 42 --name-only --web",
+		"gh pr diff 42 --patch -w",
+		"gh repo list --archived --web",
+		"gh search issues bug --no-assignee --web",
+		"gh search prs fix --merged -w",
+		"gh search commits fix --merge --web",
+		"gh workflow view ci.yml --yaml --web",
+		"gh pr list --search '-review:approved' --web",
+		"gh pr list --search='-review:approved' --web",
+		"gh pr list --search='-review:approved' -w",
+		"gh run list --workflow '-owner-ci.yml' --web",
+		"gh pr diff 42 --json --web",
+		"gh workflow view ci.yml --template --web",
+		"gh repo view --repo --web",
+		"gh search repos persona --repo --web",
+		"gh pr list --unknown --web",
+		"gh pr list --template '- {{.author.login}}' --output out.txt",
+	} {
+		if Command(line) {
+			t.Errorf("Command(%q) = true, want refused", line)
+		}
+	}
+}
+
+func TestLoopFileOptions(t *testing.T) {
+	for _, body := range []string{`head -c 400 "$f"`, `head -n 5 $f`, `tail -n 2 $f`, `jq -r '.name' "$f"`, `jq -ceS '.' "$f"`, `grep -n name "$f"`, `rg -iF name "$f"`, `wc -lc "$f"`} {
+		if !Command("for f in a b; do " + body + "; done") {
+			t.Errorf("refused %s", body)
+		}
+	}
+	for _, body := range []string{`head -c "$f" a`, `tail -n -2 "$f"`, `jq -r "$f" a`, `jq --slurpfile a b . "$f"`, `rg --pre cat a "$f"`, `grep -n "$f" a`, `head -n 5 --flag "$f"`, `head -c $(id) "$f"`} {
+		if Command("for f in 1 2; do " + body + "; done") {
+			t.Errorf("accepted %s", body)
+		}
+	}
+	for _, name := range []string{"fpath", "path", "cdpath", "manpath", "mailpath", "module_path", "argv", "watch", "signals", "histchars", "prompt", "psvar"} {
+		if Command("for " + name + " in a; do cat $" + name + "; done") {
+			t.Errorf("allowed special variable %s", name)
+		}
+	}
+}
+
+func TestRgPassthruBeforeEndOfOptions(t *testing.T) {
+	for _, cmd := range []string{
+		`rg --passthru -- --pre foo .`,
+		`rg --no-follow -- --pre foo .`,
+		`rg --no-column -e --pre foo .`,
+		`rg --no-crlf -- --pre foo .`,
+		`rg --stop-on-nonmatch -- --pre foo .`,
+		`rg --no-stats -- --pre foo .`,
+		`rg --no-ignore-messages -- --pre foo .`,
+		`rg --no-ignore-files -e --pre foo .`,
+		`rg --no-ignore-exclude -- --pre foo .`,
+		`rg --type-list -- --pre`,
+		`rg --unicode -- --pre foo .`,
+	} {
+		if !Command(cmd) {
+			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`rg --passthru --pre cat foo .`,
+		`rg --no-follow --pre cat foo .`,
+		`rg --no-column --hostname-bin evil foo .`,
+	} {
+		if Command(cmd) {
+			t.Errorf("Command(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestDateLongFlagFalsePositives(t *testing.T) {
+	for _, cmd := range []string{
+		`date --date=yesterday +%Y-%m-%d`,
+		`date --date "2026-12-11" -u +%s`,
+		`date --date "-1 hour" +%s`,
+		`date -v-1d +%Y-%m-%d`,
+		`date -v -1s +%Y-%m-%d`,
+		`date -v-1s +%Y-%m-%d`,
+		`date -v 1d +%Y-%m-%d`,
+		`date -j -u +%s`,
+		`date -ju +%s`,
+		`date -jv-1d +%s`,
+	} {
+		if !Command(cmd) {
+			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`date --date= +%s`,
+		`date --date`,
+		`date --set=2026-01-01`,
+		`date -v`,
+		`date -v '' +%s`,
+		`date -s 2026-01-01`,
+		`date -js 2026-01-01`,
+		`date -v-1d 202612170000`,
+	} {
+		if Command(cmd) {
+			t.Errorf("Command(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestChecksumAndFreePlainReadersFalsePositives(t *testing.T) {
+	for _, cmd := range []string{
+		`sha224sum README.md`,
+		`sha384sum README.md`,
+		`b2sum -l 256 README.md`,
+		`free -h`,
+		`free -m`,
+	} {
+		if !Command(cmd) {
+			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+}
+
+func TestKubeContextAuthAPIVersionsAndGHAPIFalsePositives(t *testing.T) {
+	for _, cmd := range []string{
+		`kubectl --context prod get pods -n web`,
+		`kubectl get pods --context staging -n web`,
+		`kubectl --context arn:aws:eks:us-east-1:123456789012:cluster/prod logs api-0 --tail 50`,
+		`kubectl rollout history deploy/api --context prod -n web`,
+		`kubectl cluster-info --context prod`,
+		`kubectl api-versions`,
+		`kubectl --context prod api-versions`,
+		`kubectl api-versions --context prod`,
+		`kubectl auth whoami`,
+		`kubectl auth whoami -o json --context prod`,
+		`kubectl auth can-i list pods`,
+		`kubectl auth can-i get deployments -n prod --context staging`,
+		`kubectl auth can-i --list -A --no-headers`,
+		`kubectl --context prod auth can-i list pods -q`,
+		`gh api repos/nwverse/persona/pulls/1 -t '{{.title}}'`,
+		`gh api repos/nwverse/persona/pulls/1 --template='{{.state}}'`,
+		`gh api -X GET search/issues -f q='repo:nwverse/persona is:open'`,
+		`gh api repos/nwverse/persona/pulls --method GET --raw-field state=open -f per_page=5`,
+		`gh api -X HEAD repos/nwverse/persona/pulls -f state=open`,
+	} {
+		if !Command(cmd) {
+			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`kubectl --kubeconfig /tmp/kube get pods`,
+		`kubectl --context ../evil get pods`,
+		`kubectl --context secret-cluster get pods`,
+		`kubectl -n prod api-versions`,
+		`kubectl auth can-i get secrets`,
+		`kubectl auth can-i list pods --as admin`,
+		`kubectl auth can-i list pods --as-group system:masters`,
+		`kubectl auth can-i`,
+		`kubectl auth can-i --list pods`,
+		`kubectl auth whoami -n prod`,
+		`kubectl auth reconcile -f rbac.yaml`,
+		`gh api repos/nwverse/persona/issues/1/comments -f body=hi`,
+		`gh api -X POST repos/nwverse/persona/issues -f title=hi`,
+		`gh api -X GET search/issues -F q=@.env`,
+		`gh api -X GET graphql -f query='mutation { x }'`,
+		`gh api -X GET https://api.github.com/graphql -f query='mutation { x }'`,
+		`gh api -X GET repos/nwverse/persona/pulls -f missingequals`,
+		`gh api repos/nwverse/persona/pulls --verbose`,
+	} {
+		if Command(cmd) {
+			t.Errorf("Command(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestSedMultilineAndCommentedReadonlyScripts(t *testing.T) {
+	allowed := []string{
+		"# extract header\n1,10p",
+		"#n\n1,5p\n",
+		"/BEGIN/,/END/{\n  s/foo/bar/g\n  p\n}",
+		"\n  s/foo/bar/g\n  /baz/d\n",
+		"/foo/{\n  # inside block\n  p\n  q\n}",
+		"y/abc/ABC/\n1,3p",
+	}
+	for _, script := range allowed {
+		if !isSafeSedFilterScript(script) {
+			t.Errorf("isSafeSedFilterScript(%q) = false, want true", script)
+		}
+		if !SedReads([]string{"-n", script, "README.md"}) {
+			t.Errorf("SedReads(-n %q README.md) = false, want true", script)
+		}
+		if !StreamFilter([]string{"sed", "-n", script}) {
+			t.Errorf("StreamFilter(sed -n %q) = false, want true", script)
+		}
+	}
+
+	refused := []string{
+		"#/\ns|.*|x|w /tmp/x\n#/",
+		"1p\n2w /tmp/out",
+		"1p\n2e id",
+		"1p\r\n2p",
+		"s/a/b\nc/",
+		"s/a/b\\\nc/",
+		"/a\nb/p",
+		"/[a\nb]/p",
+		"# comment only\n",
+		"1p; # inline comment",
+		"/foo/\np",
+		"/foo/{\n  p\n",
+	}
+	for _, script := range refused {
+		if isSafeSedFilterScript(script) {
+			t.Errorf("isSafeSedFilterScript(%q) = true, want false", script)
+		}
+	}
+}
+
+func TestGHAPIDashTemplateJqAndDoubleDash(t *testing.T) {
+	allowed := []string{
+		`gh api repos/nwverse/persona/pulls/1 --template '- {{.title}}\n'`,
+		`gh api repos/nwverse/persona/pulls/1 --template='- {{.title}}\n'`,
+		`gh api repos/nwverse/persona/pulls/1 -t '- {{.title}}'`,
+		`gh api repos/nwverse/persona/pulls/1 --jq '-(.additions)'`,
+		`gh api repos/nwverse/persona/pulls/1 --jq='-1'`,
+		`gh api repos/nwverse/persona/pulls/1 -q '-1'`,
+		`gh api -- repos/nwverse/persona/pulls/1`,
+		`gh api -X GET -f state=open -- repos/nwverse/persona/pulls`,
+	}
+	for _, cmd := range allowed {
+		if !Command(cmd) {
+			t.Errorf("Command(%q) = false, want true", cmd)
+		}
+	}
+
+	refused := []string{
+		`gh api -- -X POST repos/nwverse/persona/pulls`,
+		`gh api --template -X POST repos/nwverse/persona/pulls`,
+		`gh api repos/nwverse/persona/pulls --jq '-env'`,
+		`gh api repos/nwverse/persona/pulls --template ''`,
+		`gh api repos/nwverse/persona/pulls -X -GET`,
+		`gh api repos/nwverse/persona/pulls -H '-bad: val'`,
+		`gh api -X GET repos/nwverse/persona/pulls -f -bad=val`,
+		`gh api -- repos/nwverse/persona/pulls extra`,
+	}
+	for _, cmd := range refused {
+		if Command(cmd) {
+			t.Errorf("Command(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestRapidSedMultilineAndGHAPIOptionOracle(t *testing.T) {
+	t.Setenv("RAPID_CHECKS", "80")
+	rapid.Check(t, func(rt *rapid.T) {
+		safeCmds := []string{"1,5p", "s/foo/bar/g", "/err/d", "y/ab/AB/", "q 0", "="}
+		n := rapid.IntRange(1, 4).Draw(rt, "sed-cmds")
+		var lines []string
+		if rapid.Bool().Draw(rt, "leading-comment") {
+			lines = append(lines, "  # header comment")
+		}
+		wrapped := rapid.Bool().Draw(rt, "block")
+		if wrapped {
+			lines = append(lines, "/START/,/END/{")
+		}
+		for range n {
+			lines = append(lines, "  "+rapid.SampledFrom(safeCmds).Draw(rt, "cmd"))
+		}
+		inject := rapid.SampledFrom([]string{"none", "write", "exec", "cr", "nl-in-sub", "inline-comment"}).Draw(rt, "inject")
+		switch inject {
+		case "write":
+			lines = append(lines, "  w /tmp/out")
+		case "exec":
+			lines = append(lines, "  e id")
+		case "cr":
+			lines = append(lines, "  1p\r")
+		case "nl-in-sub":
+			lines = append(lines, "  s/a/b\\\nc/")
+		case "inline-comment":
+			lines = append(lines, "  1p; # comment")
+		}
+		if wrapped {
+			lines = append(lines, "}")
+		}
+		script := strings.Join(lines, "\n")
+		wantSed := inject == "none"
+		if got := isSafeSedFilterScript(script); got != wantSed {
+			rt.Fatalf("isSafeSedFilterScript(%q) = %v, want %v (inject=%s)", script, got, wantSed, inject)
+		}
+
+		// gh api oracle
+		var args []string
+		method := rapid.SampledFrom([]string{"none", "GET", "HEAD", "POST"}).Draw(rt, "method")
+		if method != "none" {
+			args = append(args, "-X", method)
+		}
+		hasRaw := rapid.Bool().Draw(rt, "raw-field")
+		if hasRaw {
+			args = append(args, "-f", "state=open")
+		}
+		tmplKind := rapid.SampledFrom([]string{"none", "dash-sep", "dash-inline", "empty"}).Draw(rt, "tmpl")
+		switch tmplKind {
+		case "dash-sep":
+			args = append(args, "--template", "- {{.title}}")
+		case "dash-inline":
+			args = append(args, "--template=- {{.title}}")
+		case "empty":
+			args = append(args, "--template", "")
+		}
+		jqKind := rapid.SampledFrom([]string{"none", "dash-safe", "dash-env"}).Draw(rt, "jq")
+		switch jqKind {
+		case "dash-safe":
+			args = append(args, "--jq", "-(.additions)")
+		case "dash-env":
+			args = append(args, "--jq", "-env")
+		}
+		if rapid.Bool().Draw(rt, "double-dash") {
+			args = append(args, "--")
+		}
+		ep := rapid.SampledFrom([]string{"repos/o/r/pulls", "graphql", "-bad"}).Draw(rt, "endpoint")
+		args = append(args, ep)
+
+		wantAPI := ep != "-bad" &&
+			method != "POST" &&
+			tmplKind != "empty" &&
+			jqKind != "dash-env" &&
+			(!hasRaw || ((method == "GET" || method == "HEAD") && ep != "graphql"))
+		if got := apiRead(args); got != wantAPI {
+			rt.Fatalf("apiRead(%q) = %v, want %v", args, got, wantAPI)
+		}
+	})
 }

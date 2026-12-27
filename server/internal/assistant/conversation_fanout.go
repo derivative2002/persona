@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -311,6 +312,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 	}
 	if machine != "" {
 		s.unarchiveOnSend(machine, target)
+		s.signalInTurn(ctx, machine, target)
 	}
 	s.publish(context.WithoutCancel(ctx))
 	go s.releaseHeldAsks(target)
@@ -385,7 +387,7 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 					q[i].LookBy = now.Add(keptwatch.LookBy)
 				}
 				s.noteKeptLocked(keptwatch.WakeRefused, target, q[i], err.Error())
-				if ls != nil && q[i].laterID > 0 {
+				if ls != nil && q[i].LaterID > 0 {
 					if row, encErr := encodeRelayLaterRow(target, q[i], ""); encErr == nil {
 						updates = append(updates, row)
 					}
@@ -433,6 +435,7 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 	}
 	prevLater := b.st.Later[target]
 	prevQueue, hadQueue := b.st.Queue[target]
+	supervisequeue.Left(b.holdsLocked(&b.st), target, prevQueue, b.sentByLocked(target), false)
 	rollback := func() {
 		b.st.Later[target] = prevLater
 		if hadQueue {
@@ -463,8 +466,8 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 		}
 		var delIDs []int64
 		for _, m := range matched {
-			if m.laterID > 0 {
-				delIDs = append(delIDs, m.laterID)
+			if m.LaterID > 0 {
+				delIDs = append(delIDs, m.LaterID)
 			}
 		}
 		if len(rest) == 0 {

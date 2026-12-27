@@ -4,6 +4,7 @@
  */
 
 import { herdrTabName } from './SessionNaming.ts';
+import { plainPreview } from './AgentRowPreview.ts';
 import type { SavedPrompt } from './SavedPrompts.ts';
 import {
   filterSavedPrompts,
@@ -149,14 +150,14 @@ function resolveAgentTitle(
 ): string {
   const preferTab = session.preferHerdrTabName !== undefined ? session.preferHerdrTabName : defaultPreferHerdrTab;
   if (preferTab) {
-    const explicitTab = (session.herdrTabName || '').trim();
+    const explicitTab = plainPreview(session.herdrTabName || '');
     if (explicitTab) return explicitTab;
     if (session.data) {
-      const fromData = herdrTabName(session.data);
+      const fromData = plainPreview(herdrTabName(session.data));
       if (fromData) return fromData;
     }
   }
-  const clean = (session.title || '').trim();
+  const clean = plainPreview(session.title || '');
   return clean || fallbackTitle;
 }
 
@@ -207,7 +208,7 @@ function buildAgentEntries(
     const state = normalizeSessionState(session.state);
     const title = resolveAgentTitle(session, preferTab, fallback);
     const machine = (session.machineName || '').trim();
-    const subtitle = (session.subtitle || '').trim() || machine;
+    const subtitle = plainPreview(session.subtitle || '') || machine;
     const kw: string[] = [];
     if (session.title && session.title.trim() !== title) kw.push(session.title.trim());
     if (session.herdrTabName && session.herdrTabName.trim() !== title) kw.push(session.herdrTabName.trim());
@@ -447,7 +448,7 @@ function buildActionEntries(
     }
   );
 
-  if (options.showLiveView !== false) {
+  if (options.showLiveView === true) {
     candidates.push({
       id: 'action:liveview_preview',
       category: 'actions',
@@ -541,7 +542,7 @@ function buildActionEntries(
       tone: 'neutral',
       iconKey: 'all_chats',
       actionId: 'open_all_chats',
-      keywords: ['all', 'chats', 'auto', 'automatic', 'inbox', 'tasks', '全部对话', '自动对话', 'すべてのチャット']
+      keywords: ['all', 'chats', 'pinned', 'pin', 'auto', 'automatic', 'inbox', 'tasks', '全部对话', '置顶', '自动对话', 'すべてのチャット', 'ピン留め']
     });
   }
 
@@ -569,7 +570,7 @@ function buildActionEntries(
       tone: 'accent',
       iconKey: 'directions',
       actionId: 'open_directions',
-      keywords: ['directions', 'pinned', 'tree', 'filed', '方向', '常驻', 'ディレクション']
+      keywords: ['direction', 'directions', 'tree', 'filed', '方向', '常驻', 'ディレクション']
     });
   }
 

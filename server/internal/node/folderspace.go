@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,11 +70,16 @@ func (n *Node) terminalWorkspaces() []folderWorkspace {
 }
 
 // joinFolderSpaces puts each session of list whose space stands for a folder in that folder's space (placeInFolders).
-// A list with no such session is left as it is, with nothing looked up.
-func (n *Node) joinFolderSpaces(list []proto.Session) {
+// A list with no such session is left as it is, with nothing looked up. agents are the live agents by session id: a
+// row with none whose folder is a macOS personal folder reads nothing there (listedFolderDir, #29180).
+func (n *Node) joinFolderSpaces(list []proto.Session, agents map[string]host.Agent) {
 	for i := range list { // by index: a range value copies every (large) session it passes
 		if spaceFolder(&list[i]) != "" {
-			placeInFolders(list[i:], n.terminalWorkspaces(), n.defaultKind(), n.sessionWorkspaceCwd)
+			rowDir := func(s *proto.Session, folder string) string {
+				_, live := agents[s.SessionID]
+				return n.listedFolderDir(s, live, folder)
+			}
+			placeInFolders(list[i:], n.terminalWorkspaces(), n.defaultKind(), n.sessionWorkspaceCwd, rowDir)
 			return
 		}
 	}
@@ -83,8 +89,13 @@ func (n *Node) joinFolderSpaces(list []proto.Session) {
 // physical path, "" for one this computer does not have) in the folder's space: the workspace of workspaces rooted in it
 // (folderWorkspaces), with its id, name, number and parent, as the host's own sessions there have them; else the
 // folder's own, projectSpace and the physical path, named as the Codex App names its project there (and numbered by
-// its place in the App's sidebar), else by the folder. def is the default engine's kind.
-func placeInFolders(list []proto.Session, workspaces []folderWorkspace, def string, physical func(string) string) {
+// its place in the App's sidebar), else by the folder. def is the default engine's kind. rowDir, when given, resolves a
+// row's folder instead of physical (the workspaces' folders still go through physical).
+func placeInFolders(list []proto.Session, workspaces []folderWorkspace, def string, physical func(string) string,
+	rowDir func(*proto.Session, string) string) {
+	if rowDir == nil {
+		rowDir = func(_ *proto.Session, folder string) string { return physical(folder) }
+	}
 	type own struct {
 		name  string
 		index int32
@@ -102,7 +113,7 @@ func placeInFolders(list []proto.Session, workspaces []folderWorkspace, def stri
 		if folder == "" {
 			continue
 		}
-		dir := physical(folder)
+		dir := rowDir(s, folder)
 		if dir == "" {
 			continue
 		}
@@ -191,7 +202,7 @@ func folderWorkspaceOf(ws []folderWorkspace, def string) (folderWorkspace, bool)
 			cmp.Compare(a.space.Number, b.space.Number), strings.Compare(a.space.ID, b.space.ID))
 	})
 	for _, w := range ws {
-		if w.space.Label == filepath.Base(w.space.Cwd) {
+		if orcahost.StandsForFolder(w.space, filepath.Base(w.space.Cwd)) {
 			return w, true
 		}
 	}

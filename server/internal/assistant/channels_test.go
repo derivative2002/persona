@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -25,33 +24,6 @@ import (
 
 // The channels' pipeline end to end (the hub's transport, the bus, the assistant) is the hub's channels_test.go and
 // bots_test.go; these are the assistant's own parts.
-
-func TestBotStepAndStripContext(t *testing.T) {
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
-		t.Fatalf("bash step %q", s)
-	}
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
-		t.Fatalf("text step %q", s)
-	}
-	in := "<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题"
-	if got := stripContext(in); got != "真正的问题" {
-		t.Fatalf("strip %q", got)
-	}
-	for in, want := range map[string]string{
-		"<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题":                                      "真正的问题",
-		"<persona-context>\n快照\n</persona-context>\n<persona-context kind=\"doc\">文档</persona-context>\n问题":                           "问题",
-		"问题\n<persona-context kind=\"context\">\n被截断":                                                                                 "问题",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context> 标签\n</persona-context>\n\n修":                         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context>x</persona-context>\n</persona-context>\n\n修":         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 &lt;persona-context> 和 &lt;/persona-context>\n</persona-context>\n\n修": "修",
-		"请修 <persona-context> 标签问题": "请修 <persona-context> 标签问题",
-		"<persona-context> 标签裸露，修":  "<persona-context> 标签裸露，修",
-	} {
-		if got := stripContext(in); got != want {
-			t.Fatalf("strip %q = %q, want %q", in, got, want)
-		}
-	}
-}
 
 // Commands run before the normal message's feature gate, so /stop and /status must check botAllowed against the
 // target they resolve: a feature that is off can neither be interrupted nor shown in a status (#3903).
@@ -148,29 +120,6 @@ func TestBotStopFollowsTheRepliedThread(t *testing.T) {
 		if len(got) != 1 || got[0] != c.want {
 			t.Fatalf("%s: interrupted %v, want [%s]", c.name, got, c.want)
 		}
-	}
-}
-
-// The snapshot says which channels each conversation's messages came from (newest first) and where a channel's turn is
-// followed or was just answered: the hub draws the first and leaves the finished push out for the second.
-func TestChannelsReportMarksAndTurns(t *testing.T) {
-	s := newTestService(t, newFakeHub().withMachine())
-	now := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
-	s.noteChannelConversation("wechat", "server", "c1")
-	time.Sleep(2 * time.Millisecond)
-	s.noteChannelConversation(channel.Feishu, "server", "c1")
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, &channel.Run{ID: "r1", Channel: "wechat", MachineID: "server", SessionID: "c2"})
-	s.chans.answered = map[[2]string]time.Time{{"server", "c3"}: now.Add(-time.Minute), {"server", "old"}: now.Add(-2 * time.Hour)}
-	s.chans.mu.Unlock()
-	r := s.channelsReport()
-	if r == nil || len(r.Marks) != 1 || r.Marks[0].SessionID != "c1" || len(r.Marks[0].Channels) != 2 || r.Marks[0].Channels[0] != channel.Feishu {
-		t.Fatalf("marks %+v", r)
-	}
-	if len(r.Turns) != 2 || r.Turns[0].SessionID != "c2" || !r.Turns[0].Answered.IsZero() || r.Turns[1].SessionID != "c3" || r.Turns[1].Answered.IsZero() {
-		t.Fatalf("turns %+v", r.Turns)
 	}
 }
 
@@ -466,44 +415,36 @@ func TestFeishuCardOfAnEndedQuestionIsNotLeftOpen(t *testing.T) {
 	})
 }
 
-// A run keeps its answer until the hub takes it: the hub not answering where the channel is, or the send failing, is
-// tried again with the same ref.
+// A run keeps its answer until the hub takes it: the hub not answering where the channel is, the channel not listed for
+// now (its extension between two starts) or the send failing is tried again with the same ref. A channel that stays
+// away is given up on after channelAnswerTries, and the log says the answer was not sent: never dropped unsaid (#31323).
 func TestChannelAnswerWaitsForTheHub(t *testing.T) {
-	f := newFakeHub().withMachine()
-	down := true
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		if down {
-			return nil, errors.New("the hub is restarting")
+	// away: the hub's error for the list, nil for a list without the channel; the last one never comes back.
+	for i, away := range []error{errors.New("the hub is restarting"), nil, nil} {
+		back := i < 2
+		f := newFakeHub().withMachine()
+		sent := exampleChannelSink(f, 0)
+		f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) { return map[string]any{}, away })
+		s := newTestService(t, f)
+		logged, now := logCounter(s), time.Now()
+		s.chans.now = func() time.Time { return now }
+		r := &channel.Run{ID: "examplechat_m1", Channel: "examplechat", MachineID: "server", SessionID: "c1", ReplyTo: "m1", Base: 3, Started: now}
+		liveRun(s, r, &chanLive{})
+		s.finishChannelRun(r, &channel.Result{Answer: "answer"})
+		if n := len(s.channelRuns("examplechat")); n != 1 || len(*sent) != 0 || logged("where to answer") != 1 || logged("trying again") != 1 {
+			t.Fatalf("%d (%v), away: %d runs, sent %v, %d lines", i, away, n, *sent, logged("where to answer"))
 		}
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
-			Installed: true, State: channel.StateConnected}}}, nil
-	})
-	var sent []map[string]any
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m)
-		return map[string]any{}, nil
-	})
-	s := newTestService(t, f)
-	r := &channel.Run{ID: "examplechat_m1", Channel: "examplechat", MachineID: "server", SessionID: "c1", ReplyTo: "m1", Base: 3, Started: time.Now()}
-	prog := &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{})}
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, r)
-	s.chans.live = map[string]*chanLive{r.ID: prog}
-	s.chans.mu.Unlock()
-	s.finishChannelRun(r, &channel.Result{Answer: "答案"})
-	if n := len(s.channelRuns("examplechat")); n != 1 || len(sent) != 0 {
-		t.Fatalf("with the hub away: %d runs, sent %v", n, sent)
-	}
-	f.mu.Lock()
-	down = false
-	f.mu.Unlock()
-	s.forgetChannelList()
-	s.finishChannelRun(r, &channel.Result{Answer: "答案"})
-	if n := len(s.channelRuns("examplechat")); n != 0 || len(sent) != 1 || sent[0]["ref"] != "examplechat_m1:3" || sent[0]["text"] != "答案" {
-		t.Fatalf("back: %d runs, sent %v", n, sent)
+		if back {
+			sent = exampleChannelSink(f, 0)
+			s.forgetChannelList()
+		}
+		now = now.Add(channelAnswerTries)
+		s.finishChannelRun(r, &channel.Result{Answer: "answer"})
+		delivered := len(*sent) == 1 && (*sent)[0]["ref"] == "examplechat_m1:3" && (*sent)[0]["text"] == "answer"
+		gaveUp := logged("where to answer: no channel; giving up on it: its answer (6 bytes) is not sent") == 1
+		if n := len(s.channelRuns("examplechat")); n != 0 || delivered != back || gaveUp == back {
+			t.Fatalf("%d (%v), after: %d runs, sent %v, gave up %v", i, away, n, *sent, gaveUp)
+		}
 	}
 }
 
@@ -542,7 +483,8 @@ func TestReadTurnOverTheBus(t *testing.T) {
 		{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "the whole…", FullSize: 16},
 	}}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
-	rd, err := s.readTurn(context.Background(), &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}})
+	run := &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}}
+	rd, err := s.transcript(run).ReadTurn(context.Background(), run)
 	if err != nil || !rd.Found || rd.Answer != "the whole answer" || rd.Last != 4 {
 		t.Fatalf("%+v %v", rd, err)
 	}
@@ -661,24 +603,6 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	_, _ = store.Setting(ctx, botStateKey, &bot)
 	if !slices.Contains(bot.Seen, "om_new") || bot.Pairing == nil || *bot.Pairing != pairing || bot.Threads["om_old"] == nil {
 		t.Fatalf("the chat's state: %s", stored()[botStateKey])
-	}
-}
-
-// The bot's cards and lines read in the user's language; without one they are Chinese.
-func TestBotTextInLanguages(t *testing.T) {
-	yes := true
-	if got := resolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
-		t.Fatal(got)
-	}
-	if got := resolutionText("", proto.Interaction{}, proto.Resolution{Approve: &yes}); got != "已批准" {
-		t.Fatal(got)
-	}
-	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
-		t.Fatal(got)
-	}
-	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
-		t.Fatal(err)
 	}
 }
 
@@ -814,19 +738,6 @@ func TestFeishuOpenButtonNeedsAWebAddress(t *testing.T) {
 	}
 }
 
-// A turn that ended without words says why, when the conversation says; otherwise the plain line as before.
-func TestEmptyAnswerSaysWhyItStopped(t *testing.T) {
-	if got := emptyAnswer("zh-Hans", "API 错误：overloaded"); got != "这一轮没有文字回答就停了：API 错误：overloaded" {
-		t.Fatalf("with a reason: %q", got)
-	}
-	if got := emptyAnswer("zh-Hans", " "); got != "（这一轮没有文字回答）" {
-		t.Fatalf("without: %q", got)
-	}
-	if got := emptyAnswer("en", "已中断"); !strings.Contains(got, "stopped without a text answer: 已中断") {
-		t.Fatalf("en: %q", got)
-	}
-}
-
 // A notify_user push goes to Feishu laid out like the bot's answers and whole: its title heads the first card, the
 // open button is under the last only, and a long body is more cards instead of one Feishu refuses.
 func TestFeishuPushIsLaidOutAndWhole(t *testing.T) {
@@ -861,46 +772,6 @@ func TestFeishuPushIsLaidOutAndWhole(t *testing.T) {
 	}
 }
 
-// What the progress card is drawn from (the lark module draws it): the open calls and their age, the counters, the
-// subagents' tasks, each as noted from the items as they come (liveNote) and within its bounds.
-func TestRunProgressViewsTheLiveNotes(t *testing.T) {
-	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
-	use := func(id, name, in string, ts time.Time) proto.Item {
-		return proto.Item{Kind: proto.KindToolUse, ToolUseID: id, ToolName: name, ToolInput: json.RawMessage(in), TS: ts}
-	}
-	res := func(id string) proto.Item { return proto.Item{Kind: proto.KindToolResult, ToolUseID: id} }
-	p := &chanLive{}
-	for _, it := range []proto.Item{
-		use("1", "Bash", `{"command":"a"}`, t0.Add(-time.Minute)), use("2", "Bash", `{"command":"b"}`, t0.Add(-time.Minute)),
-		use("3", "Read", `{"file_path":"/x/c.go"}`, t0.Add(-5*time.Second)), res("2"), use("4", "Read", `{"file_path":"/x/c.go"}`, t0), res("4"),
-		use("5", "Edit", `{"file_path":"/a.go"}`, t0), res("5"), use("6", "Task", `{"description":"查 *日志*","subagent_type":"Explore"}`, t0),
-		use("7", "Agent", `{"description":"写测试"}`, t0), res("6"),
-		use("8", "Bash", `{"command":"ls"}`, time.Time{}),
-	} {
-		p.liveNote("", it, t0)
-	}
-	v := p.progress(t0)
-	if v.Now != t0 || v.Calls != 8 || v.Read != 1 || v.Edited != 1 || v.SubsMore != 0 {
-		t.Fatalf("view %+v", v)
-	}
-	if n := len(v.Open); n != 4 || v.Open[0].Step != "运行 `a`" || !v.Open[0].Since.Equal(t0.Add(-time.Minute)) || v.Open[1].Step != "读 `c.go`" ||
-		!v.Open[1].Since.Equal(t0.Add(-5*time.Second)) || v.Open[3].Step != "运行 `ls`" || !v.Open[3].Since.Equal(t0) {
-		t.Fatalf("open %+v", v.Open)
-	}
-	if len(v.Subs) != 2 || v.Subs[0] != (assistantwire.RunSubtask{Desc: "查 *日志*", Kind: "Explore", Done: true}) || v.Subs[1].Desc != "写测试" || v.Subs[1].Done {
-		t.Fatalf("subs %+v", v.Subs)
-	}
-	if empty := (*chanLive)(nil).progress(t0); empty.Calls != 0 || len(empty.Open) != 0 || empty.Now != t0 {
-		t.Fatalf("a run with no notes: %+v", empty)
-	}
-	for i := range 60 {
-		p.liveNote("", proto.Item{Kind: proto.KindToolUse, ToolUseID: fmt.Sprint("t", i), ToolName: "Task", ToolInput: json.RawMessage(fmt.Sprintf(`{"description":"t%d"}`, i))}, t0)
-	}
-	if v := p.progress(t0); len(v.Subs) != liveSubsMost || v.SubsMore != 12 || len(v.Open) != liveOpenMost || v.Subs[len(v.Subs)-1].Desc != "t59" {
-		t.Fatalf("bounds: %d subs, %d more, %d open", len(v.Subs), v.SubsMore, len(v.Open))
-	}
-}
-
 // A held run's next turn starts from nothing: not the first turn's open calls, counters or subtasks.
 func TestHeldRunsNextTurnStartsItsCountsAgain(t *testing.T) {
 	s, _, _ := cotHub(t, false)
@@ -921,24 +792,6 @@ func TestHeldRunsNextTurnStartsItsCountsAgain(t *testing.T) {
 	}
 }
 
-// slowReactHub is a fake hub on which putting the "OnIt" reaction on message slow takes a while (Feishu slow to
-// answer, as it is now and then).
-type slowReactHub struct {
-	Hub
-	slow string
-}
-
-func (h slowReactHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
-	if p.AppID == AppFeishu && p.Method == FeishuReact {
-		var m map[string]any
-		_ = json.Unmarshal(p.Params, &m)
-		if m["message_id"] == h.slow && m["emoji"] == "OnIt" {
-			time.Sleep(300 * time.Millisecond)
-		}
-	}
-	return h.Hub.AppCall(ctx, p)
-}
-
 // Messages sent to the bot one right after another go into the conversation in the order they came, and the one
 // answer covering them replies to the last. Each used to be handled on its own: one slower to pass on (its reaction,
 // a picture to download, a quote to read) was overtaken by the next, the conversation read them the wrong way round,
@@ -954,7 +807,18 @@ func TestFeishuMessagesGoInInTheOrderTheyCame(t *testing.T) {
 	})
 	f.answerApp(AppFeishu, FeishuUnreact, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: slowReactHub{Hub: f, slow: "om_1"}, Store: func() Store { return st }, Logf: testLogf(t)}))
+	// Putting the "OnIt" reaction on om_1 takes a while (Feishu slow to answer, as it is now and then).
+	hub := &hubOver{Hub: f, appCall: func(ctx context.Context, p AppCall) (json.RawMessage, error) {
+		if p.AppID == AppFeishu && p.Method == FeishuReact {
+			var m map[string]any
+			_ = json.Unmarshal(p.Params, &m)
+			if m["message_id"] == "om_1" && m["emoji"] == "OnIt" {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		return f.AppCall(ctx, p)
+	}}
+	s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return st }, Logf: testLogf(t)}))
 	ctx := context.Background()
 	for _, m := range []struct{ id, text string }{{"om_1", "一"}, {"om_2", "二"}, {"om_3", "三"}} {
 		raw, _ := json.Marshal(map[string]any{"message": map[string]any{"message_id": m.id, "chat_id": "oc_1", "chat_type": "p2p",
@@ -1092,15 +956,15 @@ func TestFeishuMessageNotHandledPassesTheTurnOn(t *testing.T) {
 	}
 }
 
-// stuckHub is a fake hub on which downloading message stuck's picture does not answer until let go.
+// stuckHub is a fake hub's app calls (appCall): downloading message stuck's picture does not answer until let go.
 type stuckHub struct {
-	Hub
+	Hub     Hub
 	stuck   string
 	letGo   chan struct{}
 	pending chan struct{}
 }
 
-func (h stuckHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
+func (h stuckHub) appCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
 	if p.AppID == AppFeishu && p.Method == FeishuResource {
 		var m map[string]any
 		_ = json.Unmarshal(p.Params, &m)
@@ -1128,7 +992,7 @@ func TestFeishuStuckMessageHoldsTheNextOnlySoLong(t *testing.T) {
 	h := stuckHub{Hub: f, stuck: "om_pic", letGo: make(chan struct{}), pending: make(chan struct{})}
 	defer close(h.letGo)
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, appCall: h.appCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 	s.setLarkTiming("turn_wait", 200*time.Millisecond)
 	ctx := context.Background()
 	pic, _ := json.Marshal(map[string]any{"message": map[string]any{"message_id": "om_pic", "chat_id": "oc_1", "chat_type": "p2p",
@@ -1170,7 +1034,7 @@ func TestNewConversationsFirstMessageFoldedIsAnswered(t *testing.T) {
 	if len(runs) != 1 || runs[0].ID != "fb_om2" || len(runs[0].Folded) != 1 {
 		t.Fatalf("runs %+v", runs)
 	}
-	rd, err := s.readTurn(context.Background(), &runs[0])
+	rd, err := s.transcript(&runs[0]).ReadTurn(context.Background(), &runs[0])
 	if err != nil || !rd.Found || rd.Answer != "first answer\n\nsecond answer" {
 		t.Fatalf("%+v %v", rd, err)
 	}

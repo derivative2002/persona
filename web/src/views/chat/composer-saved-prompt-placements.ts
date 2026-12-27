@@ -1,8 +1,11 @@
 // Pure projection for assistant-private Composer Saved Prompts (`core/composer.saved-prompts`, #28869 Phase 2-c2).
 // Only `saved-prompt/fill_draft/<prompt-id>` entries pinned for Web are projected, bound strictly to the active assistant.
+import { shellPlacements } from "../../core/ui-contracts";
 import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedComposerSavedPromptsSpec } from "../../lib/ui-placements-released";
+import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import { uIPlacementID, uIPlacementRegionID, type UIPlacementID } from "../../lib/ui-placements-wire";
 
 export const COMPOSER_SAVED_PROMPTS_REGION = uIPlacementRegionID("core/composer.saved-prompts");
@@ -45,58 +48,34 @@ export function projectPinnedComposerSavedPrompts(
   if (placements.layout.owner.kind !== "assistant_private" || placements.layout.owner.manager_id !== activeManager) {
     return [];
   }
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === COMPOSER_SAVED_PROMPTS_REGION);
-  if (!bucket?.entries?.length) return [];
-
-  const pinned: PinnedSavedPromptEntry[] = [];
-  for (const entry of bucket.entries) {
-    if (entry.visibility !== "pinned" || !entry.binding?.hosts.includes("web")) continue;
-    const promptId = savedPromptIDFromPlacementID(entry.id);
-    if (!promptId) continue;
-    pinned.push({ placementId: entry.id, promptId });
-  }
-  if (bucket.limit !== undefined && bucket.limit >= 0) {
-    return pinned.slice(0, bucket.limit);
-  }
-  return pinned;
+  const bucket = shellPlacements(placements, formFactor).find(
+    (item) => item.region_id === COMPOSER_SAVED_PROMPTS_REGION,
+  );
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedComposerSavedPromptsSpec(), {
+    bucket,
+    isAvailable: (id, entry) => entry.visibility === "pinned" && savedPromptIDFromPlacementID(id) !== null,
+  });
+  return resolved.pinned.map((id) => ({
+    placementId: uIPlacementID(id),
+    promptId: savedPromptIDFromPlacementID(id)!,
+  }));
 }
 
 /** Resolve pinned quick actions against the same assistant's loaded saved-prompt catalog, dropping deleted prompts. */
-export function resolvePinnedComposerSavedPrompts({
-  placements,
-  formFactor,
-  activeManager,
-  generation,
-  catalog,
-}: {
-  placements: PrivatePlacements | undefined;
-  formFactor: UIPlacementFormFactor;
-  activeManager: string;
-  generation: number;
-  catalog: SavedPromptRowSnapshot;
-}): PinnedSavedPromptAction[] {
-  const projected = projectPinnedComposerSavedPrompts(placements, formFactor, activeManager);
+export function resolvePinnedComposerSavedPrompts(
+  projected: readonly PinnedSavedPromptEntry[], catalog: SavedPromptRowSnapshot, activeManager: string, generation: number,
+): PinnedSavedPromptAction[] {
   if (!projected.length || catalog.manager !== activeManager || !catalog.rows.length) return [];
 
-  const byId = new Map<string, { name: string; text: string }>();
-  for (const row of catalog.rows) {
-    if (!row.key?.startsWith("saved:")) continue;
-    const id = row.key.slice("saved:".length);
-    if (!id) continue;
-    byId.set(id, { name: row.word.replace(/^\//, ""), text: row.text });
-  }
+  const byKey = new Map(catalog.rows.map((row) => [row.key, row]));
 
   const actions: PinnedSavedPromptAction[] = [];
   for (const entry of projected) {
-    const prompt = byId.get(entry.promptId);
+    const prompt = byKey.get(`saved:${entry.promptId}`);
     if (!prompt) continue;
     actions.push({
       ...entry,
-      name: prompt.name,
+      name: prompt.word.replace(/^\//, ""),
       text: prompt.text,
       manager: activeManager,
       generation,

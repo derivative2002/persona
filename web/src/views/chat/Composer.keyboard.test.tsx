@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
 // Keyboard sending must not depend on a browser's sometimes-wrong precise-pointer media query (#8249).
+import { pinDraftPreview } from "../../test/composer-placements";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { t } from "../../i18n";
+import { pinFollowUpMode } from "../../test/follow-up-placement";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPages } from "../../lib/lazy-page";
 import { onModelPicker } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
-import { Composer, type Outgoing } from "./Composer";
+import { Composer, type Outgoing } from "../shell/chat/Composer";
+import { StandaloneLayout } from "../shell/chat/composer-layout/host";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -78,6 +82,84 @@ const plainEnter = async () => {
 };
 const rowReady = async (selector: string) => act(async () => {
   await vi.waitFor(() => expect(host.querySelector(selector)).not.toBeNull());
+});
+
+describe("Markdown draft preview", () => {
+  const source = "[Plan](https://example.com/plan)";
+  it("restores the original editor when the active layout loses its preview placement", async () => {
+    const placements = pinDraftPreview();
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const renderLayout = () => act(() => root.render(
+      <StandaloneLayout><Composer draftKey="keyboard" placeholder="" draftPreview onSend={onSend} /></StandaloneLayout>,
+    ));
+    renderLayout();
+    await type(source);
+    await act(async () => vi.dynamicImportSettled());
+    const selector = 'button[data-ui-placement="core/composer.draft-preview"]';
+    expect(host.querySelectorAll(selector)).toHaveLength(1);
+    await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+    expect(host.querySelector('[role="region"][data-composer-input]')).not.toBeNull();
+    placements.mockReturnValue(undefined);
+    renderLayout();
+    expect(host.querySelector(selector)).toBeNull();
+    expect(host.querySelector('[role="region"][data-composer-input]')).toBeNull();
+    expect(box().style.display).toBe("");
+    expect(box().value).toBe(source);
+    expect(onSend).not.toHaveBeenCalled();
+    await act(async () => sendButton().click());
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: source, images: [] });
+  });
+
+  async function preview(props: Partial<ComponentProps<typeof Composer>>, text = source) {
+    pinDraftPreview();
+    mount({ draftPreview: true, ...props });
+    await type(text);
+    await act(async () => vi.dynamicImportSettled());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composeroverlays.message_preview")}"]`)!.click());
+    await act(async () => vi.dynamicImportSettled());
+    const pane = host.querySelector<HTMLElement>('[role="region"][data-composer-input]')!;
+    expect(document.activeElement).toBe(pane);
+    return pane;
+  }
+  async function enter(target: HTMLElement, extra: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...extra });
+    await act(async () => { target.focus(); target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it.each(["queue", "immediate"] as const)("uses the editor's Mod+Enter override for %s", async (deliveryMode) => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const pane = await preview({ working: true, deliveryMode, canSteer: true, onSend });
+    const link = pane.querySelector("a")!;
+    for (const extra of [{}, { ctrlKey: true, altKey: true }, { metaKey: true, shiftKey: true },
+      { ctrlKey: true, isComposing: true }, { metaKey: true, keyCode: 229 }]) {
+      expect(await enter(link, extra)).toBe(false);
+    }
+    expect(onSend).not.toHaveBeenCalled();
+    const queue = deliveryMode === "queue";
+    expect(await enter(queue ? pane : link, { ctrlKey: queue, metaKey: !queue })).toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: source, images: [], followUpOverride: queue ? "immediate" : "queue" });
+  });
+
+  it("hands the queue over only after sending the draft", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const onSendNow = vi.fn();
+    const pane = await preview({ working: true, deliveryMode: "queue", onSend, onSendNow });
+    expect(await enter(pane, { metaKey: true })).toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: source, images: [], sendNow: true });
+    expect(onSendNow).toHaveBeenCalledOnce();
+    expect(onSend).toHaveBeenCalledBefore(onSendNow);
+  });
+
+  it("nudges once while blocked and preserves the draft", async () => {
+    const onNudge = vi.fn(), onSend = vi.fn(async (_m: Outgoing) => true);
+    const pane = await preview({ blocked: { label: "Finish setup", onNudge }, onSend });
+    expect(await enter(pane, { ctrlKey: true })).toBe(true);
+    await enter(pane, { ctrlKey: true, repeat: true });
+    expect(onNudge).toHaveBeenCalledOnce();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(box().value).toBe(source);
+  });
 });
 
 describe("composer Send button", () => {
@@ -283,6 +365,53 @@ describe.sequential("composer keyboard sending without a reliable pointer query"
     await type("lost");
     await press({ ctrlKey: true });
     expect(onSendNow).not.toHaveBeenCalled();
+  });
+
+  it("uses single-message followUpOverride on Ctrl/Cmd+Enter when canSteer is enabled", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const onSendNow = vi.fn();
+    mount({ working: true, deliveryMode: "queue", canSteer: true, onSend, onSendNow });
+    await type("Steer this once");
+    await press({ ctrlKey: true });
+    expect(onSend).toHaveBeenLastCalledWith({ text: "Steer this once", images: [], followUpOverride: "immediate" });
+    expect(onSendNow).not.toHaveBeenCalled();
+
+    mount({ working: true, deliveryMode: "immediate", canSteer: true, onSend, onSendNow });
+    await type("Queue this once");
+    await press({ metaKey: true });
+    expect(onSend).toHaveBeenLastCalledWith({ text: "Queue this once", images: [], followUpOverride: "queue" });
+    expect(onSendNow).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newly offered follow-up control out of the old hub toolbar", () => {
+    mount({ working: true, deliveryMode: "queue", canSteer: true, followUpMode: { steer: false, onToggle: vi.fn() } });
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')).toBeNull();
+    expect(sendButton()).toBeTruthy();
+  });
+
+  it("renders an adopted follow-up toggle only when offered and toggles without stealing focus", async () => {
+    pinFollowUpMode();
+    const onToggle = vi.fn();
+    mount({ working: false, deliveryMode: "send" });
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')).toBeNull();
+
+    mount({ working: true, deliveryMode: "queue", canSteer: true, followUpMode: { steer: false, onToggle } });
+    const pill = host.querySelector<HTMLButtonElement>('[data-testid="composer-follow-up-mode"]')!;
+    expect(pill).not.toBeNull();
+    expect(pill.getAttribute("aria-pressed")).toBe("false");
+    expect(pill.getAttribute("data-follow-up-mode")).toBe("queue");
+    act(() => {
+      box().focus();
+      pill.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      pill.click();
+    });
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(box());
+
+    mount({ working: true, deliveryMode: "immediate", canSteer: true, followUpMode: { steer: true, onToggle } });
+    const steerPill = host.querySelector<HTMLButtonElement>('[data-testid="composer-follow-up-mode"]')!;
+    expect(steerPill.getAttribute("aria-pressed")).toBe("true");
+    expect(steerPill.getAttribute("data-follow-up-mode")).toBe("immediate");
   });
 });
 

@@ -41,7 +41,12 @@ struct AgentEngineSwitchTests {
     }
 
     private func fakeClient(handler: @escaping @Sendable (LocalRequest) async throws -> Data) -> APIClient {
-        APIClient(config: ServerConfig(url: URL(string: "http://127.0.0.1:9")!, token: "test"), transport: handler)
+        var api = APIClient(config: ServerConfig(url: URL(string: "http://127.0.0.1:9")!, token: "test"), transport: handler)
+        api.taskWriteRoutes = true
+        let write = TaskRouteFeatures([TaskRouteCapabilities.writeRoutesFeature])
+        TaskRouteCapabilities.apply(managers: ["assistant": write, "assistant-example": write],
+                                    defaultManager: "assistant", to: &api)
+        return api
     }
 
     // MARK: - Session wire decoding & summary preservation
@@ -378,7 +383,7 @@ struct AgentEngineSwitchTests {
         #expect(preview?.summary == "Original task")
         #expect(result?.deliveryStatus == .accepted)
         #expect(requests.requests.count == 2)
-        #expect(requests.requests.allSatisfy { $0.path == "/api/v1/todos/todo-example/handoff" })
+        #expect(requests.requests.allSatisfy { $0.path == "/api/v1/tasks/todo-example/handoffs" })
         let previewBody = try #require(requests.requests.first?.body)
         let finalBody = try #require(requests.requests.last?.body)
         #expect(previewBody["preview"] == .bool(true))
@@ -435,6 +440,20 @@ struct AgentEngineSwitchTests {
     }
 
     // MARK: - Multi-leg stitching, unavailable/failed states, and parked-leg routing
+
+    @Test func engineHistoryMergeKeepsLastExistingCopyAndPrefersIncoming() {
+        let existing = [
+            makeItem(2, id: "saved", text: "Original saved"),
+            makeItem(3, id: "updated", text: "Original update"),
+            makeItem(2, id: "saved", text: "Last saved"),
+            makeItem(3, id: "updated", text: "Last cached update"),
+        ]
+        let incoming = [makeItem(3, id: "updated", text: "Fetched update"), makeItem(1, id: "older")]
+
+        let merged = EngineHistoryController.merge(existing: existing, incoming: incoming)
+        #expect(merged.map(\.id) == ["older", "saved", "updated"])
+        #expect(merged.map(\.text) == ["hello", "Last saved", "Fetched update"])
+    }
 
     @Test func engineHistoryControllerStitchesLegsHandlesUnavailableAndRedirectsParkedLinks() async throws {
         let active = try decodeSession("""
@@ -672,6 +691,19 @@ struct AgentEngineSwitchTests {
         store.clearUncertainSending(scheduled.key, id: handoffID)
         #expect(!store.isBusy(for: scheduled.key))
         #expect(!store.blocksOutboxFlush(for: scheduled.key, firstWaitingID: laterMessageID))
+
+        // So does deleting the message: those after it would wait for good.
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "switch-\(UUID().uuidString)"))
+        model.agentSwitch.reopen(scheduled.key, session: scheduled, hubFeatures: features)
+        _ = model.agentSwitch.beginSend(scheduled.key, intent: intent, session: scheduled, hubFeatures: features)
+        _ = model.agentSwitch.finishSend(scheduled.key, id: handoffID, result: .uncertain)
+        var held = PendingMessage(text: "Continue there", images: [])
+        held.id = handoffID
+        held.state = .failed
+        model.chat(scheduled.key).pending = [held]
+        #expect(model.agentSwitch.blocksOutboxFlush(for: scheduled.key, firstWaitingID: laterMessageID))
+        model.discard(scheduled.key, held)
+        #expect(!model.agentSwitch.blocksOutboxFlush(for: scheduled.key, firstWaitingID: laterMessageID))
     }
 }
 #endif

@@ -16,7 +16,8 @@ import type { TodoBoardDue } from "../../lib/todo-board-wire";
 import { useDueBoundary } from "../../features/tasks/due-groups";
 import type { CalendarSlot } from "../../views/TodoCalendar";
 import { SearchField } from "../../ui/SearchField";
-import { Empty, Field, Segmented, fieldClass, inputClass, textareaClass } from "../../views/assistant/parts";
+import { Field, Segmented, fieldClass, inputClass, textareaClass } from "../../views/assistant/parts";
+import { Empty } from "../../views/assistant/empty";
 import {
   PERSONAL_TODO_SECTION_MAX,
   buildDueFields,
@@ -98,7 +99,9 @@ function formatShortDateTime(iso: string | null | undefined): string {
 export function PersonalTodosPage({ path, manager: routeManager, onToggleSidebar }: ModulePageProps) {
   const shown = useShownManager();
   const manager = routeManager ?? shown;
-  const now = useNow(60_000);
+  const tickNow = useNow(60_000);
+  const [loadedAt, setLoadedAt] = useState(() => Date.now());
+  const now = Math.max(tickNow, loadedAt);
   const pathSegment = path[0];
   const linkedItemId = pathSegment === "items" ? path[1] : undefined;
   const [view, setView] = useState<PersonalTodoViewMode>(() => resolveInitialView(path));
@@ -196,6 +199,7 @@ export function PersonalTodosPage({ path, manager: routeManager, onToggleSidebar
       if (seq !== loadSeq.current || controller.signal.aborted) return;
       setItems(page.items);
       setDue(page.due);
+      setLoadedAt(Date.now());
     } catch (e) {
       if (seq !== loadSeq.current || controller.signal.aborted || quiet) return;
       // A direct visit can reach the collection before the roster arrives.
@@ -350,7 +354,9 @@ export function PersonalTodosPage({ path, manager: routeManager, onToggleSidebar
     const joined = buildDueGroups(due, visibleItems, query.trim() !== "");
     return joined.groups.length ? joined : null;
   }, [filter, due, visibleItems, query]);
-  useDueBoundary(dueGroups ? due?.next_boundary : undefined, readDueAgain);
+  // Forward due.next_boundary independently of rendered groups so an all-Someday Active list still reloads when a
+  // snoozed item wakes up.
+  useDueBoundary(due?.next_boundary, readDueAgain);
 
   const openDrawerFor = useCallback((item: PersonalTodo, focusHandoff = false) => {
     setSelectedId(item.id);

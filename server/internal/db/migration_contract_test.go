@@ -149,10 +149,13 @@ func TestCheckMigrationSourcesExpandOnlyContractRules(t *testing.T) {
 }
 
 // TestCheckMigrationSourcesGapRules covers the gap rules: they apply to every migration that has not shipped, whatever
-// its version, on tables N-1 already has (a table created by a gap-checked migration is exempt).
+// its version, on tables N-1 already has (a table created by a gap-checked migration is exempt), and to the functions
+// and triggers an earlier migration created.
 func TestCheckMigrationSourcesGapRules(t *testing.T) {
 	const oldName, newName = "20261209000000_old.sql", "20261215000001_new.sql"
-	const setup = "CREATE TABLE items (id text PRIMARY KEY, a text, b text);"
+	const setup = `CREATE TABLE items (id text PRIMARY KEY, a text, b text);
+		CREATE FUNCTION touch() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;
+		CREATE TRIGGER items_audit AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION touch();`
 	shippedOld := map[string]bool{"manager/" + oldName: true}
 	cases := []struct {
 		name string
@@ -169,6 +172,15 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 		{"replace function", "CREATE OR REPLACE FUNCTION touch() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;", []string{"replace_function"}},
 		{"drop function", "DROP FUNCTION touch();", []string{"drop_function_or_trigger"}},
 		{"plain function allowed", "CREATE FUNCTION fresh_fn() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;", nil},
+		{"drop a trigger an earlier migration created", "DROP TRIGGER IF EXISTS items_audit ON items;", []string{"drop_function_or_trigger"}},
+		{"drop a list naming a function an earlier migration created", "DROP FUNCTION IF EXISTS fresh_fn(), touch() CASCADE;", []string{"drop_function_or_trigger"}},
+		{"replace a function no earlier migration created", `CREATE OR REPLACE FUNCTION fresh_fn() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
+			CREATE OR REPLACE FUNCTION fresh_fn() RETURNS int AS $$ SELECT 2 $$ LANGUAGE sql;`, nil},
+		{"drop a function no earlier migration created", `DROP FUNCTION IF EXISTS fresh_fn();
+			CREATE FUNCTION fresh_fn() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;`, nil},
+		{"a trigger name on another table is another trigger", "DROP TRIGGER IF EXISTS items_audit ON others;", nil},
+		{"recreating a new trigger on an existing table is still a trigger on it", `DROP TRIGGER IF EXISTS items_new ON items;
+			CREATE TRIGGER items_new AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION touch();`, []string{"create_trigger"}},
 		{"delete on existing table", "DELETE FROM items WHERE a = 'x';", []string{"data_delete"}},
 		{"update of existing column", "UPDATE items SET b = 'y' WHERE a = 'x';", []string{"data_update"}},
 		{"update of column added in the same file", "ALTER TABLE items ADD COLUMN registered_at timestamptz; UPDATE items SET registered_at = now();", nil},
@@ -212,6 +224,25 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 		}, map[string]bool{})
 		if len(violations) != 1 || violations[0].Rule != "add_constraint_unique_fk_exclude" {
 			t.Fatalf("freshness must end with the creating file: %+v", violations)
+		}
+	})
+
+	t.Run("a later file replacing or dropping what an earlier unshipped file created is checked", func(t *testing.T) {
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+			{Name: newName, SQL: `CREATE TABLE fresh (id text PRIMARY KEY);
+				CREATE OR REPLACE FUNCTION fresh_fn() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;
+				DROP TRIGGER IF EXISTS fresh_touch ON fresh;
+				CREATE TRIGGER fresh_touch BEFORE UPDATE ON fresh FOR EACH ROW EXECUTE FUNCTION fresh_fn();`},
+			{Name: "20261215000002_next.sql", SQL: `CREATE OR REPLACE FUNCTION fresh_fn() RETURNS trigger AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql;
+				DROP TRIGGER fresh_touch ON fresh;`},
+		}, map[string]bool{})
+		var got []string
+		for _, v := range violations {
+			got = append(got, v.Migration+":"+v.Rule)
+		}
+		want := []string{"20261215000002_next.sql:replace_function", "20261215000002_next.sql:drop_function_or_trigger"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("rules = %v, want %v", got, want)
 		}
 	})
 
@@ -283,6 +314,49 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 					t.Fatalf("rules = %v, want %v (violations=%+v)", got, tc.want, violations)
 				}
 			})
+		}
+	})
+
+	t.Run("exact N-1-safe dispatch outbox CHECK is allowed", func(t *testing.T) {
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+			{Name: oldName, SQL: `CREATE TABLE dispatch_wait_wake_outbox (
+				event_id text PRIMARY KEY, outcome text NOT NULL DEFAULT 'hit');`},
+			{Name: newName, SQL: `ALTER TABLE dispatch_wait_wake_outbox
+				ADD CONSTRAINT dispatch_wait_wake_outbox_outcome_check
+					CHECK (outcome IN ('hit')) NoT vAlId;`},
+		}, shippedOld)
+		if len(violations) != 0 {
+			t.Fatalf("expected exact N-1-safe CHECK to pass, got %+v", violations)
+		}
+	})
+
+	t.Run("N-1-safe dispatch outbox CHECK requires real NOT VALID", func(t *testing.T) {
+		for _, suffix := range []string{
+			"", "/* NOT VALID */", "-- NOT VALID", `"NOT VALID"`, `'NOT VALID'`, "NOT VALID_EXTRA",
+		} {
+			violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+				{Name: oldName, SQL: `CREATE TABLE dispatch_wait_wake_outbox (
+					event_id text PRIMARY KEY, outcome text NOT NULL DEFAULT 'hit');`},
+				{Name: newName, SQL: `ALTER TABLE dispatch_wait_wake_outbox
+					ADD CONSTRAINT dispatch_wait_wake_outbox_outcome_check
+					CHECK (outcome IN ('hit')) ` + suffix + `;`},
+			}, shippedOld)
+			if len(violations) != 1 || violations[0].Rule != "add_check_constraint" {
+				t.Errorf("suffix %q: expected add_check_constraint, got %+v", suffix, violations)
+			}
+		}
+	})
+
+	t.Run("broader dispatch outbox CHECK is still blocked", func(t *testing.T) {
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
+			{Name: oldName, SQL: `CREATE TABLE dispatch_wait_wake_outbox (
+				event_id text PRIMARY KEY, outcome text NOT NULL DEFAULT 'hit');`},
+			{Name: newName, SQL: `ALTER TABLE dispatch_wait_wake_outbox
+				ADD CONSTRAINT dispatch_wait_wake_outbox_outcome_check
+				CHECK (outcome IN ('hit', 'timeout')) NOT VALID;`},
+		}, shippedOld)
+		if len(violations) != 1 || violations[0].Rule != "add_check_constraint" {
+			t.Fatalf("expected add_check_constraint, got %+v", violations)
 		}
 	})
 }

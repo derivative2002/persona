@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,7 +51,7 @@ func TestRestoreModelHonorsTheNodeRecoveryMarker(t *testing.T) {
 	c := &closeStub{}
 	p := &assistantProc{id: id, agent: "claude", launcher: "claude", stdin: c,
 		cmd: &exec.Cmd{}, exited: make(chan struct{}), model: modelExecution{Model: "fallback-model"}}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 
 	out, err := n.restoreModel(context.Background(), id)
 	if err != nil {
@@ -83,10 +86,10 @@ func TestRestoreModelHonorsLauncherDefaultRecovery(t *testing.T) {
 	n.putModelRecovery(id, &proto.ModelRecovery{From: "", ProbeFrom: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonServer})
 	n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude", from: modelExecution{Model: ""},
 		to: modelExecution{Model: "fallback-model"}, at: time.Now(), until: time.Now().Add(assistantFallbackHold)}}
-	n.unavailable = map[string]time.Time{unavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
+	n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
 	p := &assistantProc{id: id, agent: "claude", launcher: "claude", stdin: &closeStub{},
 		cmd: &exec.Cmd{}, exited: make(chan struct{}), model: modelExecution{Model: "fallback-model"}}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 	out, err := n.restoreModel(context.Background(), id)
 	if err != nil {
 		t.Fatalf("restore refused a valid launcher default: %v", err)
@@ -101,7 +104,7 @@ func TestRestoreModelHonorsLauncherDefaultRecovery(t *testing.T) {
 		t.Fatalf("manual restore pinned or held the default: %+v", got)
 	}
 	n.mu.Lock()
-	_, unavailable := n.unavailable[unavailableKey("claude", "primary-model")]
+	_, unavailable := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
 	n.mu.Unlock()
 	if unavailable {
 		t.Fatal("manual restore left the concrete default unavailable")
@@ -114,7 +117,7 @@ func TestSuccessfulTurnClearsAnExhaustedMarker(t *testing.T) {
 	n, _ := recoveryTestNode(t, id, true, false)
 	n.putModelRecovery(id, &proto.ModelRecovery{From: "primary-model", Reason: proto.ModelRecoveryReasonQuota, ChainExhausted: true})
 	p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: "primary-model"}}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 	n.clearAssistantRecovery(p, true)
 	// clearAssistantRecovery does not touch an exhausted marker (there was no switch); the result handler does.
 	if r := n.modelRecovery(id); r == nil || !r.ChainExhausted {

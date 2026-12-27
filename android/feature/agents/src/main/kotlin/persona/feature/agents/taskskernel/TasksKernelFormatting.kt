@@ -10,12 +10,14 @@ import persona.core.contracts.api.PersonalTodoItem
 import persona.core.contracts.api.PersonalTodoPage
 import persona.core.contracts.api.PersonalTodoPriority
 import persona.core.contracts.generated.CoreTaskIdleReason
+import persona.core.contracts.generated.CoreTaskNeedsKind
 import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.CoreTaskWait
 import persona.core.contracts.generated.TaskID
 import persona.core.contracts.generated.TaskSummary
 import persona.core.contracts.generated.TaskWaitKind
 import persona.core.contracts.generated.TodoBoardDueKey
+import persona.core.contracts.parseTime
 import persona.core.designsystem.Status
 import persona.core.designsystem.UiText
 import persona.core.designsystem.icons.PersonaIcons
@@ -76,6 +78,18 @@ object TasksKernelFormat {
     fun isTerminal(phase: CoreTaskPhase): Boolean =
         phase == CoreTaskPhase.Done || phase == CoreTaskPhase.Cancelled
 
+    fun effectivePhase(row: TaskSummary): CoreTaskPhase = when {
+        row.phase == CoreTaskPhase.Cancelled -> CoreTaskPhase.Cancelled
+        row.failedStartSuperseded == true -> CoreTaskPhase.Done
+        else -> row.phase
+    }
+
+    fun isTerminal(row: TaskSummary): Boolean = isTerminal(effectivePhase(row))
+
+    fun phaseStatus(row: TaskSummary): Status = phaseStatus(effectivePhase(row))
+
+    fun phaseIcon(row: TaskSummary): PhIcon = phaseIcon(effectivePhase(row))
+
     fun phaseStatus(phase: CoreTaskPhase): Status = when (phase) {
         CoreTaskPhase.NeedsYou -> Status.NeedsYou
         CoreTaskPhase.Working -> Status.Working
@@ -118,13 +132,55 @@ object TasksKernelFormat {
         is CoreTaskIdleReason.Unknown -> null
     }
 
-    /** Status pill text for a Core Task row: prefers specific idle reason when idle, otherwise phase label. */
+    @StringRes
+    fun needsKindLabelRes(kind: CoreTaskNeedsKind): Int? = when (kind) {
+        CoreTaskNeedsKind.Decision -> R.string.agents_tasks_kernel_needs_decision
+        CoreTaskNeedsKind.Verify -> R.string.agents_tasks_kernel_needs_verify
+        CoreTaskNeedsKind.Retry -> R.string.agents_tasks_kernel_idle_start_failed
+        CoreTaskNeedsKind.Signin -> R.string.agents_tasks_kernel_needs_signin
+        CoreTaskNeedsKind.StepsProposed -> R.string.agents_tasks_kernel_needs_steps_proposed
+        CoreTaskNeedsKind.Duplicate -> R.string.agents_tasks_kernel_needs_duplicate
+        CoreTaskNeedsKind.Question -> R.string.agents_tasks_kernel_needs_question
+        CoreTaskNeedsKind.Plan -> R.string.agents_tasks_kernel_needs_plan
+        CoreTaskNeedsKind.Tool -> R.string.agents_tasks_kernel_needs_tool
+        CoreTaskNeedsKind.Secret -> R.string.agents_tasks_kernel_needs_secret
+        CoreTaskNeedsKind.Form -> R.string.agents_tasks_kernel_needs_form
+        is CoreTaskNeedsKind.Unknown -> null
+    }
+
+    /** Status pill text for a Core Task row: prefers specific idle reason or needs kind when present, otherwise phase label. */
     fun statusText(row: TaskSummary): UiText {
-        if (row.phase == CoreTaskPhase.Idle) {
-            val idleRes = row.idle?.reason?.let(::idleReasonLabelRes)
-            if (idleRes != null) return UiText.Res(idleRes)
+        when (effectivePhase(row)) {
+            CoreTaskPhase.Idle -> {
+                val idleRes = row.idle?.reason?.let(::idleReasonLabelRes)
+                if (idleRes != null) return UiText.Res(idleRes)
+            }
+            CoreTaskPhase.NeedsYou -> {
+                val needsRes = row.needs?.kind?.let(::needsKindLabelRes)
+                if (needsRes != null) return UiText.Res(needsRes)
+            }
+            else -> Unit
         }
-        return UiText.Res(phaseLabelRes(row.phase))
+        return UiText.Res(phaseLabelRes(effectivePhase(row)))
+    }
+
+    /** Direction or project label for a Core Task row: prefers [TaskSummary.effectiveDirectionName], falls back to [TaskSummary.project]. */
+    fun scopeLabel(row: TaskSummary): String? =
+        row.effectiveDirectionName?.trim()?.takeIf(String::isNotEmpty)
+            ?: row.project?.trim()?.takeIf(String::isNotEmpty)
+
+    /** Phase-relevant activity timestamp for a Core Task row, falling back to [TaskSummary.updatedAt] on older managers or missing timestamps. */
+    fun activityTimestamp(row: TaskSummary): String {
+        val preferred = when (effectivePhase(row)) {
+            CoreTaskPhase.Cancelled -> row.cancelledAt?.trim()?.takeIf(String::isNotEmpty)
+                ?: row.doneAt?.trim()?.takeIf(String::isNotEmpty)
+            CoreTaskPhase.Done -> row.doneAt?.trim()?.takeIf(String::isNotEmpty)
+            CoreTaskPhase.NeedsYou -> row.needs?.since?.trim()?.takeIf(String::isNotEmpty)
+            CoreTaskPhase.Working -> row.working?.since?.trim()?.takeIf(String::isNotEmpty)
+            CoreTaskPhase.Idle -> row.idle?.since?.trim()?.takeIf(String::isNotEmpty)
+            CoreTaskPhase.Waiting, CoreTaskPhase.PendingReview, is CoreTaskPhase.Unknown -> null
+        }
+        return preferred ?: row.updatedAt
     }
 
     @StringRes
@@ -142,7 +198,7 @@ object TasksKernelFormat {
     fun waitSummary(wait: CoreTaskWait?): UiText? {
         if (wait == null) return null
         val blockers = wait.blockedBy.orEmpty().filter { it.title.isNotBlank() }
-        if (wait.kind == TaskWaitKind.Dependency && blockers.isNotEmpty()) {
+        if (blockers.isNotEmpty()) {
             val firstTitle = blockers.first().title.trim()
             val extra = blockers.size - 1
             return if (extra > 0) {
@@ -208,9 +264,9 @@ object TasksKernelFormat {
         val words = query.trim().lowercase(Locale.ROOT)
         val seen = excluding.toMutableSet()
         val local = loaded.filter { row ->
-            !isTerminal(row.phase) && (words.isEmpty() || row.title.raw.lowercase(Locale.ROOT).contains(words))
+            !isTerminal(row) && (words.isEmpty() || row.title.raw.lowercase(Locale.ROOT).contains(words))
         }
-        val remote = found.filterNot { isTerminal(it.phase) }
+        val remote = found.filterNot { isTerminal(it) }
         return (local + remote).filter { seen.add(it.id) }.take(limit)
     }
 
@@ -349,7 +405,7 @@ object TasksKernelFormat {
     /** Short display text for an ISO-8601 timestamp in the local zone. */
     fun formatTimestamp(raw: String?, zone: ZoneId = ZoneId.systemDefault(), locale: Locale = Locale.getDefault()): String {
         if (raw.isNullOrBlank()) return ""
-        val instant = runCatching { Instant.parse(raw) }.getOrNull() ?: return raw
+        val instant = parseTime(raw) ?: runCatching { Instant.parse(raw) }.getOrNull() ?: return raw
         val dt = instant.atZone(zone)
         return DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withLocale(locale).format(dt)
     }

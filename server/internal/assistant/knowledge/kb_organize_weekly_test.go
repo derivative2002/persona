@@ -5,12 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"maps"
 	"net/http/httptest"
-	"os"
 	"path"
 	"slices"
 	"strings"
@@ -18,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge/weekly"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -191,7 +188,7 @@ func newWeeklyRig(t *testing.T) *weeklyRig {
 	g.f.SetDevices(assistantwire.Device{ID: "studio", Name: "Studio", Online: true, Reachable: true, Home: weeklyHome,
 		ClaudeVersion: "2.1.300", ModelConfiguration: true})
 	g.f.HandleCalls(w.pc.handle)
-	g.c.kb.organizing.clock = g.r.clock // the routes' day is the lane's
+	g.c.kb.organizing = weekly.NewControl(g.r.clock) // the routes' day is the lane's
 	w.settings(func(d *kbOrganizingDoc) { d.Machine, d.Launcher = "studio", "claude" })
 	w.topics()
 	return w
@@ -200,12 +197,12 @@ func newWeeklyRig(t *testing.T) *weeklyRig {
 // settings changes the stored document.
 func (w *weeklyRig) settings(edit func(*kbOrganizingDoc)) {
 	w.t.Helper()
-	if _, err := w.c.putOrganizingEdit(context.Background(), func(d kbOrganizingDoc) kbOrganizingDoc {
-		edit(&d)
-		return d
-	}, organizingExpect{}); err != nil {
-		w.t.Fatal(err)
+	var doc kbOrganizingDoc
+	if found, err := w.f.Store().Setting(context.Background(), OrganizingKey, &doc); err != nil || !found {
+		w.t.Fatalf("organizing settings: found %v, %v", found, err)
 	}
+	edit(&doc)
+	w.putSettings(doc)
 }
 
 // topics are a small knowledge base as the round finds it: beds (22 points, 20 under Soil, one under Watering and one
@@ -225,14 +222,23 @@ func (w *weeklyRig) topics() {
 	w.topic("tools", "Tools", pt("p1", "Oil the shears"))
 }
 
-func (w *weeklyRig) state() *organizeWeekly { return w.r.weekly }
+// Read the durable state across the package boundary, including the marks and plan
+// deliberately left out of the user-facing response.
+func (w *weeklyRig) state() *organizeWeekly {
+	w.t.Helper()
+	var state organizeWeekly
+	if _, err := w.f.Store().Setting(context.Background(), organizeWeeklyKey, &state); err != nil {
+		w.t.Fatal(err)
+	}
+	return &state
+}
 
 func (w *weeklyRig) run() *organizeRound {
 	w.t.Helper()
-	if w.r.weekly == nil || w.r.weekly.Run == nil {
+	if w.state().Run == nil {
 		w.t.Fatal("no round in progress")
 	}
-	return w.r.weekly.Run
+	return w.state().Run
 }
 
 // phase is the weekly phase after one more lane run.
@@ -378,9 +384,9 @@ func TestKBOrganizeWeeklyRound(t *testing.T) {
 		}
 	}
 	var catalog struct {
-		Run    string                       `json:"run"`
-		First  bool                         `json:"first"`
-		Topics []organizeWeeklyCatalogTopic `json:"topics"`
+		Run    string            `json:"run"`
+		First  bool              `json:"first"`
+		Topics []json.RawMessage `json:"topics"`
 	}
 	if err := json.Unmarshal([]byte(w.pc.files[run.Dir+"/catalog.json"]), &catalog); err != nil || catalog.Run != run.ID || !catalog.First || len(catalog.Topics) != 4 {
 		t.Fatalf("catalog %+v %v", catalog, err)
@@ -422,7 +428,7 @@ func TestKBOrganizeWeeklyRound(t *testing.T) {
 		t.Fatalf("still starting, yet phase %q", p)
 	}
 	w.running()
-	if run.Ultracode == nil || !*run.Ultracode {
+	if run := w.run(); run.Ultracode == nil || !*run.Ultracode {
 		t.Fatal("the row's ultracode was not kept")
 	}
 	if p := w.step(); p != organizeWeeklyRunning { // working
@@ -555,7 +561,7 @@ func TestKBOrganizeWeeklyStoresEveryPendingCall(t *testing.T) {
 func TestKBOrganizeWeeklyGoesOnAfterARestart(t *testing.T) {
 	w := newWeeklyRig(t)
 	run := w.began()
-	restart := func() { w.r.weekly, w.r.state = nil, nil }
+	restart := func() { w.r.weekly, w.r.state = weekly.Runs{}, nil }
 	restart()
 	w.running()
 	restart()
@@ -1018,24 +1024,6 @@ func TestKBOrganizeWeeklySkipsTheWeek(t *testing.T) {
 func TestKBOrganizeWeeklyWhenDue(t *testing.T) {
 	zone, _ := time.LoadLocation("Asia/Shanghai")
 	at := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, zone) }
-	for name, tc := range map[string]struct {
-		w    organizeWeekly
-		now  time.Time
-		want bool
-	}{
-		"saturday":           {organizeWeekly{}, at(12, 10, 0), false},
-		"sunday before 3":    {organizeWeekly{}, at(13, 2, 59), false},
-		"sunday at 3":        {organizeWeekly{}, at(13, 3, 0), true},
-		"monday":             {organizeWeekly{}, at(14, 3, 0), false},
-		"this sunday's done": {organizeWeekly{Week: "2026-12-13"}, at(13, 9, 0), false},
-		"a week after":       {organizeWeekly{Week: "2026-12-06", Ended: at(6, 3, 40)}, at(13, 3, 41), true},
-		"less than a week":   {organizeWeekly{Week: "2026-12-06", Ended: at(6, 3, 40)}, at(13, 3, 39), false},
-		"a manual saturday":  {organizeWeekly{Ended: at(12, 10, 0)}, at(13, 3, 30), false},
-	} {
-		if _, due := organizeWeeklyDue(&tc.w, tc.now, tc.now); due != tc.want {
-			t.Errorf("%s: due %v", name, due)
-		}
-	}
 	sunday := at(13, 4, 0)
 	for name, tc := range map[string]struct {
 		st   *organizeDaily
@@ -1109,7 +1097,7 @@ func TestKBOrganizeWeeklyRunRoutes(t *testing.T) {
 		serveHTTP(w.c, rec, r)
 		return rec
 	}
-	for _, role := range []string{roleExtension, "readonly"} {
+	for _, role := range []string{roleExtension, "readonly", "guest"} {
 		for _, m := range []string{"GET", "POST"} {
 			if rec := call(m, role); rec.Code != 403 {
 				t.Errorf("%s as %s: HTTP %d", m, role, rec.Code)
@@ -1198,97 +1186,85 @@ func TestKBOrganizeWeeklyList(t *testing.T) {
 	}
 }
 
-// The plan: one topic's edits to a call, sixty at most; then groups, parents, merges; a group's parent and a parent
-// under a group of the round wait for that group's call; in the first round groups and parents are pending.
-func TestKBOrganizeWeeklyPlan(t *testing.T) {
-	run := &organizeRound{First: true, Topics: []string{"shed"}, Prints: map[string]string{"shed": "f1", "beds": "f2"},
-		Limits: organizeWeeklyLimits{Ops: 200, Merges: 10}}
-	var list []organizeWeeklyEntry
-	for i := range 61 {
-		list = append(list, organizeWeeklyEntry{Op: "move_points", Topic: "shed", IDs: []string{fmt.Sprintf("p%d", i+1)}, To: []string{"Hooks"}})
-	}
-	under := "garden"
-	top := ""
-	list = append(list,
-		organizeWeeklyEntry{Op: "new_group", Slug: "garden", Name: "Garden"},
-		organizeWeeklyEntry{Op: "new_group", Slug: "orchard", Name: "Orchard", Under: &under},
-		organizeWeeklyEntry{Op: "attach", Topic: "beds", Under: &under},
-		organizeWeeklyEntry{Op: "attach", Topic: "beds", Under: &top},
-		organizeWeeklyEntry{Op: "new_group", Slug: "garden", Name: "Garden again"},
-		organizeWeeklyEntry{Op: "attach", Topic: "shed"},
-		organizeWeeklyEntry{Op: "delete_empty", Topic: "beds"},
-	)
-	calls, tally := organizeWeeklyPlan(list, run, false)
-	kinds := make([]string, len(calls))
-	for i, c := range calls {
-		kinds[i] = fmt.Sprintf("%s:%s:%d:%v:%v", c.Kind, c.Topic, c.Entries, c.Pending, c.After)
-	}
-	want := []string{"edit:shed:60:false:false", "edit:shed:1:false:false", "group:garden:1:true:false", "group:orchard:1:true:true", "edit:beds:1:true:true"}
-	if !slices.Equal(kinds, want) {
-		t.Fatalf("calls %v, want %v", kinds, want)
-	}
-	if tally.Refused != 4 || tally.Reasons[organizeRefuseTwice] != 2 || tally.Reasons[organizeRefuseIncomplete] != 1 || tally.Reasons[organizeRefuseUnsupported] != 1 {
-		t.Fatalf("tally %+v", tally)
-	}
-	if _, tally := organizeWeeklyPlan(list[61:64], run, true); tally.Reasons[organizeRefuseGrouping] != 3 {
-		t.Fatalf("with a grouping waiting: %+v", tally)
-	}
-}
+// Values expected on the computer and in the stored document.
+const (
+	organizeWeeklyKey         = "kb.organizing_weekly"
+	organizeWeeklyDir         = ".kb-organizing"
+	organizeWeeklyList        = "ops.json"
+	organizeWeeklyMarker      = "KB-ORGANIZE-OPS"
+	organizeWeeklyFirstW      = "weekly tidy: first grouping, for the user to confirm once"
+	organizeWeeklyStartWait   = 5 * time.Minute
+	organizeWeeklySettle      = time.Minute
+	organizeWeeklyStuck       = 10 * time.Minute
+	organizeSessionItem       = "session.item"
+	organizeSessionStop       = "session.stop"
+	organizeFileMkdir         = "file.mkdir"
+	organizeFileWrite         = "file.write"
+	organizeFileChunk         = "file.chunk"
+	organizeWeeklyIdle        = "idle"
+	organizeWeeklyStarted     = "started"
+	organizeWeeklyRunning     = "running"
+	organizeWeeklyCollecting  = "collecting"
+	organizeWeeklyApplying    = "applying"
+	organizeWeeklyNoMachine   = "machine_unset"
+	organizeWeeklyUnknown     = "machine_unknown"
+	organizeWeeklyOffline     = "machine_offline"
+	organizeWeeklyNoHome      = "machine_home"
+	organizeWeeklyNoModel     = "model_unsupported"
+	organizeWeeklyOldClaude   = "claude_too_old"
+	organizeWeeklyNoLauncher  = "launcher_missing"
+	organizeWeeklyNotClaude   = "launcher_not_claude"
+	organizeWeeklyNothing     = "nothing_new"
+	organizeWeeklyDone        = "done"
+	organizeWeeklyTimedOut    = "timeout"
+	organizeWeeklyStopped     = "stopped"
+	organizeWeeklyGone        = "session_gone"
+	organizeWeeklyMissing     = "session_missing"
+	organizeWeeklyStartFailed = "start_failed"
+	organizeWeeklyWaited      = "waiting_on_user"
+	organizeWeeklyTooMany     = "too_many_agents"
+	organizeWeeklyTurnError   = "turn_error"
+	organizeWeeklyMiscount    = "count_mismatch"
+	organizeWeeklySwitchedOff = "switched_off"
+	organizeRefuseOverLimit   = "over_limit"
+	organizeRefuseNotInRound  = "not_in_round"
+	organizeRefuseUnsupported = "unsupported"
+	organizeRefuseNotSame     = "not_same"
+)
 
-// The weekly pass reads topics through the store's readers and writes through the topic organizing interface alone:
-// of the store it calls only readers; of the engine only Get, OrganizeTopic, ProposeTopicMerge, AllTopicBatches and the
-// user's last edit; nothing that applies, puts, forgets, confirms, rejects or undoes. It writes as the pipeline.
-func TestKBOrganizeWeeklyWritesOnlyThroughTheInterface(t *testing.T) {
-	files := []string{"kb_organize_weekly.go", "kb_organize_weekly_input.go", "kb_organize_weekly_land.go"}
-	storeReaders := map[string]bool{"Topics": true, "TopicPoints": true, "Topic": true}
-	engineMethods := map[string]bool{"Get": true, "OrganizeTopic": true, "ProposeTopicMerge": true, "AllTopicBatches": true, "TopicEditedByUserAt": true}
-	var storeCalls, engineCalls int
-	all := ""
-	for _, name := range files {
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			switch x := sel.X.(type) {
-			case *ast.SelectorExpr:
-				if x.Sel.Name == "Store" {
-					storeCalls++
-					if !storeReaders[sel.Sel.Name] {
-						t.Errorf("%s: the weekly pass calls Store.%s", fset.Position(call.Pos()), sel.Sel.Name)
-					}
-				}
-			case *ast.Ident:
-				if x.Name == "e" {
-					engineCalls++
-					if !engineMethods[sel.Sel.Name] {
-						t.Errorf("%s: the weekly pass calls the engine's %s", fset.Position(call.Pos()), sel.Sel.Name)
-					}
-				}
-			}
-			return true
-		})
-		src, _ := os.ReadFile(name)
-		all += string(src)
+type organizeWeekly struct {
+	Phase, Wait, Week, Manual string
+	Ended                     time.Time
+	Marks                     map[string]organizeMark
+	Run                       *organizeRound
+	Runs                      []organizeRoundSummary
+}
+type organizeRound struct {
+	ID, Dir, Session, Serial, Pending string
+	First, Manual                     bool
+	Ultracode                         *bool
+	Topics                            []string
+	Prints                            map[string]string
+	Limits                            struct {
+		Ops, Minutes int
+		TopicBytes   int `json:"topic_bytes"`
 	}
-	if storeCalls == 0 || engineCalls == 0 {
-		t.Fatalf("the check saw %d store call(s) and %d engine call(s)", storeCalls, engineCalls)
-	}
-	if strings.Count(all, ".OrganizeTopic(") != 1 || strings.Count(all, ".ProposeTopicMerge(") != 1 || strings.Count(all, "kb.PipelineWriter, ") != 2 {
-		t.Fatal("the interface is not called once each, as the pipeline")
-	}
-	for _, banned := range []string{"ConfirmTopicBatch", "RejectTopicBatch", "UndoTopicBatch", "ApplyUser", "ApplyExtension"} {
-		if strings.Contains(all, banned) {
-			t.Errorf("the weekly pass names %s", banned)
-		}
-	}
+	Plan                []json.RawMessage
+	Quiet, Blocked      time.Time
+	Next, Tries, Agents int
+	Tally               organizeWeeklyTally
+}
+type organizeRoundSummary struct {
+	Outcome, Reason, Batch, Pending string
+	First, Serial                   bool
+	Tally                           organizeWeeklyTally
+}
+type organizeWeeklyTally struct {
+	Listed, Refused, Applied, Pending, Proposed, Dropped, Stale, Failed int
+	Reasons                                                             map[string]int
+}
+type organizeWeeklyTopicDoc struct {
+	LeftOut int `json:"left_out"`
+	Items   []json.RawMessage
+	Hits    []struct{ Code string }
 }

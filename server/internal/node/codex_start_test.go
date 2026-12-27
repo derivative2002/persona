@@ -57,6 +57,7 @@ var (
 // for a new thread with the file's message appears in ~/.codex (after delay).
 func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, string, *[]string) {
 	t.Helper()
+	ensureTestShellLaunchers(t)
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
@@ -106,19 +107,14 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 
 func withCodexLaunchers(t *testing.T, launchers map[string][]string) {
 	t.Helper()
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	old, oldAt, oldAliases := launcherCache.codex, launcherCache.at, launcherCache.codexAliases
 	aliases := make(map[string]bool, len(launchers))
 	for name := range launchers {
 		aliases[name] = true
 	}
-	launcherCache.codex, launcherCache.at, launcherCache.codexAliases = launchers, time.Now(), aliases
+	launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = launchers, time.Now(), "", nil, aliases, nil, "", "", ""
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.codex, launcherCache.at, launcherCache.codexAliases = old, oldAt, oldAliases
-		launcherCache.Unlock()
-	})
 }
 
 func TestCodexStartAnswersWithTheThread(t *testing.T) {
@@ -182,7 +178,7 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
 	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
 	n.mu.Lock()
-	n.panes["w1:p2"] = older // as the hub's stored bindings come back (fetchState)
+	n.panes.Bind(n.paneGrantsLocked(), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
 	n.mu.Unlock()
 	typed := make(chan struct{}, 1)
 	f.after(func(c herdrCall) {
@@ -278,6 +274,9 @@ func TestCodexExecutionArgsBeforePromptSeparator(t *testing.T) {
 }
 
 func TestCodexStartPreservesLauncherConfig(t *testing.T) {
+	if params, _ := codexStartParams([]string{"codex", "--model", "default"}, "/workspace", modelExecution{Model: "default"}); params == nil || params["model"] != nil {
+		t.Fatalf("the placeholder of a legacy hub went to the shared daemon: %v", params) // its forms: codexstart, TestPlanArgsDefaultPlaceholder
+	}
 	for _, argv := range [][]string{
 		{"codex", "-c", `model="custom"`, "-c", "model_provider=local"},
 		{"codex", "--config=model=custom", "--config", "model_provider=local"},
@@ -687,7 +686,7 @@ func TestCodexStartHelper(t *testing.T) {
 		}
 		err := start(args)
 		fmt.Println(err)
-		os.Exit(3)
+		exitNodeTest(3)
 	}
 	dir := t.TempDir()
 	file, out := filepath.Join(dir, "start.json"), filepath.Join(dir, "out")
@@ -723,7 +722,7 @@ func TestCodexStartScopesOrcaHooksWithoutChangingExplicitLaunchers(t *testing.T)
 		{"Orca local", "--no-daemon", true, nil, []string{"--no-daemon"}},
 		{"older CLI", "other options", true, nil, nil},
 		{"other host", "--no-daemon", false, nil, nil},
-		{"explicit remote", "--no-daemon", true, []string{"--remote", "unix:///server"}, []string{"--remote", "unix:///server"}},
+		{"explicit remote", "--no-daemon", true, []string{"--remote", "unix:///server"}, []string{"--config=check_for_update_on_startup=false", "--remote", "unix:///server"}},
 		{"already isolated", "--no-daemon", true, []string{"-c", "model=example"}, []string{"-c", "model=example"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1398,5 +1397,22 @@ func TestCodexPlaceholderKeepsLauncherDefault(t *testing.T) {
 	got := codexExecutionArgs([]string{"codex", "--model", "configured-model", "exec"}, modelExecution{Model: "default"})
 	if !slices.Contains(got, "configured-model") {
 		t.Fatalf("lost target launcher default: %v", got)
+	}
+}
+
+func TestVisitorCodexAgentBindsBeforeFirstInput(t *testing.T) {
+	n, _, _, _ := codexStartHerdr(t, 200*time.Millisecond)
+	const given = "00000000-0000-4000-8000-000000000011"
+	res, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "visitor": true, "session_id": given, "prompt": "Review the summary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := decodeSessions(t, []any{res["session"]})[0]
+	if s.SessionID != startThread || !n.isVisitorSession(startThread) {
+		t.Fatalf("unmarked thread: %q", s.SessionID)
+	}
+	args := strings.Join(ran, " ")
+	if !strings.Contains(args, given) || !strings.Contains(args, "shell_tool") || !strings.Contains(args, "memories") {
+		t.Error("unbound or unrestricted terminal start")
 	}
 }

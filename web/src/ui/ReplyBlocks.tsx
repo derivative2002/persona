@@ -1,24 +1,21 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../i18n";
 import { copyText, cx } from "./atoms";
 import { Icon } from "./icons";
+import { ReplyStreaming } from "./reply-streaming";
 import { clipboardHtml, copyRichClipboard } from "./richClipboard";
-
-/** The reply around these blocks is still being written: its quotes do not fold yet (they would fold and open as the
- *  words came). Markdown provides it. */
-export const ReplyStreaming = createContext(false);
 
 /** A code block's title bar, as Telegram draws it (#2984): the fence's language on the left (none when it names
  *  none), Copy on the right, which takes the whole block. Copy is 24 px drawn, 44 px to the finger (`touch-hit`). */
 export function CodeBar({ lang, onCopy }: { lang: string; onCopy: () => void }) {
   return (
-    <div className="flex h-8 items-center gap-2 bg-ink/[0.05] pr-1.5 pl-3 text-[12px] text-ink-3" data-code-bar>
+    <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 bg-ink/[0.05] py-1 pr-1.5 pl-3 text-[12px] text-ink-3 dark:border-b dark:border-line-strong" data-code-bar>
       {lang && <span className="min-w-0 truncate font-medium">{lang}</span>}
       <button
         type="button"
         aria-label={t("ui-markdown.copy_code")}
         onClick={onCopy}
-        className="ml-auto flex h-6 touch-hit items-center gap-1 rounded-[6px] px-1.5 whitespace-nowrap transition-colors hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
+        className="ml-auto flex min-h-6 touch-hit items-center gap-1 rounded-[6px] px-1.5 py-0.5 whitespace-nowrap transition-colors hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
       >
         <Icon name="copy" size={13} />
         {t("ui-markdown.copy")}
@@ -183,7 +180,18 @@ function mark(node: HNode, inLink: boolean, inCell: boolean) {
     if (c.type !== "element") return;
     if (c.tagName === "code") {
       const gap = (CJK_END.test(kids[i - 1]?.value!) ? "s" : "") + (CJK_START.test(kids[i + 1]?.value!) ? "e" : "");
-      c.properties = { ...c.properties, ...(inLink && { dataLinked: true }), ...(inCell && !node.properties?.dataPathLink && c.children?.length === 1 && c.children[0].value!.length <= 24 && { dataChip: true }), ...(gap && { dataGap: gap }) };
+      const label = c.children?.length === 1 ? c.children[0].value : undefined;
+      const short = label !== undefined && label.length <= 24;
+      c.properties = { ...c.properties, ...(inLink && { dataLinked: true }), ...(inCell && short && !node.properties?.dataPathLink && { dataChip: true }), ...(gap && { dataGap: gap }) };
+      if (inLink && label) {
+        if (inCell && !short) c.properties.dataWrapCode = true;
+        // A file or URL label can wrap at a separator before it has to break a word.
+        const parts = label.split(/(?<=[^/][/_,])(?=[^/\s])/);
+        if (parts.length > 1) c.children = parts.flatMap((value, i): HNode[] => [
+          ...(i ? [{ type: "element", tagName: "wbr", properties: {}, children: [] }] : []),
+          { type: "text", value },
+        ]);
+      }
     }
     mark(c, inLink || c.tagName === "a", inCell || c.tagName === "td");
   });

@@ -17,10 +17,9 @@ import (
 
 // ---- the turn, as it looks in Feishu ----
 
-// feishuSink is the Feishu bot as the pipeline's sink: a progress card replying to the message after a few seconds,
-// rewritten every few, the answer written into it (or cards of their own when long), and the message's reaction going
-// from OnIt to DONE. With cot_answer on, a turn whose agent message is allowed writes its answer into that message and
-// sends no card, falling back to these cards when the message cannot carry it (#16847).
+// feishuSink renders a turn in Feishu: progress card (suppressed while native CoT carries the process, falling back
+// past cot_unified_grace, on refusal/failure, or on checking), full Card 2.0 final answer (or in-CoT with cot_answer),
+// and OnIt->DONE reactions (#16847, #39071).
 type feishuSink struct{ s core }
 
 // progressIdle: the card's elapsed time moves every few seconds, new steps or not: a long turn must not look stuck.
@@ -52,23 +51,18 @@ func (f feishuSink) cotWorked(ctx context.Context, r *channel.Run, scope int) bo
 	return false
 }
 
-// holdsCard is unified mode holding the progress card back: none has been posted, the agent message is not off,
-// and it is open already or the turn is still inside the grace. w is nil before the first snapshot. Past the grace a
-// turn with no process gets its card.
-func (f feishuSink) holdsCard(r *channel.Run, w *cotWorker, took time.Duration) bool {
-	if r.Ext["card"] != "" {
+// holdsCard holds the progress card back while native CoT carries (or is opening for) the turn (#16847, #39071).
+func (f feishuSink) holdsCard(ctx context.Context, r *channel.Run, scope int, w *cotWorker, took time.Duration) bool {
+	if f.s.runExt(r, "card") != "" {
 		return false
 	}
+	var open, off bool
 	if w != nil {
-		open, off := w.state()
-		if off {
-			return false
-		}
-		if open {
-			return true
-		}
+		open, off = w.state()
+	} else {
+		open, off = f.s.runExt(r, "cot") != "", f.s.runExt(r, "cot_off") != ""
 	}
-	return took < f.s.timing("cot_unified_grace")
+	return !off && (open || f.cotAllowed(ctx, scope) && took < f.s.timing("cot_unified_grace"))
 }
 
 // When Feishu says the card is updated too often, updates stop for 5 s, then 10, 20, at most 30; the answer is not
@@ -88,20 +82,26 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		s.readWorking(ctx, r, took)
 		return
 	}
+	v := s.h.RunProgress(r)
 	scope := s.cotScope(r)
 	switch {
+	case v.Waiting == "checking":
+		// This notice must also reach a chat using an agent message for progress.
 	case f.cotWorked(ctx, r, scope):
 		// Queued as this returns, after the card: the worker's persistence takes the channels' lock, which a
 		// progress tick holds across this call, so queuing first would keep that tick, and the next one's card,
 		// waiting on the native API. The queue itself only replaces a snapshot.
 		defer func() { f.cotQueue(r, nil) }()
-		if f.cotUnified(ctx, scope) && f.holdsCard(r, f.nativeWorker(r), took) {
-			return // unified mode: no progress card while the agent message carries the turn
+		if f.holdsCard(ctx, r, scope, f.nativeWorker(r), took) {
+			return // no redundant progress card while the agent message carries (or is opening for) the turn
 		}
 	case f.cotProgressNow(ctx, r):
 		return
 	}
-	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, s.h.RunProgress(r))
+	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
+	if v.Waiting == "checking" {
+		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
+	}
 	prog := s.live(r.ID)
 	if prog == nil {
 		prog = &runLive{} // a run not followed any more: nothing to remember
@@ -255,12 +255,13 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	var repair *cotFallback
 	scope := s.cotScope(r)
 	read := readRun(r.Ext)
+	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
 	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
-		if plain := answerCards(l, s.linkNamer(ctx), answer, false, nil, foot); len(plain) == 1 && plain[0].fallback != "" {
-			fin.answer = plain[0].fallback + "\n\n" + foot
+		if plain := answerCards(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images); len(plain) == 1 && plain[0].fallback != "" {
+			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
 	}
 	if worked {
@@ -311,10 +312,10 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	if newCard {
 		answerSteps = nil // they go into the folded progress card
 	}
-	cards := answerCards(l, s.linkNamer(ctx), answer, quiet, answerSteps, foot)
+	cards := answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
 	var fallbackCards []botAnswerCard
 	if worker != nil && native && !read {
-		fallbackCards = answerCards(l, s.linkNamer(ctx), answer, quiet, all, foot)
+		fallbackCards = answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
 	}
 	if quiet {
 		c := botcard.NewCard("", "", foot)
@@ -361,6 +362,9 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				fallback.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
 			}
 		}
+		if i == len(cards)-1 && !quiet {
+			s.addRefusalChoices(ctx, l, r, end, c, fallback)
+		}
 		if i == 0 {
 			endHeader(l, c, end)
 			if fallback != nil {
@@ -394,7 +398,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				}
 			}
 			if err != nil {
-				if s.unreachable(err) {
+				if s.h.Unreachable(err) {
 					return err // nothing went out: the ending is tried again later, under the same key
 				}
 				s.logf("bots: the run's quiet ending: %v", err)
@@ -421,7 +425,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				if ferr := s.botUpdateAnswerCard(ctx, card, s.foldedProgressCard(l, steps)); ferr != nil {
 					s.logf("bots: fold the progress card: %v", ferr)
 				}
-			} else if s.unreachable(err) {
+			} else if s.h.Unreachable(err) {
 				delivery.AllRefused = false
 				return err // nothing is confirmed: the whole answer is tried again later, under the same key
 			} else {
@@ -452,7 +456,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 		delivery.AllRefused = delivery.AllRefused && s.h.AnswerDefinitelyRejected(err)
 		if err != nil {
-			if i == 0 && s.unreachable(err) {
+			if i == 0 && s.h.Unreachable(err) {
 				return err // nothing went out: the whole answer is tried again later
 			}
 			s.logf("bots: answer: %v", err)
@@ -503,7 +507,7 @@ func (f feishuSink) holdRead(ctx context.Context, r *channel.Run, cards []botAns
 		list[i], fallbacks[i], keys[i] = ac.card, ac.fallback, readAnswerKey(r.ID, r.WaitFrom(), i)
 	}
 	if err := s.holdRead(ctx, r, list, fallbacks, keys, quiet); err != nil {
-		if s.unreachable(err) || errors.Is(err, errHeldStore) {
+		if s.h.Unreachable(err) || errors.Is(err, errHeldStore) {
 			return err
 		}
 		s.logf("bots: hold a /read's answer: %v", err)
@@ -511,7 +515,7 @@ func (f feishuSink) holdRead(ctx context.Context, r *channel.Run, cards []botAns
 	return nil
 }
 
-// Remove the working reaction, but never mark a pending owner decision DONE.
+// Only a successful final answer earns a completion reaction.
 func (f feishuSink) finishReactions(ctx context.Context, r *channel.Run, final bool, end channel.End, waiting bool) {
 	s := f.s
 	if !final {
@@ -524,7 +528,7 @@ func (f feishuSink) finishReactions(ctx context.Context, r *channel.Run, final b
 		if rx := m.Ext["reaction"]; rx != "" {
 			s.botUnreact(ctx, m.ReplyTo, rx)
 		}
-		if end == channel.EndRecalled || waiting {
+		if end != channel.EndDone || waiting {
 			continue
 		}
 		if _, err := s.botReact(ctx, m.ReplyTo, "DONE"); err != nil {

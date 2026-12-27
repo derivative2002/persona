@@ -9,28 +9,54 @@ PhoneToolCatalogTest compares against.
     python3 scripts/assets/export_ios_phone_tools.py           # rewrite the fixture
     python3 scripts/assets/export_ios_phone_tools.py --check   # exit 1 if the fixture is out of date
 
-Tools of iOS-only sources (reminders and the iPhone system integrations: alarms, messages, shortcuts, media, home),
-write-only health tools (phone_health_write_sample), the locked-iPhone health snapshot (phone_health_watch), and the iPhone-only maps and place-search tools are left
-out. Descriptions are exported verbatim: any sentence an iPhone declares that Android does not yet is listed by name
-in PhoneToolCatalogTest, never trimmed here.
+Tools of iOS-only sources (reminders and the iPhone system integrations: shortcuts, home),
+write-only health tools (phone_health_write_sample), the locked-iPhone health snapshot (phone_health_watch), the
+iPhone-only route tool (phone_maps_route), the alarm tools that read alarms back (phone_alarms_list,
+phone_alarm_pause, phone_alarm_resume), the Apple Music library tools (phone_music_create_playlist,
+phone_music_snapshot), and the iOS-only PhotoKit library triage, mutation, and cleanup review tools
+(phone_photos_albums, phone_photos_contact_sheet, phone_photos_favorite, phone_photos_album_create,
+phone_photos_album_add, phone_photos_album_remove, phone_photos_delete, phone_photos_review_create,
+phone_photos_review_status) are left out. Descriptions are exported verbatim: any sentence an iPhone declares
+that Android does not yet is listed by name in PhoneToolCatalogTest, never trimmed here.
 """
 import argparse
 import json
 import os
+from pathlib import PurePath
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SOURCES = os.path.join(ROOT, "apple", "Persona", "PhoneTools")
 FIXTURE = os.path.join(ROOT, "android", "platform", "phonetools", "src", "test", "resources", "ios-phone-tools.json")
-IOS_ONLY = {"reminders", "alarms", "messages", "shortcuts", "media", "home"}
+IOS_ONLY = {"reminders", "shortcuts", "home"}
 IOS_ONLY_TOOLS = {
     "phone_health_write_sample",
     # The on-device snapshot of watched types (#13740): the hub never wakes an Android phone, so it has nothing to keep.
     "phone_health_watch",
-    "phone_maps_search_nearby", "phone_maps_navigate", "phone_maps_route",
-    # Android has no place search yet (the fixture never had it; --check failed on main before #2281).
-    "phone_location_search",
+    # Android's maps tools search with the phone's geocoder and hand directions to the maps app (#4050); it works out no
+    # route itself.
+    "phone_maps_route",
+    # Android hands alarms and timers to the clock app (#4050), which gives apps no way to read them back: nothing to
+    # list, and no running timer to pause or resume.
+    "phone_alarms_list",
+    "phone_alarm_pause",
+    "phone_alarm_resume",
+    # Android plays and controls music through the app with the active media session (#4050); it has no shared API to
+    # create a playlist in a music app's library or read its recently played songs and playlists.
+    "phone_music_create_playlist",
+    "phone_music_snapshot",
+    # iOS-only PhotoKit album listing, contact sheet rendering, confirmed library mutations, and local cleanup review
+    # drafts (#42945, #14522); Android currently implements only phone_photos_recent and phone_photo_get on MediaStore.
+    "phone_photos_albums",
+    "phone_photos_contact_sheet",
+    "phone_photos_favorite",
+    "phone_photos_album_create",
+    "phone_photos_album_add",
+    "phone_photos_album_remove",
+    "phone_photos_delete",
+    "phone_photos_review_create",
+    "phone_photos_review_status",
 }
 
 
@@ -87,6 +113,14 @@ def schema_property(call):
         at = text.index("Schema.object(", text.index("static var schema: JSONValue"))
         properties, required = schema_object(text[at:matching(text, text.index("(", at))])
         return {"type": "object", "additionalProperties": False, "properties": properties, "required": required}
+    if call.startswith("Schema.object("):
+        properties, required = schema_object(call)
+        prop = {"type": "object", "additionalProperties": False}
+        if properties:
+            prop["properties"] = properties
+        if required:
+            prop["required"] = required
+        return prop
     if call.startswith("Schema.array("):
         m = re.match(r'^Schema\.array\(\s*("""[\s\S]*?"""|"(?:[^"\\]|\\.)*")\s*,\s*of:\s*(.*)\)$', call, re.S)
         if not m:
@@ -95,7 +129,7 @@ def schema_property(call):
         desc = multiline(desc_raw[3:-3]) if desc_raw.startswith('"""') else swift_string(desc_raw[1:-1])
         item_call = m.group(2).strip()
         return {"type": "array", "description": desc, "items": schema_property(item_call)}
-    m = re.fullmatch(r'Schema\.(string|integer|boolean)\(\s*"((?:[^"\\]|\\.)*)"\s*(.*)\)', call, re.S)
+    m = re.fullmatch(r'Schema\.(string|integer|number|boolean)\(\s*"((?:[^"\\]|\\.)*)"\s*(.*)\)', call, re.S)
     if not m:
         raise ValueError("unsupported schema: %s" % call)
     kind, description, rest = m.group(1), swift_string(m.group(2)), m.group(3)
@@ -110,6 +144,8 @@ def schema_property(call):
     val_m = re.search(r'\bvalues:\s*(\w+)', rest)
     if re.search(r'\bvalues:\s*WorkoutReader\.activities\.keys\.sorted\(\)', rest):
         prop["enum"] = workout_activity_keys()
+    elif re.search(r'\bvalues:\s*AlarmRequest\.weekdays\b', rest):
+        prop["enum"] = alarm_weekdays()
     elif val_m:
         val_name = val_m.group(1)
         if val_name == "metricNames":
@@ -135,6 +171,15 @@ def workout_activity_keys():
     return sorted(keys)
 
 
+def alarm_weekdays():
+    """AlarmsTool.AlarmRequest.weekdays, read from its array literal (AlarmsTool.swift)."""
+    text = open(os.path.join(SOURCES, "AlarmsTool.swift"), encoding="utf-8").read()
+    m = re.search(r'static let weekdays\s*=\s*(\[[^\]]*\])', text)
+    if not m:
+        raise ValueError("AlarmRequest.weekdays not found in AlarmsTool.swift")
+    return json.loads(m.group(1))
+
+
 def schema_object(call):
     """Schema.object([...], required: [...]) -> (properties, required)."""
     inner = call[call.index("(") + 1:-1].strip()
@@ -143,10 +188,17 @@ def schema_object(call):
         end = matching(inner, 0)
         entries, rest = inner[1:end - 1], inner[end:]
         if entries.strip() != ":":
-            for m in re.finditer(r'"(\w+)"\s*:\s*Schema\.', entries):
+            pos = 0
+            entry_re = re.compile(r'"(\w+)"\s*:\s*Schema\.')
+            while True:
+                m = entry_re.search(entries, pos)
+                if not m:
+                    break
                 start = m.end() - len("Schema.")
                 open_paren = entries.index("(", start)
-                properties[m.group(1)] = schema_property(entries[start:matching(entries, open_paren)])
+                val_end = matching(entries, open_paren)
+                properties[m.group(1)] = schema_property(entries[start:val_end])
+                pos = val_end
     else:
         rest = inner
     req = re.search(r'required:\s*\[([^\]]*)\]', rest)
@@ -193,9 +245,10 @@ def main():
         print("ios-phone-tools.json 与 iOS 源码一致")
         return 0
     os.makedirs(os.path.dirname(FIXTURE), exist_ok=True)
-    with open(FIXTURE, "w", encoding="utf-8") as f:
+    # "\n" even on Windows, where text mode would write CRLF and change every line of the fixture.
+    with open(FIXTURE, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    print("wrote %s (%d tools)" % (os.path.relpath(FIXTURE, ROOT), text.count('"source"')))
+    print("wrote %s (%d tools)" % (PurePath(os.path.relpath(FIXTURE, ROOT)).as_posix(), text.count('"source"')))
     return 0
 
 

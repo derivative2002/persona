@@ -132,13 +132,16 @@ func launcherAgent(name string) string {
 	return "claude"
 }
 
-// appCall is the root fake's AppCall for what these tests' code asks of the hub's apps: the extensions' voice plugins,
-// none (the root fake's voice, which no test here sets). Any other app method panics rather than take an answer the
+// appCall is the root fake's AppCall for what these tests' code asks of the hub's apps: the extensions' voice plugins
+// and the plugins' launcher presets (read when a task's model is checked against the runtime's catalog), none (the root
+// fake's voice and presets, which no test here sets). Any other app method panics rather than take an answer the
 // root's would not give.
 func (f *hubST) appCall(_ context.Context, app, method string, _ any) (any, error) {
 	switch app + " " + method {
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsVoice:
 		return map[string]any{"plugins": nil}, nil
+	case assistantwire.AppPlugins + " " + assistantwire.PluginsPresets:
+		return map[string]any{"presets": nil}, nil
 	}
 	panic("hubST: no answer for app " + app + " " + method + " (the root fake's AppCall)")
 }
@@ -148,7 +151,6 @@ func (f *hubST) appCall(_ context.Context, app, method string, _ any) (any, erro
 type hostST struct {
 	*briefingOwnerHost
 	f        *hubST
-	schedule *Component
 	settings settingsST
 }
 
@@ -164,7 +166,7 @@ func newServiceOnST(t testing.TB, f *hubST, st platform.Store) *Component {
 	l4.models = models.New(mh)
 	// As the root's withSettings (fake_test.go): the fake hub's launchers are each taken as opted in.
 	l4.models.AllowAllDiscovered(true)
-	c.host = &hostST{briefingOwnerHost: &briefingOwnerHost{&tagsTestHost{l4}}, f: f, schedule: c}
+	c.host = &hostST{briefingOwnerHost: &briefingOwnerHost{&tagsTestHost{l4}}, f: f}
 	c.ScheduleRoutes()
 	return c
 }
@@ -262,6 +264,8 @@ func (h *hostST) ValidateScheduleTodo(_ context.Context, _ string, id *string) e
 // assistant's own.
 func (h *hostST) SkillOwner() string { return assistantwire.AssistantID }
 
+func (h *hostST) SignalScheduledTodoSaveFailed(Task, ScheduleRun, string) {}
+
 // SkillCatalogFor is the root's skillCatalogFor: its tool inventory's SkillCatalog (tooltelemetry), over the
 // Service's machines and calls, and the assistant's directory on a machine (assistantCwd), which is none on a machine
 // that has not reported its home, as none of the hub's here has. What else the root gives the inventory (guests, the
@@ -278,25 +282,7 @@ func (h *hostST) SkillCatalogFor(ctx context.Context, machine, sid string, param
 	return inv.SkillCatalog(ctx, machine, sid, params)
 }
 
-// PageRoutineTask is the page routines' Task (pageroutine.Component), as the root answers it: the saved task with
-// that id.
-func (h *hostST) PageRoutineTask(ctx context.Context, id string) (Task, bool) {
-	if id == "" {
-		return Task{}, false
-	}
-	tasks, _, _, err := h.schedule.PeekSchedule(ctx)
-	if err != nil {
-		return Task{}, false
-	}
-	for _, t := range tasks {
-		if t.ID == id {
-			return t, true
-		}
-	}
-	return Task{}, false
-}
-
-// modelsHostST is the models component's Host as the root's Service answered it (models_wire.go's modelsHost) for
+// modelsHostST is the models component's Host as the root's Service answered it (kernel/assembly/models.go's modelsHost) for
 // these tests: the platform's base, and what the models ask of the schedule.
 type modelsHostST struct {
 	*tagsModelHost
@@ -306,6 +292,9 @@ type modelsHostST struct {
 
 // Lang is the root's lang, the user's language: the base's.
 func (h *modelsHostST) Lang(ctx context.Context) i18n.Lang { return h.FakeBase.Lang(ctx) }
+
+// PhysicalDeviceLayer is absent from this lightweight fixture; quota documents simply do not exist here.
+func (h *modelsHostST) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 
 // Settings is the root's modelSettings (profile.go): the effective settings, with no main machine, permission mode,
 // limit fallbacks or collaboration roles saved.

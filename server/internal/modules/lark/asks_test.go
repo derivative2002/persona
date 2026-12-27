@@ -3,6 +3,7 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -164,6 +165,65 @@ func TestAskCardThatEndedIsNotLeftOpen(t *testing.T) {
 	}
 }
 
+// A card whose source agent is already gone from its machine's session list is not posted: a stale
+// permission/question card for a dead session has nothing to answer. The interaction itself is left
+// alone (no claim and no invented resolution). Sessionless cards and cards for live agents still post.
+func TestAskCardNotPostedWhenAgentGone(t *testing.T) {
+	f, posts := feishuHub("ou_a", time.Unix(100, 0))
+	s := newTestService(t, f)
+	ctx := context.Background()
+	gone := true
+	s.ch().gone = func(proto.Interaction) bool { return gone }
+	ix := askQuestion("ix_gone")
+	ix.MachineID, ix.SessionID = "mac", "dead-session"
+
+	if err := s.layer.AskPost(ctx, ix); err != nil {
+		t.Fatalf("gone-agent post returned an error (which could requeue it): %v", err)
+	}
+	if len(*posts) != 0 {
+		t.Fatalf("card posted for a gone agent: %v", *posts)
+	}
+	// The announcement path (cards wanted) skips it as well.
+	s.ch().direct = func(proto.Interaction) bool { return true }
+	s.layer.AskAnnounced(ix)
+	if len(*posts) != 0 {
+		t.Fatalf("announced card posted for a gone agent: %v", *posts)
+	}
+	if got := s.layer.CardsWaiting(); got != 0 {
+		t.Fatalf("gone-agent cards left %d claims, want 0", got)
+	}
+	if got := len(s.ch().resolved); got != 0 {
+		t.Fatalf("gone-agent skip fabricated %d resolutions, want 0", got)
+	}
+	logged := false
+	for _, line := range s.logs {
+		if strings.Contains(line, "is gone; not posted") && strings.Contains(line, "mac/dead-session") {
+			logged = true
+		}
+	}
+	if !logged {
+		t.Fatalf("gone-session skip was not logged: %v", s.logs)
+	}
+
+	// A sessionless card is not agent-specific: even a host that reports everything gone cannot suppress it.
+	sessionless := ix
+	sessionless.ID, sessionless.SessionID = "ix_sessionless", ""
+	if err := s.layer.AskPost(ctx, sessionless); err != nil {
+		t.Fatalf("sessionless post: %v", err)
+	}
+	if len(*posts) != 1 {
+		t.Fatalf("sessionless card posted %d cards, want 1: %v", len(*posts), *posts)
+	}
+
+	gone = false
+	if err := s.layer.AskPost(ctx, ix); err != nil {
+		t.Fatalf("live-agent post: %v", err)
+	}
+	if len(*posts) != 2 {
+		t.Fatalf("sessionless and live-agent cards total %d, want 2: %v", len(*posts), *posts)
+	}
+}
+
 // The card is laid out from what the core says of the interaction: the task before the agent in the header, the
 // agent's place under it, the conversation's page as the button, and the tool by the core's name for it.
 func TestAskCardIsLaidOutFromTheView(t *testing.T) {
@@ -193,8 +253,105 @@ func TestAskCardIsLaidOutFromTheView(t *testing.T) {
 		t.Errorf("an address a Markdown link cannot hold is linked: %s", done)
 	}
 	v.OpenLabel, v.OpenURL = "", ""
-	if js := interactionCard(i18n.Lang("en"), ix, v).JSON(); strings.Contains(js, "hub.example") || openPage(v) != nil {
+	open, _ := openPage(i18n.En, v)
+	if js := interactionCard(i18n.Lang("en"), ix, v).JSON(); strings.Contains(js, "hub.example") || open != nil {
 		t.Errorf("a card without a page has a link: %s", js)
+	}
+}
+
+// The chat-list / notification summary is what remains visible when the card is folded. It keeps its existing action
+// phrase at the start and names the task after it, with room reserved so the 60-rune card summary does not clip the
+// context away. Permission summaries still carry only the tool, never the command, path or arguments.
+func TestAskCardSummaryNamesTheTask(t *testing.T) {
+	const task = "[Docs] Fix the guide"
+	v := assistantwire.AskView{Agent: "worker", Machine: "machine", Task: task, Tool: "Bash"}
+	permission := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "SECRET-COMMAND-MARKUP",
+		Reason: "SECRET-REASON-MARKER", ToolInput: []byte(`{"command":"SECRET-ARG-MARKER"}`)}
+	for _, tc := range []struct {
+		name string
+		ix   proto.Interaction
+		want string
+	}{
+		{"permission", permission, "Needs approval: Bash"},
+		{"question", proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Choose the release window"}}}, "Asks:"},
+		{"plan", proto.Interaction{Kind: proto.IxPlan, Plan: "Ship the release"}, "Plan needs your approval"},
+		{"screen", proto.Interaction{Kind: proto.IxScreen, Dialog: &dialogwire.Dialog{Question: "Continue?"}}, "Waiting in the terminal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := interactionCard(i18n.En, tc.ix, v)
+			if card.Config == nil || card.Config.Summary == nil {
+				t.Fatal("the card has no chat-list summary")
+			}
+			got := card.Config.Summary.Content
+			for _, want := range []string{tc.want, task} {
+				if !strings.Contains(got, want) {
+					t.Errorf("summary %q lacks %q", got, want)
+				}
+			}
+			if strings.Contains(got, "\n") || len([]rune(got)) > 60 {
+				t.Errorf("summary is not one short line: %q", got)
+			}
+			for _, secret := range []string{"SECRET-COMMAND-MARKUP", "SECRET-REASON-MARKER", "SECRET-ARG-MARKER"} {
+				if strings.Contains(got, secret) {
+					t.Errorf("permission summary leaked %q: %q", secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestAskCardSummaryWithoutTaskKeepsOriginal(t *testing.T) {
+	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash"}
+	for _, v := range []assistantwire.AskView{{Tool: "Bash"}, {Agent: "Persona", Tool: "Bash"}} {
+		card := interactionCard(i18n.En, ix, v)
+		if card.Config == nil || card.Config.Summary == nil {
+			t.Fatal("the card has no summary")
+		}
+		got := card.Config.Summary.Content
+		want := i18n.T(i18n.En, "assistant-feishu_cards.permission_summary", i18n.Args{"tool": "Bash"})
+		if got != want {
+			t.Errorf("summary = %q, want original %q", got, want)
+		}
+	}
+}
+
+func TestAskCardSummaryKeepsLongTaskAndTerminalPlace(t *testing.T) {
+	v := assistantwire.AskView{Agent: "worker", Machine: "machine", Task: "TASK-" + strings.Repeat("x", 200), Tool: "Bash"}
+	permission := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash"}
+	card := interactionCard(i18n.En, permission, v)
+	got := card.Config.Summary.Content
+	if !strings.Contains(got, "TASK-") || len([]rune(got)) > 60 {
+		t.Errorf("long task was clipped out or the summary is too long: %q", got)
+	}
+
+	// A terminal dialog's summary already includes the task and agent place; the shared helper must not add it twice.
+	// Cover tasks just over the 20-rune summary-title budget: the clipped title ends in an ellipsis and is not a
+	// substring of the full place, so the duplicate check must use the unclipped prefix.
+	terminal := proto.Interaction{Kind: proto.IxScreen, Dialog: &dialogwire.Dialog{Question: "Continue?"}}
+	v.Terminal = true
+	for _, task := range []string{
+		"[Docs] Fix the guide",
+		"[Docs] Fix the guide!",
+		"整理第三季度差旅报销数据并生成部门汇总表格",
+	} {
+		v.Task = task
+		card = interactionCard(i18n.En, terminal, v)
+		got = card.Config.Summary.Content
+		if n := strings.Count(got, task); n != 1 {
+			t.Errorf("terminal summary names %q %d times: %q", task, n, got)
+		}
+		if !strings.Contains(got, "worker") || !strings.Contains(got, "machine") {
+			t.Errorf("terminal summary lost its agent/machine place for %q: %q", task, got)
+		}
+	}
+
+	// A long terminal question can push that place past the 60-rune cut; reserve room and add the title once.
+	v.Task = "[Docs] Fix the guide"
+	terminal.Dialog.Question = strings.Repeat("Q", 200)
+	card = interactionCard(i18n.En, terminal, v)
+	got = card.Config.Summary.Content
+	if !strings.Contains(got, v.Task) || strings.Count(got, v.Task) != 1 || len([]rune(got)) > 60 {
+		t.Errorf("long terminal summary lost or repeated the task: %q", got)
 	}
 }
 
@@ -301,7 +458,7 @@ func TestInteractionCardsNeverPutURLsInOverflow(t *testing.T) {
 	} {
 		badView := validView
 		badView.OpenURL = bad
-		if openPage(badView) != nil {
+		if open, _ := openPage(i18n.En, badView); open != nil {
 			t.Errorf("openPage accepted invalid URL %q", bad)
 		}
 		js := interactionCard(i18n.En, proto.Interaction{ID: "ix_p", Kind: proto.IxPermission, ToolName: "Bash"}, badView).JSON()
@@ -332,7 +489,7 @@ func TestAskDetachedCardComesBack(t *testing.T) {
 	s.ch().now = func() time.Time { return now }
 	ix := askQuestion("ix_q")
 	s.layer.AskPost(context.Background(), ix)
-	s.layer.AskDetached([]string{"ix_q", "ix_unknown"}, time.Minute)
+	s.layer.AskDetached([]string{"ix_q", "ix_unknown"}, time.Minute, "")
 	updates := func() []map[string]any {
 		var out []map[string]any
 		for _, p := range f.appParams(AppFeishu, FeishuUpdateCard) {
@@ -344,7 +501,7 @@ func TestAskDetachedCardComesBack(t *testing.T) {
 	if card, _ := updates()[0]["card"].(string); strings.Contains(card, `"callback"`) || s.layer.CardsWaiting() != 0 {
 		t.Fatalf("the detached card still asks: %s", card)
 	}
-	s.layer.AskBack(ix, time.Minute)
+	s.layer.AskBack(ix)
 	if got := updates(); len(got) != 2 || got[1]["message_id"] != "om_card" || !strings.Contains(got[1]["card"].(string), `"callback"`) {
 		t.Fatalf("the card did not ask again: %v", got)
 	}
@@ -352,12 +509,48 @@ func TestAskDetachedCardComesBack(t *testing.T) {
 		t.Fatalf("cards %d, posts %v", s.layer.CardsWaiting(), *posts)
 	}
 	// Away past the grace: the card stays closed.
-	s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+	s.layer.AskDetached([]string{"ix_q"}, time.Minute, "")
 	waitFor(t, "the card to close again", func() bool { return len(updates()) == 3 })
 	now = now.Add(2 * time.Minute)
-	s.layer.AskBack(ix, time.Minute)
+	s.layer.AskBack(ix)
 	if len(updates()) != 3 || s.layer.CardsWaiting() != 0 {
 		t.Fatalf("a card away past the grace asked again: %v", updates())
+	}
+}
+
+// A card taken down because its terminal cannot be read says that, not "Ended", and asks again in the same message.
+func TestAskPutAwaySaysWhyAndComesBack(t *testing.T) {
+	f, _ := feishuHub("ou_a", time.Unix(100, 0))
+	posts := 0
+	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+		posts++
+		return map[string]any{"message_id": fmt.Sprintf("om_%d", posts)}, nil
+	})
+	s := newTestService(t, f)
+	now := time.Unix(1000, 0)
+	s.ch().now = func() time.Time { return now }
+	ix, other := askQuestion("ix_q"), askQuestion("ix_other")
+	s.layer.AskPost(context.Background(), ix)
+	s.layer.AskPost(context.Background(), other)
+	updates := func() []map[string]any { return f.appParams(AppFeishu, FeishuUpdateCard) }
+	s.layer.AskDetached([]string{ix.ID}, time.Hour, proto.DismissedUnreadable)
+	waitFor(t, "the card to say so", func() bool { return len(updates()) == 1 })
+	why := i18n.T(s.chat().botLang(context.Background()), "assistant-answered.ended_unreadable")
+	if card, _ := updates()[0]["card"].(string); !strings.Contains(card, why) || strings.Contains(card, "✓") || strings.Contains(card, `"callback"`) {
+		t.Fatalf("the card put away: %s", card)
+	}
+	// Another computer going away, with less time to come back, leaves this card its own.
+	now = now.Add(10 * time.Minute)
+	s.layer.AskDetached([]string{other.ID}, time.Minute, "")
+	waitFor(t, "the other card to close", func() bool { return len(updates()) == 2 })
+	s.layer.AskBack(ix)
+	if got := updates(); len(got) != 3 || got[2]["message_id"] != "om_1" || !strings.Contains(got[2]["card"].(string), `"callback"`) || posts != 2 {
+		t.Fatalf("not asked again in its message: %d updates, %d posts", len(got), posts)
+	}
+	now = now.Add(10 * time.Minute)
+	s.layer.AskBack(other)
+	if got := updates(); len(got) != 3 {
+		t.Fatalf("a card back after its own time was asked again: %d updates", len(got))
 	}
 }
 
@@ -395,7 +588,7 @@ func TestAskDetachedWhilePostingComesBackForTheSameGeneration(t *testing.T) {
 				s.layer.AskPost(context.Background(), first)
 			}()
 			<-received
-			s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+			s.layer.AskDetached([]string{"ix_q"}, time.Minute, "")
 			close(release)
 			<-posted
 			updates := func() []map[string]any { return f.appParams(AppFeishu, FeishuUpdateCard) }
@@ -403,20 +596,20 @@ func TestAskDetachedWhilePostingComesBackForTheSameGeneration(t *testing.T) {
 			if got := updates()[0]; got["message_id"] != "om_card" || strings.Contains(got["card"].(string), `"callback"`) {
 				t.Fatalf("the card was not closed: %v", got)
 			}
-			s.layer.AskBack(other, time.Minute)
+			s.layer.AskBack(other)
 			if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
 				t.Fatalf("another session took the card: %v", updates())
 			}
-			s.layer.AskBack(next, time.Minute) // while the id is up for the other session
+			s.layer.AskBack(next) // while the id is up for the other session
 			if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
 				t.Fatalf("the card came back while its id is up for another session: %v", updates())
 			}
 			up = next
-			s.layer.AskBack(first, time.Minute) // an earlier generation's
+			s.layer.AskBack(first) // an earlier generation's
 			if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
 				t.Fatalf("an earlier generation took the card: %v", updates())
 			}
-			s.layer.AskBack(next, time.Minute)
+			s.layer.AskBack(next)
 			want := 1
 			if c.up {
 				want = 2
@@ -493,13 +686,13 @@ func TestAskCardBackOccurrenceAndSessionSafety(t *testing.T) {
 		})
 
 		s.layer.AskPost(context.Background(), ix1)
-		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute, "")
 		<-detachClosed
 
 		backDone := make(chan struct{})
 		go func() {
 			defer close(backDone)
-			s.layer.AskBack(ix1, time.Minute)
+			s.layer.AskBack(ix1)
 		}()
 		<-reopenStarted
 
@@ -573,13 +766,13 @@ func TestAskCardBackOccurrenceAndSessionSafety(t *testing.T) {
 		})
 
 		s.layer.AskPost(context.Background(), ix1)
-		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute, "")
 		<-detachClosed
 
 		backDone := make(chan struct{})
 		go func() {
 			defer close(backDone)
-			s.layer.AskBack(ix1, time.Minute)
+			s.layer.AskBack(ix1)
 		}()
 		<-reopenStarted
 
@@ -648,13 +841,13 @@ func TestAskCardBackOccurrenceAndSessionSafety(t *testing.T) {
 		})
 
 		s.layer.AskPost(context.Background(), ix1)
-		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute, "")
 		<-detachClosed
 
 		backDone := make(chan struct{})
 		go func() {
 			defer close(backDone)
-			s.layer.AskBack(ix1, time.Minute)
+			s.layer.AskBack(ix1)
 		}()
 		<-reopenStarted
 
@@ -695,21 +888,21 @@ func TestAskCardBackOccurrenceAndSessionSafety(t *testing.T) {
 		reconnected.CreatedAt = time.Unix(950, 0)
 
 		s.layer.AskPost(context.Background(), ix1)
-		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute, "")
 		updates := func() []map[string]any { return f.appParams(AppFeishu, FeishuUpdateCard) }
 		waitFor(t, "detached card to close", func() bool { return len(updates()) == 1 })
 
-		s.layer.AskBack(foreign, time.Minute)
+		s.layer.AskBack(foreign)
 		if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
 			t.Fatalf("foreign session hijacked detached card: updates=%d waiting=%d", len(updates()), s.layer.CardsWaiting())
 		}
-		s.layer.AskBack(older, time.Minute)
+		s.layer.AskBack(older)
 		if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
 			t.Fatalf("older generation hijacked detached card: updates=%d waiting=%d", len(updates()), s.layer.CardsWaiting())
 		}
 
 		// The detached card must still be preserved for its real owner session.
-		s.layer.AskBack(reconnected, time.Minute)
+		s.layer.AskBack(reconnected)
 		if got := updates(); len(got) != 2 || !strings.Contains(got[1]["card"].(string), `"callback"`) || s.layer.CardsWaiting() != 1 {
 			t.Fatalf("owner session could not reopen its detached card: updates=%v waiting=%d", got, s.layer.CardsWaiting())
 		}
@@ -765,12 +958,12 @@ func TestAskBackPreservesDeadlineNudge(t *testing.T) {
 	}
 
 	// Brief node disconnect + reconnect within resumeGrace reopens the detached card.
-	s.layer.AskDetached([]string{ix.ID}, time.Minute)
+	s.layer.AskDetached([]string{ix.ID}, time.Minute, "")
 	updates := func() []map[string]any { return f.appParams(AppFeishu, FeishuUpdateCard) }
 	waitFor(t, "detached card to close", func() bool { return len(updates()) == 1 })
 
 	setNow(ix.CreatedAt.Add(11*time.Minute + 30*time.Second))
-	s.layer.AskBack(ix, time.Minute)
+	s.layer.AskBack(ix)
 	if len(updates()) != 2 {
 		t.Fatalf("reopen updates = %d, want 2", len(updates()))
 	}

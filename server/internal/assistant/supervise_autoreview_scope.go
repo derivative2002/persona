@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,7 +25,6 @@ const (
 	whyReviewNoOwner    = "该工作树没有可核实的任务独占归属"       // i18n-ignore: supervisor prompt
 	whyReviewShared     = "其他活跃会话或未结束任务也使用此工作树"    // i18n-ignore: supervisor prompt
 	whyReviewMoved      = "本轮评审绑定的 Worker 或工作树已变更" // i18n-ignore: supervisor prompt
-	whyReviewDisabled   = "自动代码审查已关闭"              // i18n-ignore: supervisor prompt
 	whyReviewSkip       = "已跳过自动代码审查："             // i18n-ignore: supervisor prompt
 )
 
@@ -63,7 +63,7 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 			return proto.Session{}, "", nil, whyReviewLoop
 		}
 	}
-	if !taskAgentsSettledCurrent(t, agents, gone) {
+	if !s.taskAgentsSettledCurrent(t, agents, gone) {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
 	c := pickTaskAgent(currentTaskAgents(agents, gone))
@@ -76,7 +76,7 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 		return s.autoReviewNonGitTarget(ctx, t, task, c, workerDir, key, lists)
 	}
 	root := key(c.Worktree)
-	if !proto.NodeAbs(c.RepoRoot) || !proto.NodeAbs(c.Worktree) || !nodePathWithin(key(workerDir), root) {
+	if !proto.NodeAbs(c.RepoRoot) || !proto.NodeAbs(c.Worktree) || !spacework.PathWithin(key(workerDir), root) {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
 	// RepoRoot can come from the runtime's project grouping. Ask Git on the
@@ -131,7 +131,7 @@ func (s *Service) autoReviewNonGitTarget(ctx context.Context, t Todo, task PlanT
 		return proto.Session{}, "", nil, whyReviewNoOwner
 	}
 	bound := key(w.Path)
-	if !nodePathWithin(key(dir), bound) {
+	if !spacework.PathWithin(key(dir), bound) {
 		return proto.Session{}, "", nil, whyReviewNoOwner
 	}
 	// Confirm on the node that dir is genuinely outside any Git repository, so a session
@@ -199,7 +199,7 @@ func (s *Service) reviewDirOccupied(ctx context.Context, todoID string, worker p
 func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) (proto.Session, []proto.Session, string) {
 	target := s.autoReviewConfigTarget(ctx)
 	if runAllowed, _, _ := codereview.EvaluatePolicy(s.todoDirectionPolicy(ctx, t), target.Configured); !runAllowed {
-		return proto.Session{}, nil, whyReviewDisabled
+		return proto.Session{}, nil, codereview.WhyReviewDisabled
 	}
 	c, dir, list, why := s.autoReviewTargetWithList(ctx, t)
 	if why != "" {
@@ -220,8 +220,8 @@ func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) 
 		bound := s.isBoundReviewRepo(ctx, t, run, run.RepoRoot, parentReal, key)
 		if !bound {
 			rk := key(run.RepoRoot)
-			inLogical := nodePathWithin(rk, key(run.Cwd)) && rk != key(run.Cwd)
-			inReal := parentReal != "" && nodePathWithin(rk, key(parentReal)) && rk != key(parentReal)
+			inLogical := spacework.PathWithin(rk, key(run.Cwd)) && rk != key(run.Cwd)
+			inReal := parentReal != "" && spacework.PathWithin(rk, key(parentReal)) && rk != key(parentReal)
 			if !inLogical && !inReal {
 				return c, list, whyReviewMoved
 			}

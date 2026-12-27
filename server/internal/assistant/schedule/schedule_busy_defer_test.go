@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -32,6 +33,7 @@ type busyCallRecord struct {
 // with the delivery Call scripted and the notification/presence seams recorded. The embedded nil Host supplies the
 // rest of the 126-method interface; every method the exercised paths reach is overridden below.
 type busyScheduleHost struct {
+	refused atomic.Bool
 	Host
 	t      *testing.T
 	base   *platformtest.FakeBase
@@ -62,7 +64,8 @@ type busyModelsHost struct {
 	taskID string
 }
 
-func (h *busyModelsHost) Store() platform.Store { return h.store }
+func (h *busyModelsHost) Store() platform.Store                   { return h.store }
+func (h *busyModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 func (h *busyModelsHost) Lang(context.Context) i18n.Lang {
 	return i18n.En
 }
@@ -84,7 +87,7 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
-	c := New(h)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
 	c.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
@@ -106,9 +109,13 @@ func (h *busyScheduleHost) Location(ctx context.Context) *time.Location {
 	return h.base.Location(ctx)
 }
 func (h *busyScheduleHost) Hello(ctx context.Context) assistantwire.Hello { return h.base.Hello(ctx) }
-func (h *busyScheduleHost) Logf(format string, args ...any)               { h.t.Logf(format, args...) }
-func (h *busyScheduleHost) Publish(ctx context.Context)                   { h.base.Publish(ctx) }
-func (h *busyScheduleHost) Event(ctx context.Context, ev map[string]any)  { h.base.Event(ctx, ev) }
+func (h *busyScheduleHost) WebBase(ctx context.Context) string            { return h.base.WebBase(ctx) }
+func (h *busyScheduleHost) AppCall(ctx context.Context, app, method string, params, out any) error {
+	return h.base.AppCall(ctx, app, method, params, out)
+}
+func (h *busyScheduleHost) Logf(format string, args ...any)              { h.t.Logf(format, args...) }
+func (h *busyScheduleHost) Publish(ctx context.Context)                  { h.base.Publish(ctx) }
+func (h *busyScheduleHost) Event(ctx context.Context, ev map[string]any) { h.base.Event(ctx, ev) }
 func (h *busyScheduleHost) Session(ctx context.Context, machine, id string) (proto.Session, bool) {
 	return h.base.Session(ctx, machine, id)
 }
@@ -123,17 +130,16 @@ func (h *busyScheduleHost) Models() *models.Component { return h.models }
 func (h *busyScheduleHost) DefaultPermissionMode(context.Context) string {
 	return "default"
 }
-func (h *busyScheduleHost) KbReady(context.Context) bool         { return false }
-func (h *busyScheduleHost) IsStopping() bool                     { return false }
-func (h *busyScheduleHost) StoreInstalled() bool                 { return true }
-func (h *busyScheduleHost) SnapshotOld()                         {}
-func (h *busyScheduleHost) PublishSessions(string)               {}
-func (h *busyScheduleHost) NoteReportTurn(string)                {}
-func (h *busyScheduleHost) NoteAsked(string)                     {}
-func (h *busyScheduleHost) PageStatusChanged(string)             {}
-func (h *busyScheduleHost) ClearConversationOriginDevice(string) {}
-func (h *busyScheduleHost) DirectionClearInProgress(context.Context, string, string) bool {
-	return false
+func (h *busyScheduleHost) TaskKnowledge(context.Context) (string, bool) { return "", false }
+func (h *busyScheduleHost) IsStopping() bool                             { return false }
+func (h *busyScheduleHost) StoreInstalled() bool                         { return true }
+func (h *busyScheduleHost) SnapshotOld()                                 {}
+func (h *busyScheduleHost) PublishSessions(string)                       {}
+func (h *busyScheduleHost) NoteReportTurn(string)                        {}
+func (h *busyScheduleHost) NoteAsked(string)                             {}
+func (h *busyScheduleHost) ClearConversationOriginDevice(string)         {}
+func (h *busyScheduleHost) RunWaits(_ context.Context, _, _ string, due bool) bool {
+	return due && h.refused.Load()
 }
 func (h *busyScheduleHost) DirectionTaskPrompt(context.Context, Task, time.Time, time.Time, *time.Location, bool, bool) string {
 	return "scheduled test prompt"
@@ -182,8 +188,8 @@ func (h *busyScheduleHost) LastTurnItems(context.Context, string, string) ([]pro
 // RunDue -> runTaskTracked -> source-send path reaches the scripted Call without a nil embedded Host dispatch.
 func (h *busyScheduleHost) GateRun(context.Context, Task) error                         { return nil }
 func (h *busyScheduleHost) RetargetFormerMainTask(context.Context, *Task, *ScheduleRun) {}
-func (h *busyScheduleHost) WorkoutPromptNow(_ context.Context, t Task) (Task, string) {
-	return t, ""
+func (h *busyScheduleHost) PrepareWorkoutRun(_ context.Context, t Task) (Task, WorkoutRouting, error) {
+	return t, WorkoutRouting{}, nil
 }
 func (h *busyScheduleHost) SettingsMachineID(context.Context) string { return "mac" }
 
@@ -194,7 +200,6 @@ func (h *busyScheduleHost) DecoratedSession(machine, id string) (proto.Session, 
 func (h *busyScheduleHost) WorkEntry([2]string) (db.SessionWork, bool) {
 	return db.SessionWork{}, false
 }
-func (h *busyScheduleHost) TurnErrorTransient(proto.Session) bool  { return false }
 func (h *busyScheduleHost) TransientTriageOn(context.Context) bool { return false }
 func (h *busyScheduleHost) QuietRow(proto.Session) func(proto.Session) bool {
 	return func(proto.Session) bool { return false }
@@ -203,19 +208,13 @@ func (h *busyScheduleHost) QuietRowAt(int64, time.Time) func(proto.Session) bool
 	return func(proto.Session) bool { return false }
 }
 func (h *busyScheduleHost) SameTurn(proto.Session, time.Time) bool { return false }
-func (h *busyScheduleHost) SessionTurnErrorCode(proto.Session) string {
-	return ""
-}
-func (h *busyScheduleHost) TurnErrorCode(string) string { return "" }
 func (h *busyScheduleHost) StateWithBackground(_ string, c proto.Session) (string, bool) {
 	return c.State, true
 }
-func (h *busyScheduleHost) SignedOut(proto.Session) bool { return false }
 func (h *busyScheduleHost) AgentState(c proto.Session, _ time.Time) string {
 	return c.State
 }
-func (h *busyScheduleHost) LogicalDeliveryState(c proto.Session) string { return c.State }
-func (h *busyScheduleHost) ManagerCardsOf(string, string) (int, bool)   { return 0, false }
+func (h *busyScheduleHost) ManagerCardsOf(string, string) (int, bool) { return 0, false }
 
 func (h *busyScheduleHost) Call(_ context.Context, _ string, method string, params any, _ any) error {
 	rec := busyCallRecord{method: method}
@@ -518,7 +517,7 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
 		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
-		c2 := New(h2)
+		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine)
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }
 		if !c2.RestoreDelayedWaits(t.Context()) {
@@ -604,6 +603,111 @@ func TestOneOffSourceFollowupRuntimeRefusalWaitsForIdleEdge(t *testing.T) {
 	}
 }
 
+// Runs due in a conversation whose latest turn was refused wait, unconsumed, and each goes in once when it is open. Run
+// now is the owner's own, and a task that opens a new conversation for each run waits for none.
+func TestRunsWaitOutsideRefusedConversation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	due := now.Add(-2 * time.Minute)
+	c, h, _ := newBusyScheduleHarness(t, "once", proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle})
+	h.refused.Store(true)
+	h.sendFn = func(busyCallRecord) error { return nil }
+	for _, repeat := range []string{RepeatOnce, RepeatDaily, RepeatInterval} {
+		c.sched.Tasks = append(c.sched.Tasks, Task{ID: repeat, Title: repeat, Prompt: "RUN-" + repeat, Repeat: repeat, At: due, Time: due.Format("15:04"), EveryMinutes: 60,
+			MachineID: "mac", SessionID: "chat-1", Enabled: true, ArmedAt: now.Add(-time.Hour), CreatedBy: "assistant"})
+	}
+	if fresh := (Task{ID: "fresh", Repeat: RepeatInterval, FreshEachRun: true, RunMachineID: "mac", RunSessionID: "last-run"}); c.refusalStops(t.Context(), fresh) {
+		t.Error("a task that opens a new conversation for each run waits")
+	}
+	for range 3 {
+		c.RunDue(t.Context(), now)
+		c.sched.Inflight.Wait()
+	}
+	if n := h.sendCount(); n != 0 {
+		t.Fatalf("%d runs went into the refused conversation", n)
+	}
+	if _, err := c.RunTaskNow(t.Context(), RepeatOnce, now); err != nil {
+		t.Fatal(err)
+	}
+	c.sched.Inflight.Wait()
+	if n := h.sendCount(); n != 1 {
+		t.Fatalf("Run now sent %d", n)
+	}
+	h.refused.Store(false)
+	for range 3 {
+		c.RunDue(t.Context(), now.Add(time.Minute))
+		c.sched.Inflight.Wait()
+	}
+	if daily, hourly := len(busyTaskRuns(c, RepeatDaily)), len(busyTaskRuns(c, RepeatInterval)); daily != 1 || hourly != 1 {
+		t.Fatalf("open again: the daily task ran %d times, the hourly one %d", daily, hourly)
+	}
+}
+
+// The automatic retry of a one-off waits too when the refusal is only noticed as it is sent, and then goes in once.
+func TestOneOffRetryWaitsOutsideRefusedConversation(t *testing.T) {
+	due := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	task := Task{ID: "fu-retry", Title: "Follow up", Prompt: "follow up", Repeat: RepeatOnce, At: due, LastRun: due, MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant"}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle})
+	failed := ScheduleRun{ID: "failed", RefID: task.ID, Due: due, At: due, Of: due, Status: RunFailed}
+	c.sched.Tasks, c.sched.Runs = []Task{task}, []ScheduleRun{failed}
+	h.sendFn = func(busyCallRecord) error {
+		if h.refused.CompareAndSwap(false, true) {
+			return safetyrefusal.ErrWaits
+		}
+		return nil
+	}
+	wait := DelayedWait{ID: "oneoff", Kind: DelayedOneOffRetry, At: due, OneOff: &oneOffRetryWait{Run: failed}}
+	if err := c.PersistScheduledRetry(t.Context(), wait); err != nil {
+		t.Fatal(err)
+	}
+	c.RunScheduledLimitRetry(t.Context(), wait, true)
+	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 1 || len(runs) != 1 {
+		t.Fatalf("while it waits: sends=%d runs=%+v", h.sendCount(), runs)
+	}
+	h.sendFn = func(busyCallRecord) error { return nil }
+	h.refused.Store(false)
+	waitForBusyCondition(t, 10*time.Second, "the retry in the open conversation", func() bool { return len(busyTaskRuns(c, task.ID)) == 2 })
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || runs[1].Status != RunOK {
+		t.Fatalf("sends=%d runs=%+v", h.sendCount(), runs)
+	}
+}
+
+// A run that was not taken at first waits when the conversation's turn is then refused, past the busy budget, and
+// goes in once when the conversation is open again.
+func TestDeferredRunWaitsOutsideRefusedConversation(t *testing.T) {
+	for name, first := range map[string]error{
+		"the node was busy":                   &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)},
+		"another message took Resume updates": rpc.NotSent(safetyrefusal.ErrWaits),
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			task := Task{ID: "fu-refused", Title: "Follow up", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
+				At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant"}
+			c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle})
+			c.busyBudget = func(string, int) time.Duration { return time.Nanosecond }
+			c.sched.Tasks = []Task{task}
+			h.sendFn = func(busyCallRecord) error {
+				if h.refused.CompareAndSwap(false, true) {
+					return first
+				}
+				return nil
+			}
+			c.RunDue(t.Context(), now)
+			waitForBusyCondition(t, 5*time.Second, "the first try", func() bool { return h.sendCount() == 1 })
+			settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+			if runs := busyTaskRuns(c, task.ID); len(runs) != 0 {
+				t.Fatalf("settled while it waits: %+v", runs)
+			}
+			h.sendFn = func(busyCallRecord) error { return nil }
+			h.refused.Store(false)
+			waitForBusyCondition(t, 10*time.Second, "the run in the open conversation", func() bool { return len(busyTaskRuns(c, task.ID)) > 0 })
+			if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || len(runs) != 1 || runs[0].Status != RunOK {
+				t.Fatalf("sends=%d runs=%+v", h.sendCount(), runs)
+			}
+		})
+	}
+}
+
 // A busy refusal that persists past the 30m budget settles explicitly: one RunFailed with
 // DeliveryUnknown=false and a failure alert, and the delayed dispatch is removed instead of retrying forever.
 func TestOneOffBusyBudgetExhaustedAlertsExplicitly(t *testing.T) {
@@ -611,7 +715,9 @@ func TestOneOffBusyBudgetExhaustedAlertsExplicitly(t *testing.T) {
 		ID: "fu-budget", Title: "Budget follow-up", Prompt: "follow up", Repeat: RepeatOnce, Enabled: false,
 		At: time.Now().Add(-time.Hour), LastRun: time.Now(), MachineID: "mac", SessionID: "chat-1",
 	}
-	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusWorking})
+	// An idle snapshot lets this case exercise a refusal at the node. The local
+	// still-working case is checked by TestClaimedFollowupStillBusyAfterRestart.
+	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle})
 	c.sched.Tasks = []Task{task}
 	h.sendFn = func(busyCallRecord) error { return busyRPCError("runner_still_running") }
 

@@ -49,6 +49,16 @@ func writeErrorBody(w http.ResponseWriter, status int, body map[string]any) {
 	apierr.WriteBody(w, status, body)
 }
 
+// writeWireError writes a generated wire error type with the same status, content type and request-log note as
+// writeErrorBody. The log note carries only error and code, never optional payload fields: an authorize_url holds a
+// one-time OAuth state and must not reach the request log.
+func writeWireError(w http.ResponseWriter, status int, code, message string, body any) {
+	apierr.NoteError(w, status, map[string]any{"error": message, "code": code})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
 func writeCode(w http.ResponseWriter, status int, code, msg string, extra map[string]any) {
 	body := map[string]any{"error": msg, "code": code}
 	for k, v := range extra {
@@ -182,7 +192,8 @@ type principal struct {
 	Remote netip.Addr
 	Lang   i18n.Lang
 	// Client is the caller's platform/version hint, independent of authorization.
-	Client string
+	Client         string
+	UICapabilities extwire.UICapabilities
 }
 
 type principalKey struct{}
@@ -204,13 +215,23 @@ func principalFrom(r *http.Request) principal {
 	p := principal{Hub: h.Get(extwire.HeaderHub), ID: h.Get(extwire.HeaderDevice), Name: h.Get(extwire.HeaderDeviceName), Role: h.Get(extwire.HeaderRole),
 		Paired: h.Get(extwire.HeaderPaired) == "1", Extension: h.Get(extwire.HeaderExtension),
 		Owner: h.Get(extwire.HeaderOwner) == "1", Admin: h.Get(extwire.HeaderAdmin) == "1", Lang: i18n.Lang(h.Get(extwire.HeaderLang)),
-		Client: h.Get(extwire.HeaderClient)}
+		Client: h.Get(extwire.HeaderClient), UICapabilities: extwire.ParseUICapabilities(h.Values(extwire.HeaderUICapabilities))}
 	if s := h.Get(extwire.HeaderScopes); s != "" {
 		p.Scopes = strings.Split(s, ",")
 	}
 	p.Remote, _ = netip.ParseAddr(h.Get(extwire.HeaderRemote))
-	if p.Role == "" {
-		p.Role = roleFull
+	// The assistant and extension relays use different device headers. Neither
+	// may carry a second identity or disguise an extension as a device.
+	extensions := h.Values(extwire.HeaderExtension)
+	if len(h.Values(extwire.HeaderRole)) != 1 || strings.ContainsAny(p.Role, " ,\t") ||
+		len(extensions) > 1 || len(extensions) == 1 && strings.TrimSpace(p.Extension) == "" {
+		return principal{}
+	}
+	for _, key := range []string{extwire.HeaderDevice, assistantwire.DeviceIDHeader} {
+		id := strings.TrimSpace(h.Get(key))
+		if len(h.Values(key)) > 1 || strings.Contains(id, ",") || p.Role != roleExtension && strings.HasPrefix(id, "extension:") {
+			return principal{}
+		}
 	}
 	return p
 }

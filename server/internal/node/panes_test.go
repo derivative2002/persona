@@ -11,13 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // streamingHerdr: the default herdr (Bin == "") streams and can be driven, as the fake-RPC pane tests assume.
 func streamingHerdr() {
-	observeSupport.set("", true)
-	controlSupport.set("", true)
+	classic.ObserveSupport.Set("", true)
+	classic.ControlSupport.Set("", true)
 }
 
 func paneSnapshot(cwd string) map[string]any {
@@ -148,7 +149,7 @@ func TestPaneAddressReachesOnlyTheTerminal(t *testing.T) {
 // A shell pane streams like an agent's: terminal.watch on its address starts the observe on that pane.
 func TestTerminalWatchStreamsAShellByPaneAddress(t *testing.T) {
 	streamingHerdr()
-	n := &Node{agents: map[string]host.Agent{}, procs: map[string]*assistantProc{}, state: newState(),
+	n := &Node{agents: map[string]host.Agent{}, state: newState(),
 		hosts:   herdrHosts(&herdr.Client{Bin: fakeObserveHerdr(t)}),
 		layouts: map[string]layout{host.Herdr: {panes: []host.Agent{{PaneID: "w1:p1"}}, at: time.Now()}}}
 	ctx := context.Background()
@@ -359,15 +360,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), `"abilities":{"rename":false,"close_pane":false,"split":false,"close_tab":false,"git":false,"run_here":false}`) {
 		t.Errorf("json = %s, %v", b, err)
 	}
-	if drivesScreen(&botmuxHost{}) {
+	if drivesScreen(&bmxStubHost{}) {
 		t.Error("botmux's terminals are driven by the node")
-	}
-}
-
-func TestPanesResponseJSON(t *testing.T) {
-	b, err := json.Marshal(proto.PanesResponse{Hosts: []proto.PaneHost{{Kind: "herdr", Panes: []proto.PaneItem{{Pane: "w1:p1", Terminal: "pane:w1:p1"}}}}})
-	if err != nil || !strings.Contains(string(b), `"terminal":"pane:w1:p1"`) || strings.Contains(string(b), "session_id") ||
-		strings.Contains(string(b), "abilities") { // unset abilities read as an older node's: the clients' own table
-		t.Errorf("json = %s, %v", b, err)
 	}
 }

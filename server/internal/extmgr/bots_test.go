@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -130,6 +131,8 @@ type fakeOpenAPI struct {
 	beforeRead        func(ctx context.Context, id string) // optional hook before GET /messages/:id responds
 	pins              []map[string]any                     // what GET /pins answers (its items)
 	chatModes         map[string]string                    // chat id -> chat_mode GET /chats/:id answers; others are not faked (404)
+	// extra, when set, answers the calls it takes (true) before the routes below: more of the platform for one test.
+	extra func(w http.ResponseWriter, r *http.Request, body []byte) bool
 }
 
 // chatMode makes GET /open-apis/im/v1/chats/:chat answer chat_mode (with "thread" messages for a topic chat).
@@ -159,6 +162,12 @@ func newFakeOpenAPI(t *testing.T) *fakeOpenAPI {
 		beforeBotInfo := f.beforeBotInfo
 		f.mu.Unlock()
 		p := r.URL.Path
+		f.mu.Lock()
+		extra := f.extra
+		f.mu.Unlock()
+		if extra != nil && extra(w, r, body) {
+			return
+		}
 		if p == "/open-apis/bot/v3/info" && beforeBotInfo != nil {
 			beforeBotInfo(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer t-"))
 		}
@@ -598,17 +607,17 @@ func TestBotCardPressGoesToTheAssistantWithTheOwnersAction(t *testing.T) {
 		_ = json.Unmarshal(out, &res)
 		return res, err
 	}
-	if _, err := resolve(""); !errors.Is(err, errNoOwnerAction) {
+	if _, err := resolve(""); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("no owner action: %v", err)
 	}
 	// The press's own action is taken once (the assistant answers the card in its queue then, as the owner).
 	if _, err := resolve(a.Action); err != nil {
 		t.Fatalf("the press's action: %v", err)
 	}
-	if _, err := resolve(a.Action); !errors.Is(err, errNoOwnerAction) {
+	if _, err := resolve(a.Action); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("used twice: %v", err)
 	}
-	if _, err := resolve(a.Action); !errors.Is(err, errNoOwnerAction) {
+	if _, err := resolve(a.Action); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("an owner action used twice: %v", err)
 	}
 }
@@ -618,27 +627,40 @@ func TestBotFindingDropProofRequiresVerifiedOwnerPress(t *testing.T) {
 	w.pair(t)
 	w.a.on(assistantwire.MethodFeishuAction, func(json.RawMessage) (any, error) { return nil, nil })
 	for _, tc := range []struct {
-		name, action, app, operator, chat string
-		official, forwarded, verified     bool
+		name, action, askedAt, option, msgID, app, operator, chat string
+		official, forwarded, verified                             bool
 	}{
-		{"owner button", "accept", "cli_test", "ou_me", "oc_p2p", true, true, true},
-		{"unverified transport", "accept", "cli_test", "ou_me", "oc_p2p", false, true, false},
-		{"batch", "batch_decide", "cli_test", "ou_me", "oc_p2p", true, true, false},
-		{"missing app", "accept", "", "ou_me", "oc_p2p", true, true, false},
-		{"stranger", "accept", "cli_test", "ou_other", "oc_p2p", true, false, false},
-		{"wrong app", "accept", "cli_other", "ou_me", "oc_p2p", true, false, false},
-		{"wrong chat", "accept", "cli_test", "ou_me", "oc_other", true, false, false},
+		{"owner button", "accept", "", "", "om_fixture", "cli_test", "ou_me", "oc_p2p", true, true, true},
+		{"missing message id", "accept", "", "", "", "cli_test", "ou_me", "oc_p2p", true, true, false},
+		{"overflow option", "accept", "", "opt=run", "om_fixture", "cli_test", "ou_me", "oc_p2p", true, true, true},
+		{"overflow asked_at", "accept", "", "asked_at=2026-12-14T00:00:00Z", "om_fixture", "cli_test", "ou_me", "oc_p2p", true, true, false},
+		{"briefing shortcut", "accept", "2026-01-02T08:30:00Z", "", "om_fixture", "cli_test", "ou_me", "oc_p2p", true, true, false},
+		{"unverified transport", "accept", "", "", "om_fixture", "cli_test", "ou_me", "oc_p2p", false, true, false},
+		{"batch", "batch_decide", "", "", "om_fixture", "cli_test", "ou_me", "oc_p2p", true, true, false},
+		{"missing app", "accept", "", "", "om_fixture", "", "ou_me", "oc_p2p", true, true, false},
+		{"stranger", "accept", "", "", "om_fixture", "cli_test", "ou_other", "oc_p2p", true, false, false},
+		{"wrong app", "accept", "", "", "om_fixture", "cli_other", "ou_me", "oc_p2p", true, false, false},
+		{"wrong chat", "accept", "", "", "om_fixture", "cli_test", "ou_me", "oc_other", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := w.ctx
 			if tc.official {
 				ctx = botcard.WithOfficialConnection(ctx)
 			}
+			val := map[string]any{"a": tc.action, "verified_owner_button": true}
+			if tc.askedAt != "" {
+				val["asked_at"] = tc.askedAt
+			}
+			act := map[string]any{"value": val}
+			if tc.option != "" {
+				val["_menu"] = "1"
+				act["option"] = tc.option
+			}
 			payload, err := json.Marshal(map[string]any{
 				"schema": "2.0", "header": map[string]string{"app_id": tc.app, "event_type": botcard.EventCardAction},
 				"event": map[string]any{"operator": map[string]string{"open_id": tc.operator},
-					"action":  map[string]any{"value": map[string]any{"a": tc.action, "verified_owner_button": true}},
-					"context": map[string]string{"open_chat_id": tc.chat, "open_message_id": "om_fixture"}},
+					"action":  act,
+					"context": map[string]string{"open_chat_id": tc.chat, "open_message_id": tc.msgID}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -817,17 +839,17 @@ func TestChannelAnswersNeedTheOwnersAction(t *testing.T) {
 			Method: assistantwire.InteractionsOwnerAction, Params: p})
 		return err
 	}
-	if err := resolve(""); !errors.Is(err, errNoOwnerAction) {
+	if err := resolve(""); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("no owner action: %v", err)
 	}
-	if err := resolve(h.issueOwnerAction(channel.Feishu, "ix_other")); !errors.Is(err, errNoOwnerAction) {
+	if err := resolve(h.chans.in.actions.Press(channel.Feishu, "ix_other")); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("another card's press: %v", err)
 	}
-	a := h.issueOwnerAction(channel.Feishu, "ix_plan")
+	a := h.chans.in.actions.Press(channel.Feishu, "ix_plan")
 	if err := resolve(a); err != nil {
 		t.Fatal(err)
 	}
-	if err := resolve(a); !errors.Is(err, errNoOwnerAction) {
+	if err := resolve(a); !errors.Is(err, owneraction.ErrNone) {
 		t.Fatalf("an owner action used twice: %v", err)
 	}
 }

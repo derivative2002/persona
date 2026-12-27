@@ -35,7 +35,7 @@ func (d *DB) PutConversationDeletionPages(ctx context.Context, machine, session 
 	}
 	row = sanitizedRow
 	var removed []string
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = d.fencedWriteTx(ctx, "logical_conversations", func(ctx context.Context, tx pgx.Tx) error {
 		// The pages it kept for the owner go to Recently removed, and its drafts go, in the same transaction
 		// (Dashboards, #15017). First: the pages' lock comes before any setting row's (assistant_pages.go).
 		if machine != "" && session != "" {
@@ -75,10 +75,7 @@ func (d *DB) PutConversationDeletionPages(ctx context.Context, machine, session 
 				if _, err = tx.Exec(ctx, `UPDATE settings SET value=value || jsonb_build_object($2::text,$3::jsonb || jsonb_build_object('machine_id',$4::text,'session_id',$5::text,'hidden_segment',$6::boolean)) WHERE key=$1`, ConversationDeletionsKey, conversationDeletionKey(seg.MachineID, seg.SessionID), row, seg.MachineID, seg.SessionID, seg.Ordinal > 1); err != nil {
 					return err
 				}
-				if err = dropSearchConversationTx(ctx, tx, seg.MachineID, seg.SessionID); err != nil {
-					return err
-				}
-				if err = dropConversationHistoryTx(ctx, tx, seg.MachineID, seg.SessionID); err != nil {
+				if err = dropConversationContentTx(ctx, tx, seg.MachineID, seg.SessionID); err != nil {
 					return err
 				}
 				if _, err = revokeConversationSharesTx(ctx, tx, seg.MachineID, seg.SessionID); err != nil {
@@ -98,12 +95,26 @@ func (d *DB) PutConversationDeletionPages(ctx context.Context, machine, session 
 		if _, err := tx.Exec(ctx, `DELETE FROM assistant_share_receipts WHERE machine_id=$1 AND session_id=$2`, machine, session); err != nil {
 			return err
 		}
-		if err := dropSearchConversationTx(ctx, tx, machine, session); err != nil {
-			return err
-		}
-		return dropConversationHistoryTx(ctx, tx, machine, session)
+		return dropConversationContentTx(ctx, tx, machine, session)
 	})
 	return removed, err
+}
+
+// Remove each segment's derived data in the same commit as its deletion marker.
+func dropConversationContentTx(ctx context.Context, tx pgx.Tx, machine, session string) error {
+	if err := invalidateReactionsTx(ctx, tx, machine, session, nil, true); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM conversation_pick_versions WHERE machine_id=$1 AND session_id=$2`, machine, session); err != nil {
+		return err
+	}
+	if err := dropSearchConversationTx(ctx, tx, machine, session); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, dropOwnerUtterancesSQL, machine, session); err != nil {
+		return err
+	}
+	return dropConversationHistoryTx(ctx, tx, machine, session)
 }
 
 // ConversationDeletion is an authoritative read, including when this process
@@ -124,29 +135,25 @@ func (d *DB) ConversationDeletions(ctx context.Context, machine string, sessions
 	if len(sessions) == 0 {
 		return out, nil
 	}
-	keys := make([]string, len(sessions))
-	byKey := make(map[string]string, len(sessions))
-	for i, s := range sessions {
-		keys[i] = conversationDeletionKey(machine, s)
-		byKey[keys[i]] = s
+	var raw []byte
+	err := d.pool.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, ConversationDeletionsKey).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT k, s.value -> k FROM settings s CROSS JOIN unnest($2::text[]) AS k
-		WHERE s.key = $1 AND s.value ? k`, ConversationDeletionsKey, keys)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var key string
-		var raw []byte
-		if err := rows.Scan(&key, &raw); err != nil {
-			return nil, err
-		}
-		if len(raw) > 0 && string(raw) != "null" {
-			out[byKey[key]] = raw
+	var ledger map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &ledger); err != nil {
+		return nil, err
+	}
+	for _, session := range sessions {
+		member, ok := ledger[conversationDeletionKey(machine, session)]
+		if ok && len(member) > 0 && string(member) != "null" {
+			out[session] = member
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (d *DB) ConversationDeletedID(ctx context.Context, session string) (bool, error) {
@@ -169,4 +176,29 @@ func conversationAvailableTx(ctx context.Context, tx pgx.Tx, machine, session st
 		return ErrConversationDeleted
 	}
 	return nil
+}
+
+// conversationDeletionStatusTx ensures the deletion ledger row exists, takes its shared row lock once for the whole
+// transaction, and reports which of keys are deleted in a single read. SwapSearchStage used to call
+// conversationAvailableTx once per conversation (one round trip and one FOR SHARE query each); this batches the status
+// while holding the same shared lock, so a deletion cannot commit between the status read and the swap's writes.
+func conversationDeletionStatusTx(ctx context.Context, tx pgx.Tx, keys []SearchConversationKey) (map[SearchConversationKey]bool, error) {
+	if _, err := tx.Exec(ctx, `INSERT INTO settings (key,value,updated_at) VALUES ($1,'{}',now()) ON CONFLICT (key) DO NOTHING`, ConversationDeletionsKey); err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1 FOR SHARE`, ConversationDeletionsKey).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var value map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	deleted := make(map[SearchConversationKey]bool, len(keys))
+	for _, k := range keys {
+		if _, ok := value[conversationDeletionKey(k.MachineID, k.SessionID)]; ok {
+			deleted[k] = true
+		}
+	}
+	return deleted, nil
 }

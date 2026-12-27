@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -52,6 +53,12 @@ type ControlledBackup struct {
 func NewControlledBackup(home, fromVersion, toVersion string, files []string, lang i18n.Lang) ControlledBackup {
 	return ControlledBackup{home: home, fromVersion: fromVersion, toVersion: toVersion, files: slices.Clone(files), lang: lang}
 }
+
+// ToVersion is the candidate version label the backup was taken for; the paired recovery manifest records it.
+func (a ControlledBackup) ToVersion() string { return a.toVersion }
+
+// FromVersion is the version the installation ran before the controlled switch.
+func (a ControlledBackup) FromVersion() string { return a.fromVersion }
 
 // NewManagerControlledBackup collects the standalone Manager's private configuration and keys.
 func NewManagerControlledBackup(home, fromVersion, toVersion, packageState string, lang i18n.Lang) (ControlledBackup, error) {
@@ -305,12 +312,21 @@ func (a ControlledBackup) dump(ctx context.Context, b *postgresBackend, d Contro
 		return controlledDatabase{}, err
 	}
 	err = pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var snapshot, identity string
-		if err := tx.QueryRow(ctx, `SELECT pg_export_snapshot(), system_identifier::text || '/' || current_database() FROM pg_control_system()`).Scan(&snapshot, &identity); err != nil {
+		identity, err := db.SnapshotIdentity(ctx, tx)
+		if err != nil {
 			return err
 		}
 		if identity != d.identity {
 			return errors.New("backup database is different from the verified active database")
+		}
+		if a.standalone {
+			if err := db.RequirePrivateManagerDatabase(ctx, tx); err != nil {
+				return err
+			}
+		}
+		var snapshot string
+		if err := tx.QueryRow(ctx, `SELECT pg_export_snapshot()`).Scan(&snapshot); err != nil {
+			return err
 		}
 		// pg_dump must import this snapshot, so a different server selected by libpq cannot produce the archive.
 		return writeControlledFile(filepath.Join(staging, dump), func(w io.Writer) error {
@@ -430,8 +446,9 @@ func CheckControlledClients() error {
 	return nil
 }
 
-// RotateControlledBackups keeps the three most recent published snapshots in the private cutover directory.
-func RotateControlledBackups(root string) error {
+// RotateControlledBackups keeps the newest three published snapshots and the unfinished attempt's recovery set.
+// Its timestamp can predate all three if the clock moved backwards.
+func RotateControlledBackups(root, active string) error {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
@@ -447,8 +464,10 @@ func RotateControlledBackups(root string) error {
 		}
 		if keep > 0 {
 			keep--
-		} else if err := os.RemoveAll(dir); err != nil {
-			return err
+		} else if dir != filepath.Clean(active) {
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
 		}
 	}
 	return secretkey.SyncDir(root)

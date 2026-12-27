@@ -3,6 +3,8 @@ package kb
 import (
 	"fmt"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // updatePerson is a person's read-modify-write: under personMu it reads people/<id>/meta.json again, lets f change the
@@ -33,10 +35,11 @@ func (s *Store) updatePerson(id string, manual bool, create func() *Person, f fu
 	if !f(p) {
 		return p, false, nil
 	}
-	if err := s.putEntity(KindPerson, id, p, &p.Tagging, manual, replay...); err != nil {
+	written, err := s.putEntityWritten(KindPerson, id, p, &p.Tagging, manual, replay...)
+	if err != nil {
 		return p, false, err
 	}
-	return p, true, nil
+	return p, written, nil
 }
 
 // externalPeople is a roster view; it never removes historical associations from metadata.
@@ -52,10 +55,15 @@ func (e *Engine) externalPeople(ids []string) []string {
 }
 
 func (e *Engine) notePersonNote(c *Chat, name, note string) {
+	_, _ = e.notePersonNoteWritten(c, name, note)
+}
+
+func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (string, bool) {
 	name, note = strings.TrimSpace(name), strings.TrimSpace(note)
 	if name == "" || note == "" {
-		return
+		return "", false
 	}
+	normalized := oneLine(note)
 	for _, pid := range c.People {
 		named := false
 		p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
@@ -63,23 +71,38 @@ func (e *Engine) notePersonNote(c *Chat, name, note string) {
 				return false
 			}
 			if named = p.Name == name; named {
-				p.Note = oneLine(note)
+				if p.Note == normalized {
+					return false
+				}
+				p.Note = normalized
 			}
 			return named
 		})
 		if named {
 			if written {
 				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+				return p.ID, true
 			}
-			return
+			return p.ID, false
 		}
 	}
+	return "", false
 }
 
 // WritePersonSummary renders people/<id>/summary.md from what is known (no model call): who, where, which projects,
 // and the DM's context.
 func (e *Engine) WritePersonSummary(pid string) {
 	_ = e.writePersonSummary(pid)
+}
+
+// refreshGroupMemberSummaries updates existing summary.md files for people in a group whose name or presence on disk
+// just changed. Callers must not hold chatMu or personMu.
+func (e *Engine) refreshGroupMemberSummaries(people []string) {
+	for _, pid := range people {
+		if fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			e.WritePersonSummary(pid)
+		}
+	}
 }
 
 func (e *Engine) writePersonSummary(pid string) error {
@@ -95,9 +118,14 @@ func (e *Engine) writePersonSummary(pid string) error {
 		return err
 	}
 	var b strings.Builder
+	lang := e.ownerLang()
+	owner := strings.TrimSpace(e.ownerName())
+	if owner == "" {
+		owner = i18n.T(lang, "hub-kb.person_owner_fallback")
+	}
 	fmt.Fprintf(&b, "# %s\n\n", p.Name)
 	if p.Pinned != "" {
-		fmt.Fprintf(&b, "## 已确认的事实\n%s\n\n", p.Pinned)
+		fmt.Fprintf(&b, "%s\n%s\n\n", i18n.T(lang, "hub-kb.person_confirmed_facts"), p.Pinned)
 	}
 	if p.Note != "" {
 		fmt.Fprintf(&b, "%s\n\n", p.Note)
@@ -107,10 +135,14 @@ func (e *Engine) writePersonSummary(pid string) error {
 	}
 	b.WriteString(profilesMarkdown(profiles)) // the writers' profiles, each part under its own heading (profile.go)
 	if p.Importance != "" {
-		fmt.Fprintf(&b, "重要级 %s · 与我相关性 %d · %s\n\n", p.Importance, p.Relevance, strings.Join(p.Tags, " "))
+		b.WriteString(i18n.T(lang, "hub-kb.person_relevance", i18n.Args{
+			"importance": p.Importance, "owner": owner, "relevance": p.Relevance, "tags": strings.Join(p.Tags, " "),
+		}))
+		b.WriteString("\n\n")
 	}
 	if len(p.Projects) > 0 {
-		b.WriteString("## 项目\n")
+		b.WriteString(i18n.T(lang, "hub-kb.person_projects"))
+		b.WriteString("\n")
 		for _, slug := range p.Projects {
 			if pr, ok := e.Store.Project(slug); ok {
 				// Keep progress on the project so each compression does not rewrite every member's summary.
@@ -120,7 +152,8 @@ func (e *Engine) writePersonSummary(pid string) error {
 		b.WriteString("\n")
 	}
 	if len(p.Chats) > 0 {
-		b.WriteString("## 会话\n")
+		b.WriteString(i18n.T(lang, "hub-kb.person_chats"))
+		b.WriteString("\n")
 		for _, cid := range p.Chats {
 			if c, ok := e.Store.Chat(cid); ok {
 				oneLine := c.OneLine
@@ -136,7 +169,7 @@ func (e *Engine) writePersonSummary(pid string) error {
 	for _, cid := range p.Chats {
 		if c, ok := e.Store.Chat(cid); ok && (c.Kind == "dm" || c.Kind == "mail") {
 			if sum := strings.TrimSpace(e.Store.Summary(KindChat, cid)); sum != "" {
-				fmt.Fprintf(&b, "## 和我的私聊\n%s\n", strings.TrimPrefix(sum, "# "+c.Name+"\n\n"))
+				fmt.Fprintf(&b, "%s\n%s\n", i18n.T(lang, "hub-kb.person_private_chats", i18n.Args{"owner": owner}), strings.TrimPrefix(sum, "# "+c.Name+"\n\n"))
 			}
 		}
 	}

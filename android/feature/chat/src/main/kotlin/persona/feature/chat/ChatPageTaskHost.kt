@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import persona.core.contracts.Interaction
@@ -60,8 +61,11 @@ internal fun rememberChatPageTaskHost(
     val taskCards = remember(allRequests, taps.resolved) { taps.shown(allRequests) }
     val currentOnNotice by rememberUpdatedState(onNotice)
     val currentOnOpenSession by rememberUpdatedState(chrome.onOpenSession)
+    val currentOnOpenTerminal by rememberUpdatedState(chrome.onOpenTerminal)
+    val hasOpenTerminal = chrome.onOpenTerminal != null
     val currentOnOpenSetup by rememberUpdatedState(chrome.onOpenSetup)
     val hasOpenSetup = chrome.onOpenSetup != null
+    val currentOnAskDecisionInChat by rememberUpdatedState(chrome.onAskDecisionInChat)
     val namespace = GroupKeys.namespaceOf(key.machineId)
     val hostSessions = remember(tasks != null, namespace, sessionList, taskAgentSessions) {
         if (tasks == null) emptyList()
@@ -91,8 +95,8 @@ internal fun rememberChatPageTaskHost(
     val feedback = persona.core.designsystem.LocalAppFeedback.current
     val taskHost = remember(
         tasks, key, namespace, hostSessions, hostMachines, machineDisplayNames, hostPending,
-        manager, backgroundRecords, hasOpenSetup, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
-        chrome.collaborationRolesEnabled,
+        manager, backgroundRecords, hasOpenSetup, hasOpenTerminal, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
+        chrome.collaborationRolesEnabled, currentOnAskDecisionInChat,
     ) {
         tasks?.let { store ->
             AssistantTaskHost(
@@ -126,6 +130,8 @@ internal fun rememberChatPageTaskHost(
                 onOpenSetup = if (hasOpenSetup) { page: persona.core.contracts.BriefSetupPage -> currentOnOpenSetup?.invoke(page, manager) } else null,
                 review = chrome.review,
                 collaborationRolesEnabled = chrome.collaborationRolesEnabled,
+                onOpenTerminal = if (hasOpenTerminal) { k: SessionKey -> currentOnOpenTerminal?.invoke(GroupKeys.key(k, namespace)) } else null,
+                onAskDecisionInChat = currentOnAskDecisionInChat,
             )
         }
     }
@@ -140,3 +146,11 @@ internal class ChatPageTaskHost(
 /** A Today-card button writes from data the app read; it is not the user's typed words. */
 internal suspend fun sendTodayCardMessage(sender: MessageSender, key: SessionKey, text: String, clientMessageId: String) =
     sender.send(key, text, clientMessageId, null, null, null, MessageVia.Card)
+
+/** Whether a task is routed to this session, following the task store as it changes. */
+@Composable
+internal fun isRoutedToTask(store: TasksStore, sessionId: String): Boolean {
+    val routes by store.routes.collectAsStateWithLifecycle()
+    val todos by store.todos.collectAsStateWithLifecycle()
+    return routedTask(routes, todos, sessionId) != null
+}

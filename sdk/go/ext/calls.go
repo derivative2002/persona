@@ -24,6 +24,9 @@ type MethodFunc func(ctx context.Context, params json.RawMessage) (any, error)
 // wire.ConnectorThreadPage): params that do not decode are refused.
 func Method[P, R any](f func(ctx context.Context, p P) (R, error)) MethodFunc {
 	return func(ctx context.Context, raw json.RawMessage) (any, error) {
+		if f == nil {
+			return nil, UnknownMethod("")
+		}
 		var p P
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -51,7 +54,7 @@ func (m Methods) For(contributions ...string) Handler {
 			return nil, NoContribution(c)
 		}
 		f, ok := m[method]
-		if !ok {
+		if !ok || f == nil {
 			return nil, UnknownMethod(method)
 		}
 		return f(ctx, params)
@@ -69,6 +72,11 @@ const ConnectorNamespace = "connector"
 // and the optional repo.describe and repo.pr_status (schema/extension/repository.schema.json), with the repository_providers item's id as the
 // contribution. A provider answers them with ext.Methods under this namespace.
 const RepositoryNamespace = "repo"
+
+// DeployNamespace is the deployment_verifiers extension point's: the manager asks deploy.check
+// (schema/extension/deployment.schema.json), with the deployment_verifiers item's id as the contribution.
+// A verifier answers it with ext.Methods under this namespace.
+const DeployNamespace = "deploy"
 
 // OffloadNamespace is the disk_offload extension point's: the manager asks offload.inventory, offload.run, offload.job
 // and the optional offload.cancel (schema/extension/offload.schema.json), with the disk_offload item's id as the
@@ -268,6 +276,7 @@ func (h *Hub) KBOwner(ctx context.Context) (wire.KBOwner, error) {
 // Model configuration, which the user chooses; no key and no budget. With JSONSchema the result's JSON has the answer
 // decoded. Errors carry wire.ModelErrorCode* or permission_denied; model_paused (wire.ModelPause) is worth trying
 // again after its until, model_refused (wire.ModelRefusal) is not: the same input is declined again.
+// With wire.HubCapabilityModelCacheSystem, set CacheSystem to request caching of a stable system prompt.
 // With wire.HubCapabilityModelCandidateEffort, use Candidates in place of Models to set each model's effort.
 // The result and failed attempts report only explicitly requested levels that took effect.
 func (h *Hub) ModelComplete(ctx context.Context, p wire.ModelCompleteParams) (wire.ModelCompleteResult, error) {
@@ -329,6 +338,12 @@ func (h *Hub) MachineUsageSnapshot(ctx context.Context, params wire.MachineUsage
 
 func (h *Hub) RunReview(ctx context.Context, params wire.ReviewRunParams) (wire.ReviewRunResult, error) {
 	return callHub[wire.ReviewRunResult](ctx, h, "review.run", params)
+}
+
+// MachinesExec executes one bounded command on a confirmed, online computer after the owner approves it on a
+// confirmation card (permission machines.exec, granted by name only; #16741).
+func (h *Hub) MachinesExec(ctx context.Context, p wire.MachinesExecParams) (wire.MachinesExecResult, error) {
+	return callHub[wire.MachinesExecResult](ctx, h, "machines.exec", p)
 }
 
 // BrowserMachines lists computers that have a browser backend enabled (permission browser.run; #12866).

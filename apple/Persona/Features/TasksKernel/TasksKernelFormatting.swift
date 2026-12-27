@@ -5,19 +5,79 @@ import PersonalTodos
 import SwiftUI
 import TasksKernel
 
+/// Resolved top-level state for the Tasks surface on iOS (`tasks-kernel` GA, #31885).
+/// Core Tasks is the default on supporting managers; older hubs show read-only upgrade guidance
+/// and unknown capabilities strictly forbid blind writes (no fallback to the legacy writable To-dos shell).
+nonisolated enum TasksKernelState: Equatable, Sendable {
+    /// Target manager capability is not yet loaded or could not be confirmed: read-only, zero blind writes.
+    case capabilityUnknown
+    /// Target manager is online and omits `tasks_contracts_v1` (or transport unavailable): read-only upgrade notice.
+    case upgradeRequired
+    /// Target manager is offline: read-only offline notice, zero writes.
+    case assistantOffline
+    /// Target manager supports `tasks_contracts_v1` (`readOnly` or `readWrite`): Core Tasks active (plus Personal To-dos if enabled).
+    case active
+}
+
 /// Pure routing, formatting, and presentation helpers for TasksKernel & PersonalTodos (P4: no per-body allocations).
 nonisolated enum TasksKernelRouting {
-    /// Decides whether the TasksKernel UI should handle this Hub/manager scope or smoothly fall back to legacy `TodosView`.
-    /// Falls back to legacy when the Hub does not advertise `tasks_contracts_v1` and Personal To-dos is not available.
-    static func shouldFallbackToLegacy(core: TaskReadAccess, personal: TaskModuleAccess) -> Bool {
-        if core.canRead || core == .offline { return false }
-        if personal == .available { return false }
-        return core == .unavailable
+    /// Resolves the GA Tasks surface state from transport availability and manager capabilities.
+    static func resolveState(
+        hasTransport: Bool,
+        core: TaskReadAccess,
+        personal: TaskModuleAccess
+    ) -> TasksKernelState {
+        guard hasTransport else { return .upgradeRequired }
+        switch core {
+        case .readWrite, .readOnly:
+            return .active
+        case .offline:
+            return .assistantOffline
+        case .unavailable:
+            return personal == .available ? .active : .upgradeRequired
+        case .unannounced:
+            return personal == .available ? .active : .capabilityUnknown
+        }
     }
 
-    /// Whether the Hub's hello features already rule out `tasks_contracts_v1` before the roster request returns.
-    static func helloLacksContracts(_ features: Set<String>) -> Bool {
-        !features.isEmpty && !features.contains("tasks_contracts_v1") && !features.contains("module.personal-todos")
+    /// Resolves which split surface renders on an active Tasks Kernel session.
+    /// Collapses single-home to Core Tasks whenever `module.personal-todos` is off unless explicit setup was requested (calendar).
+    static func resolveSurface(
+        requested: TasksKernelSurface,
+        allowsPersonalSetup: Bool,
+        coreAccess: TaskReadAccess,
+        hasPersonalStore: Bool
+    ) -> TasksKernelSurface {
+        switch requested {
+        case .personal:
+            if hasPersonalStore { return .personal }
+            if allowsPersonalSetup && coreAccess.canRead { return .personal }
+            return .core
+        case .core:
+            if !coreAccess.canRead && hasPersonalStore { return .personal }
+            return .core
+        }
+    }
+
+    enum DetailRoute: Equatable {
+        case core(CoreTaskDetailRoute)
+        case personal(PersonalTodoDetailRoute)
+    }
+
+    /// A detail ID belongs to the requested side even when the workspace is showing the other list.
+    @MainActor static func detailRoute(
+        for request: TodosSurfaceRequest, manager: TaskManagerID?,
+        hasCoreStore: Bool, hasPersonalStore: Bool
+    ) -> DetailRoute? {
+        guard let id = request.detail else { return nil }
+        switch request.surface {
+        case .core:
+            guard let manager, hasCoreStore else { return nil }
+            return .core(CoreTaskDetailRoute(address: TaskAddress(manager: manager, id: TaskID(id))))
+        case .personal:
+            guard hasPersonalStore else { return nil }
+            return .personal(PersonalTodoDetailRoute(itemID: PersonalTodoID(rawValue: id)))
+        }
     }
 
     /// Whether the Core Tasks page offers the List / Board switch for Task Workspace.
@@ -119,18 +179,82 @@ nonisolated enum TasksKernelFormat {
         }
     }
 
-    /// The status chip's words (#24266): why an idle task is idle when the hub says, so work an Agent already did does
-    /// not read "Idle"; else the phase. A task nobody has started, an older hub (no `idle`) and a reason this build does
-    /// not know keep the phase's word. Each reason uses the words iOS already has for it.
+    static func needsKindTitle(_ kind: CoreTaskNeedsKind) -> String? {
+        switch kind {
+        case .decision: return String(localized: "Make a decision [Tasks Kernel]")
+        case .verify: return String(localized: "Ready to check [Tasks Kernel]")
+        case .retry: return String(localized: "Didn't Start")
+        case .signin: return String(localized: "Sign in again [Tasks Kernel]")
+        case .stepsProposed: return String(localized: "Confirm steps [Tasks Kernel]")
+        case .duplicate: return String(localized: "Check duplicate [Tasks Kernel]")
+        case .question: return String(localized: "Answer question [Tasks Kernel]")
+        case .plan: return String(localized: "Approve plan [Tasks Kernel]")
+        case .tool: return String(localized: "Approve action [Tasks Kernel]")
+        case .secret: return String(localized: "Password or key [Tasks Kernel]")
+        case .form: return String(localized: "Fill in form [Tasks Kernel]")
+        case .unknown: return nil
+        }
+    }
+
+    /// The status chip's words (#24266): why an idle task is idle or what a needs-you task asks when the hub says;
+    /// else the phase. A task nobody has started, an older hub (no `idle`/`needs`) and a value this build does not
+    /// know keep the phase's word.
     static func statusTitle(_ summary: TaskSummary) -> String {
-        guard summary.phase == .idle, let idle = summary.idle else { return phaseTitle(summary.phase) }
-        switch idle.reason {
-        case .queued: return String(localized: "Queued [Tasks Kernel]")
-        case .startFailed: return String(localized: "Didn't Start")
-        case .finished: return StateName.followUp.text
-        case .stopped: return String(localized: "Nobody is working on this")
-        case .computerOffline: return String(localized: "Computer Offline [Tasks Kernel]")
-        case .notStarted, .unknown: return phaseTitle(summary.phase)
+        switch summary.phase {
+        case .idle:
+            guard let idle = summary.idle else { return phaseTitle(summary.phase) }
+            switch idle.reason {
+            case .queued: return String(localized: "Queued [Tasks Kernel]")
+            case .startFailed: return String(localized: "Didn't Start")
+            case .finished: return StateName.followUp.text
+            case .stopped: return String(localized: "Nobody is working on this")
+            case .computerOffline: return String(localized: "Computer Offline [Tasks Kernel]")
+            case .notStarted, .unknown: return phaseTitle(summary.phase)
+            }
+        case .needsYou:
+            if let kind = summary.needs?.kind, let title = needsKindTitle(kind) {
+                return title
+            }
+            return phaseTitle(summary.phase)
+        default:
+            return phaseTitle(summary.phase)
+        }
+    }
+
+    /// Direction or project label for a Core Task row: prefers `effectiveDirectionName`, falls back to `project`.
+    static func scopeLabel(_ summary: TaskSummary) -> String? {
+        if let direction = summary.effectiveDirectionName?.trimmingCharacters(in: .whitespacesAndNewlines), !direction.isEmpty {
+            return direction
+        }
+        if let project = summary.project?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty {
+            return project
+        }
+        return nil
+    }
+
+    private static func nonEmptyTimestamp(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Phase-relevant activity timestamp for a Core Task row, falling back to `updatedAt` on older managers or missing
+    /// phase timestamps.
+    static func activityTimestamp(_ summary: TaskSummary) -> String {
+        switch summary.phase {
+        case .cancelled:
+            return nonEmptyTimestamp(summary.cancelledAt) ?? nonEmptyTimestamp(summary.doneAt) ?? summary.updatedAt
+        case .done:
+            return nonEmptyTimestamp(summary.doneAt) ?? summary.updatedAt
+        case .needsYou:
+            return nonEmptyTimestamp(summary.needs?.since) ?? summary.updatedAt
+        case .working:
+            return nonEmptyTimestamp(summary.working?.since) ?? summary.updatedAt
+        case .idle:
+            return nonEmptyTimestamp(summary.idle?.since) ?? summary.updatedAt
+        case .waiting, .pendingReview, .unknown:
+            return summary.updatedAt
         }
     }
 
@@ -351,6 +475,13 @@ nonisolated enum TasksKernelFormat {
         }
     }
 
+    /// The `due.next_boundary` instant to schedule a list reload for: forwarded independently of whether
+    /// `personalDueSections` rendered any rows, so an all-Someday Active list still reloads when a snoozed item
+    /// wakes up.
+    static func personalDueBoundary(_ due: TodoBoardDue?) -> String? {
+        due?.nextBoundary
+    }
+
     /// A day as this device keeps a page's calendar position (#24893): "yyyy-MM-dd" in `calendar`, nil for none or
     /// one it cannot read. Noon, so a daylight-saving midnight never moves it a day.
     static func storedDay(_ text: String, calendar: Calendar = .current) -> Date? {
@@ -400,6 +531,14 @@ nonisolated enum TasksKernelFormat {
             }
         }
         return (active, someday, done)
+    }
+
+    /// A list that stays on screen though reading it again failed: as of when it is, and why.
+    static func notUpdated(since readAt: Date?, _ error: any Error) -> String {
+        guard let readAt else { return errorMessage(error) }
+        let when = Calendar.current.isDateInToday(readAt) ? readAt.formatted(date: .omitted, time: .shortened)
+            : readAt.formatted(date: .abbreviated, time: .shortened)
+        return String(localized: "Not updated. This list is from \(when). [Tasks Kernel]") + "\n" + errorMessage(error)
     }
 
     /// Plain-language error copy for everyday users (Super Rule 4 & 5).

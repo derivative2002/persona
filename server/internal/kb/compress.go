@@ -2,6 +2,7 @@ package kb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/aiwire"
@@ -37,7 +38,8 @@ func jsonMaxNoThinking(ctx context.Context, m Model, system, user string, maxTok
 // only a config (a live check of the recordings' writers, which are outside this package and the core's client).
 func NewModel(cfg aiwire.Config) Model { return ai.New(cfg) }
 
-// When a chat is due for compression: enough new messages, or some new ones and a quiet while.
+// When a chat is due for compression: enough new messages, or some new ones and a quiet while (and the pacing's
+// least interval since its last compression, pacing.go).
 const (
 	compressBatch = 50
 	compressQuiet = 10 * time.Minute
@@ -50,10 +52,17 @@ const (
 const (
 	compressRetry    = 10 * time.Minute
 	compressRetryMax = 6 * time.Hour
-	// compressBackoffRev is bumped when a fix resolves systemic truncation failures so prior persisted backoffs
-	// clear once on startup without discarding future non-truncation backoffs.
-	compressBackoffRev    = 1
+	// Deterministic JSON/format decode failures use a bounded short retry window so a bad reply does not spam every
+	// round, yet never enters multi-hour exponential backoff.
+	compressFormatRetry    = 5 * time.Minute
+	compressFormatRetryMax = 30 * time.Minute
+	// compressBackoffRev is bumped when a fix resolves systemic compression failures so prior persisted backoffs
+	// clear once on startup without discarding future unrelated backoffs.
+	// 1: systemic truncation failures (thinking budget);
+	// 2: non-string importance decode errors and format-error backoff classification.
+	compressBackoffRev    = 2
 	compressFailTruncated = "truncated"
+	compressFailFormat    = "format"
 )
 
 // retryWait is how long work waits after its failures-th failure in a row: compressRetry, doubled per further failure,
@@ -68,14 +77,58 @@ func retryWait(failures int) time.Duration {
 	return compressRetryMax
 }
 
+func compressRetryWait(failures int, reason string) time.Duration {
+	if reason == compressFailFormat {
+		if n := failures - 1; n >= 0 && n < 16 {
+			return min(compressFormatRetry<<n, compressFormatRetryMax)
+		}
+		if failures <= 0 {
+			return compressFormatRetry
+		}
+		return compressFormatRetryMax
+	}
+	return retryWait(failures)
+}
+
+func classifyCompressFailure(err error) string {
+	if errors.Is(err, ai.ErrTruncated) {
+		return compressFailTruncated
+	}
+	if isCompressFormatError(err) {
+		return compressFailFormat
+	}
+	return ""
+}
+
+func isCompressFormatError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ai.ErrNoObject) || errors.Is(err, ai.ErrUnterminated) {
+		return true
+	}
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &typeErr) || errors.As(err, &syntaxErr)
+}
+
+func shouldClearCompressBackoff(c *Chat) bool {
+	if c.Pending == 0 || (c.CompressFailures == 0 && c.CompressRetryAt.IsZero()) {
+		return false
+	}
+	return c.CompressBackoffRev < compressBackoffRev ||
+		c.CompressFailReason == compressFailTruncated ||
+		c.CompressFailReason == compressFailFormat
+}
+
 var importanceRe = lazyre.New(`^P[0-3]$`)
 
 type chatDigest struct {
-	Summary    string     `json:"summary"`
-	OneLine    string     `json:"one_line"`
-	Importance string     `json:"importance"`
-	Relevance  modelScore `json:"relevance"`
-	Tags       []string   `json:"tags"`
+	Summary    string          `json:"summary"`
+	OneLine    string          `json:"one_line"`
+	Importance modelImportance `json:"importance"`
+	Relevance  modelScore      `json:"relevance"`
+	Tags       []string        `json:"tags"`
 	Projects   []struct {
 		Name    string   `json:"name"`
 		Kind    string   `json:"kind"`
@@ -89,14 +142,21 @@ type chatDigest struct {
 	} `json:"people"`
 }
 
-// DueForCompression lists chats with news to fold into their summary.
+// DueForCompression lists chats with news to fold into their summary: enough new messages (the pacing's chat_min_lines,
+// 50), or some that have been quiet a while, once the chat's last compression is the pacing's chat_min_interval ago
+// (pacing.go). A chat that waits keeps its pending messages; they go into its next compression. A compression that
+// stopped short of its pending messages goes on at once (CompressMore); one that lost a race with messages archived
+// while it ran counts its line threshold from there and is due again once the chat is quiet (CompressRaced): a chat in
+// the middle of a burst is not compressed again at every round only to lose the race again.
 func (e *Engine) DueForCompression(now time.Time) []*Chat {
+	pace := e.pacing()
 	var out []*Chat
 	for _, c := range e.Store.Chats() {
 		if c.Pending == 0 || now.Before(c.CompressRetryAt) {
 			continue
 		}
-		if c.Pending >= compressBatch || now.Sub(c.LastAt) >= compressQuiet || c.CompressedAt.IsZero() && now.Sub(c.Created) >= compressQuiet {
+		quiet := now.Sub(c.LastAt) >= compressQuiet || c.CompressedAt.IsZero() && now.Sub(c.Created) >= compressQuiet
+		if c.CompressMore || c.Pending-c.CompressRaced >= pace.lines() || quiet && (c.CompressRaced > 0 || pace.chatDue(c, now)) {
 			out = append(out, c)
 		}
 	}
@@ -117,12 +177,29 @@ func samePendingWork(current, snapshot *Chat) bool {
 // settleCompression advances only when no live pending work changed while the
 // model judged its snapshot. The minute boundary and pending count move together
 // for both a successful summary and a refusal; unseen IDs must remain readable.
-func settleCompression(current, snapshot *Chat) bool {
+// A window that stopped short (compress_window.go) moves the boundary to where it
+// stopped and leaves the rest pending, to go on at once through the same backlog
+// (CompressUntil). One that read its whole backlog leaves what was written since
+// (from the bound on) to the pacing. A snapshot that lost the race leaves both,
+// records the pending count it lost at (CompressRaced) and ends the backlog's run:
+// the next pass, when it is due again, starts a backlog of its own.
+func settleCompression(current, snapshot *Chat, w compressWindow) bool {
+	current.CompressMore, current.CompressUntil = false, time.Time{}
 	if !samePendingWork(current, snapshot) {
+		current.CompressRaced = current.Pending
 		return false
 	}
-	current.Pending = 0
-	current.CoveredUntil = snapshot.LastAt.Add(time.Minute)
+	current.CompressRaced = 0
+	// What is left is at most what the window did not read, and at most what was pending: coverage reopened far back
+	// reads again messages that were summarized before.
+	if left := min(current.Pending, w.rest+w.after); left > 0 {
+		current.Pending, current.CoveredUntil = left, w.until
+		if w.rest > 0 {
+			current.CompressMore, current.CompressUntil = true, w.bound
+		}
+		return true
+	}
+	current.Pending, current.CoveredUntil = 0, snapshot.LastAt.Add(time.Minute)
 	return true
 }
 
@@ -130,7 +207,7 @@ func settleCompression(current, snapshot *Chat) bool {
 // log. A refused snapshot is settled without a summary only when no new live work arrived; otherwise that work stays
 // eligible for another judgment. Any other failure puts the chat off (compressRetry). A paused connection, no model set
 // up and an ended run change nothing: the chat stays due.
-func (e *Engine) compressFailed(ctx context.Context, c *Chat, err error) error {
+func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, err error) error {
 	if deferred(ctx, err) {
 		return err
 	}
@@ -144,7 +221,7 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, err error) error {
 		return err
 	}
 	if errors.Is(err, ai.ErrRefused) {
-		settled := settleCompression(current, c)
+		settled := settleCompression(current, c, w)
 		current.CompressFailures, current.CompressRetryAt, current.CompressFailReason = 0, time.Time{}, ""
 		current.CompressBackoffRev = compressBackoffRev
 		if perr := e.Store.PutChat(current); perr != nil {
@@ -156,14 +233,11 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, err error) error {
 		return fmt.Errorf("%w: skipped its messages up to %s", err, c.LastAt.UTC().Format(time.RFC3339))
 	}
 	current.CompressFailures++
-	wait := retryWait(current.CompressFailures)
-	current.CompressRetryAt = time.Now().Add(wait)
+	reason := classifyCompressFailure(err)
+	wait := compressRetryWait(current.CompressFailures, reason)
+	current.CompressRetryAt = e.now().Add(wait)
 	current.CompressBackoffRev = compressBackoffRev
-	if errors.Is(err, ai.ErrTruncated) {
-		current.CompressFailReason = compressFailTruncated
-	} else {
-		current.CompressFailReason = ""
-	}
+	current.CompressFailReason = reason
 	if perr := e.Store.PutChat(current); perr != nil {
 		return perr
 	}
@@ -171,17 +245,15 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, err error) error {
 }
 
 // ClearStaleCompressBackoff clears persisted compression backoff once on startup for pending chats whose backoff
-// predates compressBackoffRev or was caused by output truncation, so backlog chats re-run immediately after a fix.
+// predates compressBackoffRev or was caused by output truncation or a JSON/format decode failure, so backlog chats
+// re-run immediately after a fix or restart.
 func (e *Engine) ClearStaleCompressBackoff() int {
 	if e.Store.ReadOnly() {
 		return 0
 	}
 	var ids []string
 	for _, c := range e.Store.Chats() {
-		if c.Pending == 0 || (c.CompressFailures == 0 && c.CompressRetryAt.IsZero()) {
-			continue
-		}
-		if c.CompressBackoffRev < compressBackoffRev || c.CompressFailReason == compressFailTruncated {
+		if shouldClearCompressBackoff(c) {
 			ids = append(ids, c.ID)
 		}
 	}
@@ -193,8 +265,7 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 			continue
 		}
 		cur, ok := e.Store.Chat(id)
-		if !ok || cur.Pending == 0 || (cur.CompressFailures == 0 && cur.CompressRetryAt.IsZero()) ||
-			(cur.CompressBackoffRev >= compressBackoffRev && cur.CompressFailReason != compressFailTruncated) {
+		if !ok || !shouldClearCompressBackoff(cur) {
 			e.Store.chatMu.Unlock()
 			continue
 		}
@@ -231,6 +302,21 @@ func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
 	return true, nil
 }
 
+// timelineAt dates the timeline lines a compression of c adds (#38893): when the messages it read were written, not
+// when it ran. That is the newest minute its window read, else the chat's last message (a first compression reads its
+// newest history, up to that message), and never later than now; a chat with neither gets now. A backlog compressed
+// late (a model that failed for hours, a knowledge base switched on over old history) keeps each update on its own day.
+func timelineAt(c *Chat, w compressWindow, now time.Time) time.Time {
+	at := w.newest
+	if at.IsZero() {
+		at = c.LastAt
+	}
+	if at.IsZero() || at.After(now) {
+		return now
+	}
+	return at
+}
+
 // Compress folds a chat's new messages into its summary and tags, then evolves the projects and people it mentions.
 func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	current, ok := e.Store.Chat(c.ID)
@@ -241,7 +327,13 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	if e.Model == nil {
 		return nil
 	}
+	// The first compression reads the chat's recent history, the newest that fits one call; every later one reads its
+	// pending messages, oldest first and all of them, in as many calls as it takes (compress_window.go): a backlog's
+	// later calls read up to where it ended (CompressUntil).
 	from := c.CoveredUntil
+	var news string
+	var w compressWindow
+	var err error
 	if from.IsZero() {
 		from = c.Created.AddDate(0, 0, -30)
 		// A Moments post is archived when it first concerns me, often long after it was written: the 30 days before
@@ -250,28 +342,39 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		if c.Kind == "moment" {
 			from = c.Created.AddDate(-1, 0, 0)
 		}
+		news, err = e.Store.readSince(c.ID, from, compressInput)
+	} else {
+		var bound time.Time
+		if c.CompressMore {
+			bound = c.CompressUntil
+		}
+		news, w, err = e.Store.readPending(c.ID, from, bound, compressInput)
 	}
-	news, err := e.Store.readSince(c.ID, from, compressInput)
 	if err != nil {
-		return e.compressFailed(ctx, c, err)
+		return e.compressFailed(ctx, c, w, err)
 	}
 	if strings.TrimSpace(news) == "" {
 		_, err := e.putCompressed(c, func(cur *Chat) {
-			if samePendingWork(cur, c) {
-				cur.Pending = 0
+			switch {
+			case w.after > 0: // the rest of the backlog is gone (removed meanwhile): what came after it waits
+				settleCompression(cur, c, w)
+			case samePendingWork(cur, c):
+				cur.Pending, cur.CompressMore, cur.CompressUntil, cur.CompressRaced = 0, false, time.Time{}, 0
 			}
 		})
 		return err
 	}
 	owner := e.knowledgeOwner()
+	summary := e.Store.Summary(KindChat, c.ID)
 	in := prompts.RenderKBCompressInput(prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
-		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(), Tags: e.TopTags(40), Summary: e.Store.Summary(KindChat, c.ID), News: news})
+		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(strings.Join([]string{c.Name, c.Pinned, summary, news}, "\n")),
+		Tags: e.TopTags(40), Summary: summary, News: news})
 
 	var d chatDigest
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.compress"), prompts.RenderKBCompress(owner), in, 4000, &d); err != nil {
-		return e.compressFailed(ctx, c, err)
+		return e.compressFailed(ctx, c, w, err)
 	}
 	fresh, ok := e.Store.Chat(c.ID)
 	if !ok { // forgotten while the model wrote (ForgetSource): not written back
@@ -280,25 +383,38 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	// Whether compression links the chat goes by the chat as it is now: a lock made while the model wrote counts.
 	link := !heldOffProjects(fresh)
 	started := *c // the chat as the model read it; c gets what compression decides, and only that is written back
-	now := time.Now().UTC()
+	now := e.now().UTC()
 	if strings.TrimSpace(d.Summary) != "" {
 		if err := e.Store.PutSummary(KindChat, c.ID, "# "+c.Name+"\n\n"+d.Summary); err != nil {
 			return err
 		}
 	}
 	c.OneLine = oneLine(d.OneLine)
-	imp, rel := calibrateChatScore(c, d.Importance, int(d.Relevance), now)
+	imp, rel := calibrateChatScore(c, d.Importance.String(), int(d.Relevance), now)
 	applyTags(&c.Tagging, imp, rel, d.Tags, now)
+	dirtyPeople := map[string]bool{}
+	projectLinked := map[string]bool{}
 	if HasPeople(c) {
 		for _, p := range d.Projects {
-			slug := e.evolveProject(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, now)
+			slug, linked := e.evolveProjectLinked(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, timelineAt(c, w, now), now)
 			c.Projects = addUnique(c.Projects, slug)
+			for _, pid := range linked {
+				dirtyPeople[pid] = true
+				projectLinked[pid] = true
+			}
 		}
 	}
 	for _, p := range d.People {
-		e.notePersonNote(c, p.Name, p.Note)
+		if pid, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
+			dirtyPeople[pid] = true
+		}
 	}
+	var prevImp string
+	var prevRel int
+	var prevMine bool
+	var prevTaggedAt time.Time
 	written, err := e.putCompressed(c, func(cur *Chat) {
+		prevImp, prevRel, prevMine, prevTaggedAt = cur.Importance, cur.Relevance, cur.Mine, cur.TaggedAt
 		cur.Tagging, cur.OneLine, cur.TagRev = c.Tagging, c.OneLine, tagRev
 		for _, slug := range c.Projects {
 			// A project deleted while the model ran (project_trash.go) is not linked again.
@@ -309,9 +425,13 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		}
 		// New IDs can share a timestamp or minute with the snapshot. Keep the
 		// pending work and its old coverage boundary when live ingestion moved,
-		// so the next pass also reads those messages at minute precision.
-		settleCompression(cur, &started)
+		// so the next pass also reads those messages at minute precision (it is
+		// due once the chat is quiet: CompressRaced, not the pacing's interval).
+		settleCompression(cur, &started, w)
 		cur.CompressedAt = now
+		if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&cur.Tagging, "summary") {
+			cur.SummaryOrigin = OriginAgent
+		}
 		cur.CompressFailures, cur.CompressRetryAt, cur.CompressFailReason = 0, time.Time{}, ""
 		cur.CompressBackoffRev = compressBackoffRev
 	})
@@ -323,8 +443,11 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.
 	if c.Kind == "dm" || c.Kind == "mail" {
 		for _, pid := range c.People {
-			p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
+			p, personWritten, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 				if p.Locked || p.Status == "ignored" {
+					return false
+				}
+				if p.Importance == c.Importance && p.Relevance == c.Relevance && slices.Equal(p.Tags, c.Tags) && !p.TaggedAt.IsZero() {
 					return false
 				}
 				p.Importance, p.Relevance = c.Importance, c.Relevance
@@ -332,24 +455,48 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 				p.TaggedAt = now
 				return true
 			})
-			if written && p != nil {
+			if personWritten && p != nil {
 				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 			}
 		}
 	} else if c.Importance != "" || c.Relevance > 0 {
+		scoreInputChanged := prevTaggedAt.IsZero() || prevImp != c.Importance || prevRel != c.Relevance || prevMine != c.Mine
 		for _, pid := range c.People {
-			e.syncDerivedPersonScore(pid, now)
+			if !scoreInputChanged && !projectLinked[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+				continue
+			}
+			if e.syncDerivedPersonScore(pid, now) {
+				dirtyPeople[pid] = true
+			}
 		}
 	}
 	for _, pid := range c.People {
+		if c.Kind == "group" && !prevTaggedAt.IsZero() && !dirtyPeople[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			continue
+		}
 		e.WritePersonSummary(pid)
 	}
 	return nil
 }
 
+// derivedPersonRelevanceMinDelta suppresses minor same-tier relevance jitter on already-tagged group-only people so
+// routine group compressions do not fan out no-op meta.json and summary.md rewrites across large groups.
+const derivedPersonRelevanceMinDelta = 10
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func shouldUpdateDerivedPersonScore(p *Person, imp string, rel int) bool {
+	return p.Importance != imp || p.TaggedAt.IsZero() || absInt(p.Relevance-rel) >= derivedPersonRelevanceMinDelta
+}
+
 // syncDerivedPersonScore updates an unlocked group-only person's importance/relevance from their linked scored chats
-// and live projects when no direct DM/mail chat sets their score.
-func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
+// and live projects when no direct DM/mail chat sets their score. It reports whether meta.json was written.
+func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 	p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 		if p.Locked || p.Status == "ignored" {
 			return false
@@ -358,7 +505,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
 		if !ok || fromDirect {
 			return false
 		}
-		if p.Importance == imp && p.Relevance == rel && !p.TaggedAt.IsZero() {
+		if !shouldUpdateDerivedPersonScore(p, imp, rel) {
 			return false
 		}
 		p.Importance, p.Relevance, p.TaggedAt = imp, rel, now
@@ -366,7 +513,9 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
 	})
 	if written && p != nil {
 		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		return true
 	}
+	return false
 }
 
 // automatedSender matches mail addresses of notifications and newsletters (only the inbox is read, so a reply of

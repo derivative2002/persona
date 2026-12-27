@@ -1,4 +1,4 @@
-//go:build herdrlive
+//go:build herdrlive && (!node_shard || node_extgate)
 
 package node
 
@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Against a real herdr: a throwaway repository in a temp directory, a throwaway herdr workspace in it, and a worktree
@@ -37,12 +39,12 @@ func TestLiveWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	// a local file the repository's .worktreeinclude names (#20492)
-	for name, body := range map[string]string{".gitignore": ".env\n", worktreeIncludeFile: ".env\n"} {
+	for name, body := range map[string]string{".gitignore": ".env\n", localws.WorktreeIncludeFile: ".env\n"} {
 		if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	runPullGit(t, repo, "add", "app.txt", ".gitignore", worktreeIncludeFile)
+	runPullGit(t, repo, "add", "app.txt", ".gitignore", localws.WorktreeIncludeFile)
 	runPullGit(t, repo, "commit", "-m", "first")
 	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("TOKEN=1\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -85,7 +87,7 @@ func TestLiveWorktree(t *testing.T) {
 	}
 
 	dest := filepath.Join(tmp, "checkouts", "live-checkout")
-	res, err := n.worktreeCreate(ctx, host.Herdr, wsID, repo, "persona-live/worktree", dest, "", nil)
+	res, err := n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: host.Herdr, WorkspaceID: proto.PaneWorkspaceID(wsID), Cwd: repo, Branch: "persona-live/worktree", Path: dest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +109,7 @@ func TestLiveWorktree(t *testing.T) {
 	if err != nil || !strings.Contains(string(out), string(res.WorkspaceID)) || !strings.Contains(string(out), "persona-live/worktree") {
 		t.Errorf("herdr does not list the worktree as open: %v %s", err, out)
 	}
-	if _, err := n.worktreeCreate(ctx, host.Herdr, wsID, repo, "persona-live/other", dest, "", nil); err == nil {
+	if _, err := n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: host.Herdr, WorkspaceID: proto.PaneWorkspaceID(wsID), Cwd: repo, Branch: "persona-live/other", Path: dest}); err == nil {
 		t.Error("created a second worktree over the first one's directory")
 	}
 }
@@ -159,7 +161,7 @@ func TestLiveHerdrWorkspaceActions(t *testing.T) {
 		t.Fatalf("native checkout removal: %v %v", res, err)
 	}
 	childID = ""
-	if _, err := os.Stat(path); !os.IsNotExist(err) || !branchExists(ctx, repo, "persona-check/actions") {
+	if _, err := os.Stat(path); !os.IsNotExist(err) || !localws.BranchExists(ctx, repo, "persona-check/actions") {
 		t.Fatalf("checkout/branch after native removal: %v", err)
 	}
 	token = herdrDeletionPreview(t, w, baseID, true)

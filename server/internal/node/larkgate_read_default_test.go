@@ -1,3 +1,5 @@
+//go:build !node_shard || node_larkgate
+
 package node
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,8 +23,8 @@ func gateReadDefaultNode(t *testing.T) (*Node, *fakeHub, proto.AssistantLark) {
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{gate}}
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
-	n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
-	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", exited: make(chan struct{})}
+	n.setPolicy(cfg, time.Now().Add(time.Hour))
+	n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", exited: make(chan struct{})})
 	n.persistModes(testThread, proto.ModeDefault, "")
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 	return n, fh, cfg
@@ -55,16 +58,6 @@ func TestCommandGateReadsDoNotConfirmButWritesKeepTheirActionCard(t *testing.T) 
 	}
 }
 
-func TestCommandGateGenericConfirmCatchAllIgnoresSlashSpelling(t *testing.T) {
-	_, _, cfg := gateReadDefaultNode(t)
-	for _, pattern := range []string{"**", "/**", "**/", "/**/"} {
-		cfg.Gates[0].Rules = []proto.LarkRule{{Method: "*", Path: pattern, Action: "confirm"}}
-		if got := larkDecision(cfg, larkCall{Gate: 0, Method: "GET", Path: "/messages/2002"}); got != "allow" {
-			t.Fatalf("catch-all %q: got %q, want allow", pattern, got)
-		}
-	}
-}
-
 func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 	for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
@@ -77,7 +70,7 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 			} {
 				t.Run(mode+"/"+method+"/"+rules.name, func(t *testing.T) {
 					n, fh, _ := gateReadDefaultNode(t)
-					n.larkCfg.Gates[0].Rules = rules.rules
+					n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Rules = rules.rules })
 					n.persistModes(testThread, mode, "")
 					fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(true)} }
 					decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex "+method+" /messages/om_1/recall",
@@ -106,10 +99,10 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 func TestCommandGateConfirmedReadIsNotLabelledAWrite(t *testing.T) {
 	n, fh, cfg := gateReadDefaultNode(t)
 	call := larkCall{Gate: 0, Method: "GET", Path: "/links/open"}
-	if got := larkDecision(cfg, call); got != "confirm" {
+	if got := larkgate.LarkDecision(cfg, call); got != "confirm" {
 		t.Fatalf("explicit read rule = %q, want confirm", got)
 	}
-	if summary := larkSummary(cfg.Gates, []larkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
+	if summary := larkgate.LarkSummary(cfg.Gates, []larkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
 		t.Fatalf("read card summary = %q, want a read, not a write", summary)
 	}
 	decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex GET /links/open",

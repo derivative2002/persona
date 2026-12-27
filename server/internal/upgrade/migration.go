@@ -12,8 +12,24 @@ import (
 // Registry holds the checks and controlled migrations an installation opts into. Assemble it before use.
 // The zero Registry has no preflight work and selects no migrations.
 type Registry struct {
-	checks []Check
-	units  []MigrationUnit
+	checks  []Check
+	units   []MigrationUnit
+	catalog func(db.MigrationTrack) []db.ControlledMigration
+}
+
+// A malformed compiled catalog is a build error. Never expose a partial registry.
+func registryFromCatalog(catalog func(db.MigrationTrack) []db.ControlledMigration) Registry {
+	r := Registry{catalog: catalog}
+	for _, track := range []db.MigrationTrack{db.HubMigrationTrack(), db.ManagerMigrationTrack()} {
+		steps := catalog(track)
+		if err := db.ValidateMigrationSteps(track, steps); err != nil {
+			panic(err)
+		}
+		for _, step := range steps {
+			r.units = append(r.units, NewMigrationUnit(step, true))
+		}
+	}
+	return r
 }
 
 func (r *Registry) RegisterCheck(check Check) { r.checks = append(r.checks, check) }
@@ -32,6 +48,11 @@ func NewMigrationUnit(migration db.ControlledMigration, needsStoppedBackup bool)
 func (u MigrationUnit) ID() string                  { return u.migration.ID }
 func (u MigrationUnit) RequiresStoppedBackup() bool { return u.needsStoppedBackup }
 
+// conflicts reports two steps of one track that share an ID or a generation they start from.
+func conflicts(a, b db.ControlledMigration) bool {
+	return a.Track == b.Track && (a.ID == b.ID || a.Covers(b.FromGeneration) || b.Covers(a.FromGeneration))
+}
+
 // RegisterMigration registers one unit per predecessor generation on each track, with a stable ID unique to that track.
 func (r *Registry) RegisterMigration(unit MigrationUnit) error {
 	m := unit.migration
@@ -39,8 +60,7 @@ func (r *Registry) RegisterMigration(unit MigrationUnit) error {
 		return err
 	}
 	for _, existing := range r.units {
-		e := existing.migration
-		if e.Track == m.Track && (e.ID == m.ID || e.FromGeneration == m.FromGeneration) {
+		if e := existing.migration; conflicts(e, m) {
 			return fmt.Errorf("conflicting upgrade units %s/%s and %s", m.Track, m.ID, e.ID)
 		}
 	}
@@ -66,13 +86,14 @@ type MigrationPermission struct {
 	unitID         string
 	fromGeneration int64
 	stoppedBackup  bool
+	final          *db.CompatibilityPolicy
 }
 
 // AuthorizeMigration records the installer's grant after any required writer stop and backup.
 // stoppedBackup attests that both requirements are met. A compatibility verdict or selection grants no permission.
 func AuthorizeMigration(d *db.DB, unit MigrationUnit, stoppedBackup bool) MigrationPermission {
 	m := unit.migration
-	return MigrationPermission{d, m.Track, m.ID, m.FromGeneration, stoppedBackup}
+	return MigrationPermission{database: d, track: m.Track, unitID: m.ID, fromGeneration: m.FromGeneration, stoppedBackup: stoppedBackup}
 }
 
 var ErrMigrationPermission = errors.New("controlled migration needs installation permission")
@@ -86,5 +107,5 @@ func (u MigrationUnit) Apply(ctx context.Context, d *db.DB, permission Migration
 	if u.needsStoppedBackup && !permission.stoppedBackup {
 		return db.MigrationReceipt{}, fmt.Errorf("%w: stop writers and complete a backup first", ErrMigrationPermission)
 	}
-	return db.ApplyControlledMigration(ctx, d, m)
+	return db.ApplyControlledMigration(ctx, d, m, permission.final)
 }

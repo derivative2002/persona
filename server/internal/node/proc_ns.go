@@ -1,19 +1,52 @@
 package node
 
-// pidNSState is the closed set of how a peer process's PID namespace relates to this node's own
-// PID namespace. It is a struct value rather than a named integer so no caller can convert another
-// integer into a state or do arithmetic on one; the three values below are the only valid states.
-// The zero pidNSState is no relation, and classifyPeerPIDNS never returns it.
-type pidNSState struct {
-	kind uint8
+import (
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+)
+
+// PID namespace inspection and container-to-host translation live in
+// agentexec/termhost/hostproc. These thin root adapters wire the node's
+// processAlive/runningPIDs/procStartMark seams and map hostproc.PIDNSState to
+// classic.PIDNSState without holding root package globals.
+
+func toClassicPIDNS(state hostproc.PIDNSState) classic.PIDNSState {
+	switch {
+	case state.IsSame():
+		return classic.PIDNSSame
+	case state.IsForeign():
+		return classic.PIDNSForeign
+	default:
+		return classic.PIDNSUnknown
+	}
 }
 
-var (
-	// pidNSSame is the peer confirmed in this node's own PID namespace.
-	pidNSSame = pidNSState{kind: 1}
-	// pidNSForeign is the peer confirmed in a different, inspectable PID namespace (ns != "").
-	pidNSForeign = pidNSState{kind: 2}
-	// pidNSUnknown means the peer's PID namespace could not be determined (for example a sibling
-	// namespace where SO_PEERCRED reports pid 0 or /proc/<peer>/ns/pid is unreadable).
-	pidNSUnknown = pidNSState{kind: 3}
-)
+func procInnerNSPID(hostPID int) int { return hostproc.ProcInnerNSPID(hostPID) }
+
+func classifyPeerPIDNS(peerHostPID int) (classic.PIDNSState, string) {
+	state, ns := hostproc.ClassifyPeerPIDNS(peerHostPID)
+	return toClassicPIDNS(state), ns
+}
+
+func translateNSPID(nsPID int, targetNS string) int {
+	return hostproc.TranslateNSPID(nsPID, targetNS, processAlive, runningPIDs, procStartMark)
+}
+
+func translatePeerPID(connPeerHostPID, reportedPID int, reportedStart string) (int, string) {
+	return hostproc.TranslatePeerPID(connPeerHostPID, reportedPID, reportedStart, processAlive, runningPIDs, procStartMark)
+}
+
+func translateHerdrPIDs(c *herdr.Client, pids []int) []int {
+	if c == nil {
+		return nil
+	}
+	return hostproc.TranslatePIDs(c.PeerPID(), pids, processAlive, runningPIDs, procStartMark)
+}
+
+func translateHerdrPIDChecked(c *herdr.Client, pid int) (int, bool) {
+	if c == nil {
+		return 0, false
+	}
+	return hostproc.TranslatePIDChecked(c.PeerPID(), pid, processAlive, runningPIDs, procStartMark)
+}

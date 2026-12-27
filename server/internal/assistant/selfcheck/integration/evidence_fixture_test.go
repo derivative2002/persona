@@ -18,8 +18,22 @@ import (
 
 type evidenceStore struct {
 	*integrationStore
-	mu      sync.Mutex
-	supPuts []db.TodoSupervisionRow
+	mu              sync.Mutex
+	supPuts         []db.TodoSupervisionRow
+	committedImages map[string]db.DecisionImage
+}
+
+func (s *evidenceStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
+	return nil, nil
+}
+
+func (s *evidenceStore) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
+	for i := range s.todoRows {
+		if s.todoRows[i].ID == id {
+			return &s.todoRows[i], nil
+		}
+	}
+	return nil, db.ErrTodoNotFound
 }
 
 func (s *evidenceStore) PutTodoSupervision(_ context.Context, row db.TodoSupervisionRow) error {
@@ -30,6 +44,18 @@ func (s *evidenceStore) PutTodoSupervision(_ context.Context, row db.TodoSupervi
 	return nil
 }
 
+// DecisionImageContent lets the HTTP image endpoint read committed bytes without a real Postgres.
+func (s *evidenceStore) DecisionImageContent(_ context.Context, todoID, askKey string, position int) (db.DecisionImage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, im := range s.committedImages {
+		if im.TodoID == todoID && im.AskKey == askKey && im.Position == position {
+			return im, nil
+		}
+	}
+	return db.DecisionImage{}, db.ErrTodoImageNotFound
+}
+
 func (s *evidenceStore) puts() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -38,10 +64,11 @@ func (s *evidenceStore) puts() int {
 
 type evidenceHub struct {
 	*stubHub
-	mu      sync.Mutex
-	posts   int
-	uploads int
-	node    func(method string, params json.RawMessage) (json.RawMessage, error)
+	mu        sync.Mutex
+	posts     int
+	uploads   int
+	node      func(method string, params json.RawMessage) (json.RawMessage, error)
+	turnItems []proto.Item
 }
 
 func (h *evidenceHub) AppCall(_ context.Context, p assistant.AppCall) (json.RawMessage, error) {
@@ -70,7 +97,11 @@ func (h *evidenceHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (j
 	}
 	switch p.Method {
 	case assistantwire.DeviceSessionItems:
-		return json.Marshal(map[string]any{"items": []proto.Item{}})
+		items := h.turnItems
+		if items == nil {
+			items = []proto.Item{}
+		}
+		return json.Marshal(map[string]any{"items": items})
 	case assistantwire.DeviceSessionsList:
 		return json.Marshal(map[string]any{"sessions": []proto.Session{}})
 	default:

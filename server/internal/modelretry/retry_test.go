@@ -18,10 +18,14 @@ func TestTemporary(t *testing.T) {
 			t.Errorf("temporary failure rejected: %s", text)
 		}
 	}
-	for _, text := range []string{"401 upstream 503", "403 timeout", "missing api key", "OAuth token has expired", "permission_error: overloaded", "501 not implemented", "model_not_found", "usage limit", "interrupted by user: 503", "repeated tool loop: timeout", "user decision required", "unknown error"} {
+	for _, text := range []string{"401 upstream 503", "403 timeout", "missing api key", "OAuth token has expired", "permission_error: overloaded", "501 not implemented", "model_not_found", "usage limit", "interrupted by user: 503", "repeated tool loop: timeout", "user decision required", "unknown error", "resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"} {
 		if Temporary(text) {
 			t.Errorf("permanent failure retried: %s", text)
 		}
+	}
+	const mediaBudget = "resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"
+	if !Permanent(mediaBudget) {
+		t.Fatalf("Permanent(%q) = false, want true", mediaBudget)
 	}
 }
 
@@ -321,6 +325,14 @@ func TestDelayWithHint(t *testing.T) {
 	if got := DelayWithHintRand(60*time.Second, 0, 2*time.Minute, 0, 48*time.Hour, true, maxRand); got != 2*time.Minute {
 		t.Fatalf("huge hint clamped to maxDelay = %v, want 2m", got)
 	}
+	// Odd maxDelay must saturate to exact maxDelay in O(log maxDelay) steps, even for huge attempt counts.
+	if got := DelayWithHintRand(1, 0, 3, 1_000_000, 0, false, nil); got != 3 {
+		t.Fatalf("odd maxDelay saturation = %v, want 3ns", got)
+	}
+	oddMax := 15*time.Second + 1
+	if got := DelayWithHintRand(10*time.Second, 0, oddMax, 1_000_000, 0, false, nil); got != oddMax {
+		t.Fatalf("odd maxDelay 15s+1ns = %v, want %v", got, oddMax)
+	}
 
 	// Real RNG produces variation within bounds.
 	seen := map[time.Duration]bool{}
@@ -354,6 +366,19 @@ func TestStartRetryDelay(t *testing.T) {
 	}
 	if d := StartRetryDelay(15*time.Second, 5*time.Minute, 24*time.Hour); d != 5*time.Minute {
 		t.Fatalf("clamped start delay = %v, want 5m", d)
+	}
+	// When base <= 0, positive retryAfter must still respect maxDelay (or MaxDelay when maxDelay <= 0).
+	if d := StartRetryDelay(0, 5*time.Minute, 24*time.Hour); d != 5*time.Minute {
+		t.Fatalf("zero base clamped to maxDelay = %v, want 5m", d)
+	}
+	if d := StartRetryDelay(0, 0, 24*time.Hour); d != MaxDelay {
+		t.Fatalf("zero base and zero maxDelay clamped to MaxDelay = %v, want %v", d, MaxDelay)
+	}
+	for range 20 {
+		d := StartRetryDelay(0, 5*time.Minute, 10*time.Second)
+		if d < 10*time.Second || d > 10*time.Second+10*time.Second/4 {
+			t.Fatalf("zero base hint delay %v outside [10s, 12.5s]", d)
+		}
 	}
 }
 

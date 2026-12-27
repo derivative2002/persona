@@ -454,7 +454,7 @@ done
 		t.Helper()
 		waitFor(t, "tui idle", func() bool {
 			n.mu.Lock()
-			p := n.procs[id]
+			p := n.processes.Session(id)
 			n.mu.Unlock()
 			if p == nil {
 				return false
@@ -471,7 +471,7 @@ done
 	}
 	waitIdle(id)
 	n.mu.Lock()
-	p1 := n.procs[id]
+	p1 := n.processes.Session(id)
 	n.mu.Unlock()
 	if !p1.tui {
 		t.Fatal("expected interactive assistant-tui process")
@@ -488,7 +488,7 @@ done
 	}
 	waitIdle(id)
 	n.mu.Lock()
-	p2 := n.procs[id]
+	p2 := n.processes.Session(id)
 	n.mu.Unlock()
 	if p2 == p1 || !p2.tui {
 		t.Fatalf("expected fresh assistant-tui process; same=%v tui=%v", p2 == p1, p2.tui)
@@ -505,7 +505,7 @@ done
 	_, err = n.assistantSend(ctx, id, cwd, "claude", "turn 3 busy", nil, "", "", modelExecution{Interactive: true})
 	assertConversationBusy(t, err)
 	n.mu.Lock()
-	stillP2 := n.procs[id]
+	stillP2 := n.processes.Session(id)
 	n.mu.Unlock()
 	if stillP2 != p2 {
 		t.Fatal("busy assistant-tui process was replaced on categories_unknown")
@@ -520,7 +520,7 @@ done
 	}
 	waitIdle(id)
 	n.mu.Lock()
-	p3 := n.procs[id]
+	p3 := n.processes.Session(id)
 	n.mu.Unlock()
 	if p3 == p2 || !p3.tui {
 		t.Fatalf("expected fresh assistant-tui process on unknown; same=%v tui=%v", p3 == p2, p3.tui)
@@ -547,14 +547,14 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 		t.Helper()
 		waitFor(t, "codex idle", func() bool {
 			n.mu.Lock()
-			p := n.procs[id]
+			p := n.processes.Session(id)
 			n.mu.Unlock()
 			if p == nil {
 				return false
 			}
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			return !p.busy
+			return !p.workingLocked() && p.reading.Load() == 0 && p.tasksSyncDone == nil
 		})
 	}
 
@@ -565,7 +565,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	t.Cleanup(func() { n.stopAssistant(id) })
 	waitIdle(id)
 	n.mu.Lock()
-	p1 := n.procs[id]
+	p1 := n.processes.Session(id)
 	n.mu.Unlock()
 	if val, ok := envCategories(p1.cmd.Env); !ok || val != "" {
 		t.Fatalf("codex turn 1 env: ok=%v val=%q, want general empty string", ok, val)
@@ -579,7 +579,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	}
 	waitIdle(id)
 	n.mu.Lock()
-	p2 := n.procs[id]
+	p2 := n.processes.Session(id)
 	n.mu.Unlock()
 	if p2 != p1 {
 		t.Fatal("unchanged categories needlessly restarted codex app-server")
@@ -593,7 +593,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	}
 	waitIdle(id)
 	n.mu.Lock()
-	p3 := n.procs[id]
+	p3 := n.processes.Session(id)
 	n.mu.Unlock()
 	if p3 == p1 {
 		t.Fatal("sensitive categories reused the live codex app-server that still had PERSONA_CATEGORIES=")
@@ -611,7 +611,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	_, err = n.assistantSend(ctx, id, cwd, "codex", "turn 4 busy", nil, "", "")
 	assertConversationBusy(t, err)
 	n.mu.Lock()
-	stillP3 := n.procs[id]
+	stillP3 := n.processes.Session(id)
 	n.mu.Unlock()
 	if stillP3 != p3 {
 		t.Fatal("active codex app-server was replaced on categories_unknown")
@@ -626,7 +626,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	}
 	waitIdle(id)
 	n.mu.Lock()
-	p4 := n.procs[id]
+	p4 := n.processes.Session(id)
 	n.mu.Unlock()
 	if p4 == p3 {
 		t.Fatal("idle codex app-server was not restarted on categories_unknown")
@@ -762,14 +762,14 @@ func TestCategoriesStricterMatrix(t *testing.T) {
 // lifecycle_locked): whether the categories are only not known yet or grew, and what keeps the process working.
 func TestCategoriesRefusalWords(t *testing.T) {
 	n := &Node{}
-	p := &assistantProc{id: "qa-conv", cwd: "/qa/assistant"}
+	p := &assistantProc{id: "qa-conv", cwd: "/qa/assistant", categories: sessionCategoriesState{value: "health", known: true}}
 	n.setSessionCategories("qa-conv", nil, true)
-	if got := n.categoriesChangeWord(p, ""); got != "are not known yet" {
+	if got := n.categoriesChangeWord(p, ""); !strings.HasPrefix(got, "are not known yet ") || !strings.Contains(got, "kind=unknown") {
 		t.Errorf("unknown categories: %q", got)
 	}
 	grown := []string{"emotion"}
 	n.setSessionCategories("qa-conv", &grown, false)
-	if got := n.categoriesChangeWord(p, ""); got != "grew" {
+	if got := n.categoriesChangeWord(p, ""); !strings.HasPrefix(got, "grew ") || !strings.Contains(got, "added=[emotion]") {
 		t.Errorf("grown categories: %q", got)
 	}
 	if got := p.workWord(); got != "nothing now" {

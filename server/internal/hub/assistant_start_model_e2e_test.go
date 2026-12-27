@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func TestAssistantStartModelPersistsAcrossFollowUpsAndRefusesRemovedModel(t *testing.T) {
@@ -28,10 +29,6 @@ func TestAssistantStartModelPersistsAcrossFollowUpsAndRefusesRemovedModel(t *tes
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Work Box"})
 	h.byID["box"] = m
 	h.machines = append(h.machines, m)
-
-	hubIn, nodeOut := io.Pipe()
-	nodeIn, hubOut := io.Pipe()
-	hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)
 
 	var (
 		mu       sync.Mutex
@@ -43,7 +40,7 @@ func TestAssistantStartModelPersistsAcrossFollowUpsAndRefusesRemovedModel(t *tes
 			{ID: "synth-gamma", Name: "Synth Gamma", Efforts: []string{"low", "high"}},
 		}
 	)
-	nodePeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+	hubPeer := pipedNodePeer(t, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
 		case "launchers.list":
 			return map[string]any{"launchers": []any{}}, nil
@@ -75,12 +72,7 @@ func TestAssistantStartModelPersistsAcrossFollowUpsAndRefusesRemovedModel(t *tes
 			return map[string]any{"ok": true, "session_id": sid}, nil
 		}
 		return map[string]any{"ok": true}, nil
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); _ = hubOut.Close(); _ = nodeOut.Close() })
-	go func() { _ = hubPeer.Serve(ctx, hubIn) }()
-	go func() { _ = nodePeer.Serve(ctx, nodeIn) }()
+	})
 
 	m.mu.Lock()
 	m.peer, m.online = hubPeer, true
@@ -374,9 +366,8 @@ while IFS= read -r line; do
   esac
 done
 `
-	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeClaudeScript), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// claude.exe beside the script on Windows: PowerShell hands an extensionless #! file to "Choose an app" (#33155).
+	fakeexe.WriteMode(t, filepath.Join(binDir, "claude"), fakeClaudeScript, 0o700)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("CLI_FAKE_DIR", fakeDir)
@@ -628,12 +619,9 @@ func TestUnpickedMainAndTaskKeepFollowingAssistantSetting(t *testing.T) {
 	h.byID["box"] = m
 	h.machines = append(h.machines, m)
 
-	hubIn, nodeOut := io.Pipe()
-	nodeIn, hubOut := io.Pipe()
-	hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)
 	var mu sync.Mutex
 	var got map[string]any
-	nodePeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+	hubPeer := pipedNodePeer(t, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
 		case "session.send":
 			mu.Lock()
@@ -644,11 +632,7 @@ func TestUnpickedMainAndTaskKeepFollowingAssistantSetting(t *testing.T) {
 			return map[string]any{"launchers": []any{map[string]any{"name": "other"}, map[string]any{"name": "ccc"}}}, nil
 		}
 		return map[string]any{"ok": true}, nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); _ = hubOut.Close(); _ = nodeOut.Close() })
-	go func() { _ = hubPeer.Serve(ctx, hubIn) }()
-	go func() { _ = nodePeer.Serve(ctx, nodeIn) }()
+	})
 
 	m.mu.Lock()
 	m.peer, m.online = hubPeer, true

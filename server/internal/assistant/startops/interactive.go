@@ -1,11 +1,20 @@
 package startops
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type InteractiveStore interface {
@@ -74,5 +83,139 @@ func interactiveTurnWorker(ctx context.Context, store func() InteractiveStore, w
 		case <-wake:
 		case <-tick.C:
 		}
+	}
+}
+
+// AdmitTurn acknowledges durable admission only. A replay returns the queue's
+// existing state even if the worker has already finished.
+func AdmitTurn(w http.ResponseWriter, r *http.Request, st InteractiveStore, turn db.AssistantTurn, wake chan<- struct{}, timing func(string, string, time.Time, error), reply func(http.ResponseWriter, *db.AssistantTurn, int)) {
+	turn.ID = strings.ToLower(turn.ID)
+	if !validTurnID(turn.ID) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
+		return
+	}
+	turn.DeviceID = sanitizeDeviceID(r.Header.Get(assistantwire.DeviceIDHeader))
+	started := time.Now()
+	row, err := st.EnqueueAssistantTurn(r.Context(), turn)
+	timing("admit", "", started, err)
+	if err != nil || row == nil {
+		// A lost database reply cannot prove the insertion never committed.
+		body := apierr.CodeBody(w, http.StatusServiceUnavailable, "assistant_in_doubt", i18n.Err("http-status.unavailable"))
+		body["delivered"] = "unknown"
+		apierr.WriteBody(w, http.StatusServiceUnavailable, body)
+		return
+	}
+	if row.DeviceID != turn.DeviceID || row.Digest != turn.Digest {
+		apierr.WriteCode(w, http.StatusConflict, "op_id_reused", i18n.Err("http-status.conflict"))
+		return
+	}
+	reply(w, row, http.StatusAccepted)
+	WakeInteractiveTurns(wake)
+}
+
+func validTurnID(id string) bool {
+	return uuidPattern.MatchString(id) && '1' <= id[14] && id[14] <= '8' && strings.ContainsRune("89ab", rune(id[19]))
+}
+
+func ReadTurn(w http.ResponseWriter, r *http.Request, st InteractiveStore, reply func(http.ResponseWriter, *db.AssistantTurn, int)) {
+	id := strings.ToLower(r.PathValue("id"))
+	if st == nil || !requestrole.Full(r) || !validTurnID(id) {
+		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
+		return
+	}
+	row, err := st.AssistantTurn(r.Context(), id)
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
+	}
+	if row == nil || row.DeviceID != sanitizeDeviceID(r.Header.Get(assistantwire.DeviceIDHeader)) {
+		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
+		return
+	}
+	reply(w, row, http.StatusOK)
+}
+
+// WriteTurnJSON writes the current receipt with caching disabled.
+func WriteTurnJSON(w http.ResponseWriter, status int, reply any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	apierr.WriteJSON(w, reply)
+}
+
+// TurnReceiptTarget reads only the existing destination. Polling a receipt should
+// not decode the prompt or images, or invent an ID for a new conversation.
+func TurnReceiptTarget(row *db.AssistantTurn) *assistantwire.SessionRef {
+	var input struct {
+		Workspace *struct {
+			Root assistantwire.SessionRef `json:"root"`
+		} `json:"workspace"`
+		Handoff *struct {
+			Session *assistantwire.SessionRef `json:"session"`
+		} `json:"handoff"`
+	}
+	if len(row.Input) == 0 || json.Unmarshal(row.Input, &input) != nil {
+		return nil
+	}
+	if input.Workspace != nil {
+		return &input.Workspace.Root
+	}
+	if row.State == "queued" && input.Handoff != nil {
+		return input.Handoff.Session
+	}
+	return nil
+}
+
+// TurnTargetMachine selects the computer whose name belongs in the error receipt.
+func TurnTargetMachine(handoffMain, startMain bool, handoffSessionMachine, workspaceMachine, startMachine, mainRouteMachine, defaultMachine string) string {
+	switch {
+	case handoffMain:
+		return mainRouteMachine
+	case startMain:
+		return defaultMachine
+	default:
+		return cmp.Or(handoffSessionMachine, workspaceMachine, startMachine, defaultMachine)
+	}
+}
+
+// TurnErrorBody keeps local validation copy and node failure details in a stored receipt.
+func TurnErrorBody(lang i18n.Lang, machine string, explicitStatus int, err error) map[string]any {
+	if explicitStatus > 0 {
+		return apierr.CallStatusBodyFor(lang, machine, explicitStatus, err)
+	}
+	var msg *i18n.Message
+	var re *rpc.Error
+	if errors.As(err, &msg) && !errors.As(err, &re) && apierr.NodeCode(err) == "internal" {
+		return apierr.LocalizedBody(http.StatusConflict, "conflict", err, lang)
+	}
+	return apierr.CallBodyFor(lang, machine, err)
+}
+
+// Only retry the receipt write. A lost acknowledgement never re-enters the launcher.
+func SettleTurn(ctx context.Context, st InteractiveStore, row db.AssistantTurn, state string, result any, delay time.Duration, logf func(string, ...any)) {
+	raw, err := json.Marshal(result)
+	if err == nil {
+		write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+		defer cancel()
+		for range 2 {
+			err = st.SettleAssistantTurn(write, row, state, raw, delay)
+			if err == nil || write.Err() != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		logf("assistant turns: could not store %s outcome: %v", state, err)
+	}
+}
+
+// TurnFailure uses the same delivery evidence as synchronous starts. Unlike
+// those starts, a turn has no start operation to probe or release for a retry.
+func (a *Attempt) TurnFailure(err error) string {
+	switch a.failureDecision(err) {
+	case query, observe:
+		return "unknown"
+	default:
+		return "failed"
 	}
 }

@@ -3,7 +3,8 @@
 //  - Discovers available models from `opencode models --verbose` (and merges ACP session configOptions)
 //  - Starts new Agent sessions (`session.start`) and Persona Assistant conversations (`assistant: true`) via `opencode acp`
 //  - Loads `AGENTS.md` natively from the requested working directory (`~/.persona/assistant` for Assistant chats)
-//  - Exposes Persona MCP tools per session through a private loopback HTTP MCP proxy (`lib/mcp.js`), with strict
+//  - Runs an Assistant conversation's Persona tools in a process of its own (`personad mcp`, withTools), and gives the
+//    ordinary Agents, which share one process, theirs through a private loopback HTTP MCP proxy (`lib/mcp.js`), with strict
 //    assistant vs. ordinary Agent tool scoping and command-gate enforcement
 //  - Reads existing sessions from `opencode.db` (both 1.x `session`/`message`/`part` and 2.x `session_v2`/`session_message`),
 //    listing sessions not owned by this companion as `offline` so a live `opencode serve` plugin wins (`prefer_running`)
@@ -14,26 +15,34 @@
 // version/config/ACP self-check must pass before supervision is advertised.
 
 import { assistantPreview } from '../../runtime-sdk/lib/assistant-preview.js'
-import { createHash } from 'node:crypto'
-import { homedir } from 'node:os'
-import { basename, resolve } from 'node:path'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
 import { createRuntime, interactionId, light, page, RpcError, snippet } from '../../runtime-sdk/index.js'
-import { isAssistantDir } from '../../runtime-sdk/lib/identity.js'
+import { isAssistantDir, stateDir } from '../../runtime-sdk/lib/identity.js'
 import { OpencodeAcpClient, opencodeCliMajorOf, privateAcpArgs } from './acp.js'
 import { createAssistantWorkers } from './assistant-workers.js'
 import { isMemoryWritePath } from './memory-write.js'
 import { createSupervisionStore, policyEnvironment, policyFingerprint, supportsSystemPrompt } from './supervision.js'
-import { defaultDbPath, openReadOnly } from './db.js'
+import { DB_MISSING, DB_READ_ERROR, defaultDbPath, defaultPtyDir, isDbNotFoundError, openReadOnly } from './db.js'
 import {
+  COMPACT_NOTICE,
   acpPermissionCard,
   acpToolRawName,
+  compactionNotice,
   contextTokens,
   fromRow,
   hydrateSessionParts,
   imageOf,
+  isCompactCommand,
+  isProcessAlive,
   lastText,
+  loadBackgroundShells,
   loadBlobImage,
   messageItems,
+  probeOpencodePtyPipes,
   promptWithContext,
   toolInput,
   toolName,
@@ -41,7 +50,7 @@ import {
   v1SessionItems,
   visibleUserText,
 } from './map.js'
-import { createMcpProxy, extractShellGates, matchShellGate } from './mcp.js'
+import { createGateRules, createMcpProxy } from './mcp.js'
 import {
   buildLauncher,
   discoverCliModels,
@@ -60,10 +69,49 @@ const LIST_CACHE = 3000
 const MODELS_EVERY = 5 * 60_000
 const VALID_MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
 const VALID_EFFORTS = new Set(PERSONA_EFFORTS)
+// A visitor's conversation runs under the id its start gives; OpenCode's own never look like it. Its tools run in its own
+// process or it is refused: the companion serves it none.
+const isGiven = (id) => typeof id === 'string' && /^opencode-[\w.-]{1,110}$/.test(id)
+const noVisitor = () => new RpcError("OpenCode runs a visitor's conversation only with tools in its own process. Nothing was sent.", 'visitor_unsupported', { delivered: 'none' })
 const SUPERVISION_ERROR_CODE = 'assistant_supervision_runtime'
 const INTERRUPT_SETTLE_MS = 10_000
 const THOUGHT_PUSH_MS = 150
 const DEFAULT_ACP_IDLE_MS = 5 * 60_000
+const DEFAULT_CHECK_TIMEOUT_MS = 75_000
+
+const NON_UNSUPPORTED_ERROR_RE = /\b(timed?\s*out|timeout|aborted|cancelled|canceled|closed|exited|spawn|enoent|epipe|econnreset|econnrefused|permission|unauthorized|forbidden|auth(?:entication)?|credential|rate\s*limit|quota|network|socket|disconnected|internal\s+error|service\s+unavailable|provider\s+unavailable)\b/i
+const UNSUPPORTED_EFFORT_MESSAGE_RE = new RegExp([
+  '(?:unsupported|unknown|invalid|unrecognized|not\\s+found|not\\s+supported|unavailable|missing|no\\s+such)\\s+(?:config(?:uration)?\\s*)?(?:option|id|key|variant|effort|reasoning(?:_effort)?|thought_level)',
+  '(?:config(?:uration)?\\s*option|configId|variant|effort|reasoning(?:_effort)?|thought_level)[^.\\n]{0,80}(?:not\\s+supported|unsupported|unknown|invalid|not\\s+found|unavailable|not\\s+available|does\\s+not\\s+exist|not\\s+allowed|not\\s+valid)',
+  'does\\s+not\\s+support[^.\\n]{0,60}(?:variant|effort|reasoning|thinking|thought_level|config(?:uration)?\\s*option)',
+  'invalid\\s+(?:value|variant|effort)[^.\\n]{0,60}(?:config(?:uration)?\\s*option|variant|effort|reasoning|thought_level)',
+  '(?:config(?:uration)?\\s*option|variant|effort)\\s+(?:is\\s+)?(?:not\\s+supported|unsupported|unknown|invalid|unavailable)',
+].join('|'), 'i')
+const UNSUPPORTED_OPTION_ID_RE = /(?:unsupported|unknown|invalid|unrecognized|not\s+found|not\s+supported|unavailable|missing|no\s+such)\s+(?:config(?:uration)?\s*)?(?:option|id|key)|(?:config(?:uration)?\s*option|configId)[^.\n]{0,80}(?:not\s+supported|unsupported|unknown|invalid|not\s+found|unavailable|does\s+not\s+exist)/i
+
+function errorDetailText(err) {
+  const parts = []
+  if (typeof err?.message === 'string' && err.message) parts.push(err.message)
+  if (typeof err?.data === 'string' && err.data) parts.push(err.data)
+  else if (err?.data && typeof err.data === 'object') {
+    for (const key of ['message', 'detail', 'error', 'reason']) {
+      if (typeof err.data[key] === 'string' && err.data[key]) parts.push(err.data[key])
+    }
+  }
+  return parts.join(' ')
+}
+
+function isUnsupportedEffortError(err) {
+  if (!err || err.name === 'AbortError') return false
+  const text = errorDetailText(err)
+  if (NON_UNSUPPORTED_ERROR_RE.test(text)) return false
+  if (err.code === -32601) return true
+  if (err.code === -32602) {
+    if (/\bsession(?:Id|_id)?\b[^.\n]{0,40}\b(not\s+found|invalid|unknown|missing|closed)\b/i.test(text)) return false
+    return true
+  }
+  return UNSUPPORTED_EFFORT_MESSAGE_RE.test(text)
+}
 
 /**
  * Build the child env for `opencode acp`, ensuring `bash`, `edit`, and `write` always route
@@ -102,6 +150,7 @@ export function buildAcpEnv(baseEnv = process.env) {
 /**
  * @param {{
  *   bin?: string,
+ *   personadBin?: string,
  *   args?: string[],
  *   dbPath?: string,
  *   openDb?: () => Promise<{ all(sql: string, ...params: any[]): any[], close(): void }>,
@@ -126,6 +175,7 @@ export function buildAcpEnv(baseEnv = process.env) {
  *   now?: () => number,
  *   acp?: OpencodeAcpClient,
  *   acpIdleMs?: number,
+ *   checkTimeoutMs?: number,
  *   mcpProxy?: ReturnType<typeof createMcpProxy>,
  *   assistantAcpFactory?: (options: object) => OpencodeAcpClient,
  *   policyStore?: ReturnType<typeof createSupervisionStore>,
@@ -151,6 +201,12 @@ export function createOpencodeCompanion(options = {}) {
   const displayName = typeof options.displayName === 'string' && options.displayName.trim() ? options.displayName.trim() : label
   const assistantEnabled = options.assistant !== false
   const openDb = options.openDb || (() => openReadOnly(options.dbPath || defaultDbPath(env, home)))
+  const ptyEnv = options.env || (options.home ? {} : process.env)
+  const ptyDir = options.ptyDir ?? defaultPtyDir(ptyEnv, home)
+  const isPidAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive : isProcessAlive
+  const probePtyPipes = typeof options.probePtyPipes === 'function'
+    ? options.probePtyPipes
+    : (ptyDir ? () => probeOpencodePtyPipes(ptyDir, { isPidAlive }) : undefined)
   const discoverModelsFn = options.discoverModels || (() => discoverCliModels({ bin, env }))
 
   const explicitDefaultModel = typeof options.model === 'string' && options.model.trim()
@@ -162,15 +218,18 @@ export function createOpencodeCompanion(options = {}) {
   let catalogAt = 0
   let catalogFlight
   const windows = new Map()
-  let gateShellRules = []
-  let gateShellRulesReady = false
+  const gates = createGateRules(() => rt, log)
 
   // Sessions created or actively driven by this companion over ACP.
   const live = new Map()
   const closedSessions = new Set()
+  const checkTurns = new Map()
+  const checkSessions = new Set()
+  const activeChecks = new Set()
 
   let db
   let dbFailedAt = 0
+  let dbMissing = false
   let schemaKind = '' // 'v2' | 'v1' | ''
   let listCache = { at: 0, rows: [] }
   let stopped = false
@@ -179,10 +238,12 @@ export function createOpencodeCompanion(options = {}) {
   let assistantWorkers
   let assistantReaper
   const acpEnv = buildAcpEnv(env)
-  const acpOptions = { bin, args: options.args, cwd: home, env: acpEnv, log, cliMajor: options.cliMajor || (() => opencodeCliMajorOf(bin, acpEnv)) }
+  const acpOptions = { bin, args: options.args, cwd: home, env: acpEnv, log, now, cliMajor: options.cliMajor || (() => opencodeCliMajorOf(bin, acpEnv)) }
   const policyStore = options.policyStore || createSupervisionStore({ home, bin, env: acpOptions.env, directory: options.policyDir })
   let supervisionReady = null
   let nativesError = null
+  // On Windows the node cannot tell a caller's process, so every conversation's tools stay with the proxy.
+  const ownTools = process.platform !== 'win32'
   const sharedAcp = options.acp || new OpencodeAcpClient(acpOptions)
   // ACP speaks native session ids; Persona keeps a conversation's first one after a policy rotation (rotateNative).
   const nativeOwner = new Map()
@@ -204,6 +265,11 @@ export function createOpencodeCompanion(options = {}) {
       ? handlePermissionRequest(params)
       : { outcome: { outcome: 'cancelled' } }
     client.on('update', (params) => {
+      const checkTurn = !worker && params?.sessionId ? checkTurns.get(params.sessionId) : null
+      if (checkTurn) {
+        onCheckUpdate(checkTurn, params.update)
+        return
+      }
       if (accepts(client, worker, params?.sessionId)) onAcpUpdate(params)
     })
     if (worker) client.on('process', (pid) => {
@@ -218,7 +284,16 @@ export function createOpencodeCompanion(options = {}) {
           session.abort?.abort()
           for (const ask of session.asks) ask.abort()
           rt.sessionsChanged(0)
+        } else if (!stopped) {
+          listCache.at = 0
+          rt.sessionsChanged(0)
         }
+      }
+    })
+    else client.on('process', (pid) => {
+      if (!pid && !stopped) {
+        listCache.at = 0
+        rt.sessionsChanged(0)
       }
     })
     return client
@@ -226,7 +301,7 @@ export function createOpencodeCompanion(options = {}) {
   connectAcp(sharedAcp)
 
   function isAcpBusy() {
-    if (sharedAcp.busy) return true
+    if (sharedAcp.busy || checkTurns.size > 0 || activeChecks.size > 0) return true
     for (const s of live.values()) {
       if (!s.assistant && (s.running || s.queued > 0 || s.asks.size > 0)) return true
     }
@@ -253,15 +328,7 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   const mcpProxy = options.mcpProxy || createMcpProxy({
-    tools: async (binding) => {
-      const asst = binding?.assistant === true
-      const list = await rt.tools({ assistant: asst })
-      if (asst) {
-        gateShellRules = extractShellGates(list)
-        gateShellRulesReady = true
-      }
-      return list
-    },
+    tools: (binding) => (binding?.assistant === true ? gates.tools() : rt.tools({ assistant: false })),
     call: async (binding, name, args) => {
       const s = binding?.session
       const sid = s?.id || binding?.sessionId || ''
@@ -292,6 +359,7 @@ export function createOpencodeCompanion(options = {}) {
     close,
     models,
     modes,
+    check,
     hasLocalClient: () => false,
   }, {
     runtime: runtimeId,
@@ -315,14 +383,12 @@ export function createOpencodeCompanion(options = {}) {
     refreshMs: options.refreshMs ?? 15_000,
     log,
     onHub: (connected) => {
-      if (!connected) {
-        gateShellRulesReady = false
-        return
-      }
+      gates.reset()
+      if (!connected) return
       for (const worker of assistantWorkers?.workers ?? []) {
         if (worker.session && !worker.retiring) rt.assistantPid(worker.session.id, worker.acp.pid)
       }
-      if (assistantEnabled) void refreshGateRules()
+      if (assistantEnabled) void gates.refresh()
     },
   })
 
@@ -333,21 +399,27 @@ export function createOpencodeCompanion(options = {}) {
     async create(worker, session) {
       const config = { ...acpOptions, args: privateAcpArgs(acpOptions.args), processGroup: true }
       let allocated
+      if (isGiven(session?.id)) {
+        config.before = await rt.visitorRun(session.id)
+        if (process.platform === 'linux' && !config.before?.length) throw noVisitor()
+      }
       try {
-        if (session && !session.mcpRoute) {
+        if (session && !session.mcpRoute && !ownTools) {
           session.mcpRoute = allocated = await mcpProxy.allocate({ session, sessionId: session.id, assistant: true })
         }
         if (session?.policyRecord) {
           if (!supervisionReady) throw new RpcError('OpenCode follow-up instructions are unavailable', SUPERVISION_ERROR_CODE)
-          const checkedEnv = await policyStore.verify(session.policyRecord, session.mcpRoute)
+          const checkedEnv = await policyStore.verify(session.policyRecord, session.mcpRoute ?? {})
           config.env = supervisionReady.channel === 'append'
-            ? policyEnvironment(acpOptions.env, null, session.mcpRoute)
+            ? policyEnvironment(acpOptions.env, null, session.mcpRoute ?? {})
             : checkedEnv
         }
         const client = options.assistantAcpFactory ? options.assistantAcpFactory(config) : new OpencodeAcpClient(config)
         if (client === sharedAcp || [...assistantWorkers.workers].some((other) => other !== worker && other.acp === client)) {
           throw new Error('Assistant execution needs a dedicated ACP client')
         }
+        // The node tells by this process whose a request from below it is.
+        client.on('process', (pid) => { if (session?.id) rt.sessionPid(session.id, pid) })
         return connectAcp(client, worker)
       } catch (error) {
         if (allocated) { allocated.release(); session.mcpRoute = null }
@@ -364,6 +436,10 @@ export function createOpencodeCompanion(options = {}) {
       session.loadedGeneration = 0
       session.mcpRoute?.release()
       session.mcpRoute = null
+      if (!stopped) {
+        listCache.at = 0
+        rt.sessionsChanged(0)
+      }
     },
   })
 
@@ -419,7 +495,16 @@ export function createOpencodeCompanion(options = {}) {
     }
     if (s.running || s.queued || s.asks.size || s.admitting > 1 || s.worker?.leases || s.policyFlight) throw new RpcError('Wait for this conversation to finish before changing its follow-up instructions', 'busy')
     s.policyFlight = true
-    const previous = { text: s.policy, record: s.policyRecord, worker: s.worker, loadedGeneration: s.loadedGeneration, native: s.native, snapshot: s.snapshot }
+    const previous = {
+      text: s.policy,
+      record: s.policyRecord,
+      worker: s.worker,
+      loadedGeneration: s.loadedGeneration,
+      native: s.native,
+      snapshot: s.snapshot,
+      history: s.history,
+      dbRevert: s.dbRevert,
+    }
     let next, oldFileRemoved = false
     const cancelled = () => stopped || closedSessions.has(s.id) || interruptVersion !== s.interruptVersion
     const rollback = async () => {
@@ -439,6 +524,8 @@ export function createOpencodeCompanion(options = {}) {
           await policyStore.setNative(s.id, previous.native, previous.snapshot)
           bindNative(s, previous.native)
           s.snapshot = previous.snapshot
+          s.history = previous.history
+          s.dbRevert = previous.dbRevert
           s.loadedGeneration = 0
         }
         if (oldFileRemoved && previous.text) {
@@ -474,28 +561,6 @@ export function createOpencodeCompanion(options = {}) {
     } catch {
       await rollback().catch(() => {})
       throw new RpcError('OpenCode could not change its follow-up instructions. Nothing was sent.', SUPERVISION_ERROR_CODE, { delivered: 'none' })
-    }
-  }
-
-  async function refreshGateRules({ throwOnError = false } = {}) {
-    try {
-      if (!rt.hubConnected) throw new Error('Persona tool rules are unavailable')
-      const list = await rt.tools({ assistant: true })
-      if (!rt.hubConnected) throw new Error('Persona tool rules are unavailable')
-      gateShellRules = extractShellGates(list)
-      gateShellRulesReady = true
-    } catch (err) {
-      gateShellRulesReady = false
-      log(`persona: opencode assistant tools: ${err.message}`)
-      if (throwOnError) {
-        throw new RpcError(`获取助手工具策略失败：${err.message}`, 'opencode')
-      }
-    }
-  }
-
-  async function ensureGateRules() {
-    if (!gateShellRulesReady) {
-      await refreshGateRules({ throwOnError: rt.hubConnected })
     }
   }
 
@@ -540,11 +605,17 @@ export function createOpencodeCompanion(options = {}) {
     if (currentModel) s.model = currentModel
     const { configId: effortConfigId, currentEffort, efforts: acpEfforts } = parseAcpEffortOptions(configOptions)
     if (effortConfigId) {
+      const effortOpt = configOptions.find((c) => c && c.id === effortConfigId)
+      s.configOptionsKnown = true
       s.effortConfigId = effortConfigId
       s.acpEfforts = acpEfforts
+      s.effortOptionsKnown = Array.isArray(effortOpt?.options)
       s.effort = currentEffort
     } else if (currentModel || acpModels.length > 0) {
+      s.configOptionsKnown = true
+      s.effortConfigId = ''
       s.acpEfforts = []
+      s.effortOptionsKnown = false
       s.effort = ''
     }
     const modeOpt = configOptions.find((c) => c && (c.id === 'mode' || c.category === 'mode'))
@@ -557,23 +628,94 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
+  function catalogEntryForModel(modelId) {
+    if (!modelId) return null
+    return catalog.find((m) => m.id === modelId) || null
+  }
+
+  function inspectEffortSupport(s, normalizedEffort) {
+    if (s.effortConfigId) {
+      if (s.acpEfforts.length > 0) {
+        if (s.acpEfforts.includes(normalizedEffort)) return { supported: true }
+        return {
+          supported: false,
+          reason: `ACP ${s.effortConfigId} options [${s.acpEfforts.join(', ')}] do not include "${normalizedEffort}"`,
+        }
+      }
+      if (s.effortOptionsKnown) {
+        return {
+          supported: false,
+          reason: `ACP ${s.effortConfigId} exposes no supported effort values`,
+        }
+      }
+      return { supported: 'unknown' }
+    }
+
+    const catalogEntry = catalogEntryForModel(s.model)
+    const catalogEfforts = Array.isArray(catalogEntry?.efforts) ? catalogEntry.efforts : []
+    if (s.configOptionsKnown) {
+      if (catalogEfforts.includes(normalizedEffort)) return { supported: 'unknown' }
+      return {
+        supported: false,
+        reason: catalogEfforts.length > 0
+          ? `ACP configOptions omit variant/effort and catalog efforts [${catalogEfforts.join(', ')}] do not include "${normalizedEffort}"`
+          : 'ACP configOptions expose no variant/effort option for this model',
+      }
+    }
+
+    if (catalogEntry) {
+      if (catalogEfforts.length === 0) {
+        return {
+          supported: false,
+          reason: `model "${s.model}" exposes no effort variants in catalog`,
+        }
+      }
+      if (!catalogEfforts.includes(normalizedEffort)) {
+        return {
+          supported: false,
+          reason: `model "${s.model}" catalog efforts [${catalogEfforts.join(', ')}] do not include "${normalizedEffort}"`,
+        }
+      }
+      return { supported: true }
+    }
+
+    return { supported: 'unknown' }
+  }
+
   // ---- read-only database (supports both 1.x session/message/part and 2.x session_v2/session_message) ----
 
   let partsFor
   let partsPresent = false
+  let jobsFor
+  let jobsPresent = false
 
-  async function database() {
+  function dbUnavailableError() {
+    return new RpcError('OpenCode database is temporarily unavailable; try again shortly', 'busy', { delivered: 'none', retryable: true })
+  }
+
+  async function database(forceRetry = false) {
     if (db) return db
-    if (dbFailedAt && now() - dbFailedAt < 60_000) return null
+    // One that is not there yet costs nothing to look for: OpenCode makes it with its first session.
+    if (!forceRetry && dbFailedAt && !dbMissing && now() - dbFailedAt < 60_000) return null
     try {
-      db = await openDb()
-      dbFailedAt = 0
-      schemaKind = ''
-      partsFor = undefined
-      partsPresent = false
+      const opened = await openDb()
+      if (opened) {
+        db = opened
+        dbFailedAt = 0
+        dbMissing = false
+        schemaKind = ''
+        partsFor = undefined
+        partsPresent = false
+        jobsFor = undefined
+        jobsPresent = false
+      } else {
+        dbMissing = false
+      }
     } catch (err) {
+      const missed = dbMissing
       dbFailedAt = now()
-      log(`persona: opencode db: ${err.message}`)
+      dbMissing = isDbNotFoundError(err)
+      if (!missed || !dbMissing) log(`persona: opencode db: ${err.message}`)
     }
     return db ?? null
   }
@@ -581,32 +723,48 @@ export function createOpencodeCompanion(options = {}) {
   function resetDbIfClosed(err) {
     if (/not an? (database|open)|closed/i.test(String(err?.message))) {
       db = undefined
+      dbFailedAt = 0
+      dbMissing = false
       schemaKind = ''
       partsFor = undefined
       partsPresent = false
+      jobsFor = undefined
+      jobsPresent = false
     }
   }
 
-  async function queryRows(sql, ...params) {
-    const d = await database()
-    if (!d) return []
+  async function runQuery(strict, sql, params) {
+    const d = await database(strict && !dbMissing)
+    if (!d) {
+      if (strict) throw dbMissing ? DB_MISSING : DB_READ_ERROR
+      return []
+    }
     try {
       return d.all(sql, ...params)
     } catch (err) {
       log(`persona: opencode query: ${err.message}`)
       resetDbIfClosed(err)
+      if (strict) throw DB_READ_ERROR
       return []
     }
   }
 
-  async function detectSchema() {
+  const queryRows = (sql, ...params) => runQuery(false, sql, params)
+  const queryRowsStrict = (sql, ...params) => runQuery(true, sql, params)
+
+  async function detectSchema(strict = false) {
     if (schemaKind) return schemaKind
-    const tables = new Set((await queryRows("select name from sqlite_master where type = 'table'")).map((r) => r.name))
+    const run = strict ? queryRowsStrict : queryRows
+    const tables = new Set((await run("select name from sqlite_master where type = 'table'")).map((r) => r.name))
     if (tables.has('session_v2') && tables.has('session_message')) {
       schemaKind = 'v2'
       if (db && tables.has('session_part')) {
         partsFor = db
         partsPresent = true
+      }
+      if (db && tables.has('job')) {
+        jobsFor = db
+        jobsPresent = true
       }
     } else if (tables.has('session') && tables.has('message') && tables.has('part')) {
       schemaKind = 'v1'
@@ -614,24 +772,39 @@ export function createOpencodeCompanion(options = {}) {
     return schemaKind
   }
 
-  async function hasSessionPartTable() {
-    const d = await database()
-    if (!d) return false
+  async function hasSessionPartTable(strict = false) {
+    const d = await database(strict && !dbMissing)
+    if (!d) {
+      if (strict) throw dbMissing ? DB_MISSING : DB_READ_ERROR
+      return false
+    }
     if (partsFor === d && partsPresent) return true
-    const found = await queryRows("select 1 as ok from sqlite_master where type = 'table' and name = 'session_part'")
+    const run = strict ? queryRowsStrict : queryRows
+    const found = await run("select 1 as ok from sqlite_master where type = 'table' and name = 'session_part'")
     partsPresent = found.length > 0
     if (partsPresent) partsFor = d
     return partsPresent
   }
 
-  async function readDbSessionMeta(id) {
-    const kind = await detectSchema()
+  async function hasJobTable() {
+    const d = await database()
+    if (!d) return false
+    if (jobsFor === d && jobsPresent) return true
+    const found = await queryRows("select 1 as ok from sqlite_master where type = 'table' and name = 'job'")
+    jobsPresent = found.length > 0
+    if (jobsPresent) jobsFor = d
+    return jobsPresent
+  }
+
+  async function readDbSessionMeta(id, strict = false) {
+    const kind = await detectSchema(strict)
+    const run = strict ? queryRowsStrict : queryRows
     if (kind === 'v2') {
-      const [r] = await queryRows('select id, title, directory, model, revert, time_updated from session_v2 where id = ? and parent_id is null', id)
+      const [r] = await run('select id, title, directory, model, revert, time_updated from session_v2 where id = ? and parent_id is null', id)
       return r ? { ...r, _schema: 'v2' } : null
     }
     if (kind === 'v1') {
-      const [r] = await queryRows('select id, title, directory, model, revert, time_updated from session where id = ? and parent_id is null', id)
+      const [r] = await run('select id, title, directory, model, revert, time_updated from session where id = ? and parent_id is null', id)
       return r ? { ...r, _schema: 'v1' } : null
     }
     return null
@@ -650,11 +823,11 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   async function readDbItems(id, clientMsgIdFor) {
-    const meta = await readDbSessionMeta(id)
+    const meta = await readDbSessionMeta(id, true)
     if (!meta) return null
     if (meta._schema === 'v2') {
-      const rows = await queryRows('select id, seq, type, data, time_updated from session_message where session_id = ? order by seq', id)
-      const hydrated = await hydrateSessionParts(queryRows, id, rows.map(fromRow), hasSessionPartTable, { wholeSession: true })
+      const rows = await queryRowsStrict('select id, seq, type, data, time_updated from session_message where session_id = ? order by seq', id)
+      const hydrated = await hydrateSessionParts(queryRowsStrict, id, rows.map(fromRow), () => hasSessionPartTable(true), { wholeSession: true })
       let userOrdinal = 0
       const all = []
       const msgs = []
@@ -662,17 +835,20 @@ export function createOpencodeCompanion(options = {}) {
         const r = rows[i]
         const msg = hydrated[i]
         msgs.push({ ...msg, seq: r.seq })
-        if (msg.type === 'user') userOrdinal++
+        if (msg.type === 'user' && !(!(msg.files?.length) && isCompactCommand(msg.text))) userOrdinal++
         all.push(...messageItems(msg, r.seq, { clientMsgIdFor, userOrdinal }))
       }
       const toSeq = rows.at(-1)?.seq ?? 0
       const lastAssistant = [...msgs].reverse().find((m) => m.type === 'assistant')
-      const revertHash = meta.revert ? `:r${createHash('sha256').update(String(meta.revert)).digest('hex').slice(0, 8)}` : ''
+      const rawRevert = meta.revert ? String(meta.revert) : ''
+      const revertHash = rawRevert ? `:r${createHash('sha256').update(rawRevert).digest('hex').slice(0, 8)}` : ''
       return {
         meta,
         items: all,
         toSeq,
         history: `opencode:${id}${revertHash}`,
+        revert: appendRevertKey('', id, rawRevert),
+        rawRevert,
         lastText: lastText(msgs),
         model: lastAssistant?.model?.providerID && lastAssistant?.model?.id
           ? `${lastAssistant.model.providerID}/${lastAssistant.model.id}`
@@ -682,8 +858,8 @@ export function createOpencodeCompanion(options = {}) {
         userCount: userOrdinal,
       }
     }
-    const messages = await queryRows('select id, time_created, time_updated, data from message where session_id = ? order by time_created asc, rowid asc', id)
-    const parts = await queryRows('select id, message_id, time_created, time_updated, data from part where session_id = ? order by time_created asc, rowid asc', id)
+    const messages = await queryRowsStrict('select id, time_created, time_updated, data from message where session_id = ? order by time_created asc, rowid asc', id)
+    const parts = await queryRowsStrict('select id, message_id, time_created, time_updated, data from part where session_id = ? order by time_created asc, rowid asc', id)
     const byMsg = new Map()
     for (const p of parts) {
       let arr = byMsg.get(p.message_id)
@@ -691,7 +867,8 @@ export function createOpencodeCompanion(options = {}) {
       arr.push(p)
     }
     const mapped = v1SessionItems(messages, byMsg, { clientMsgIdFor })
-    const revertHash = meta.revert ? `:r${createHash('sha256').update(String(meta.revert)).digest('hex').slice(0, 8)}` : ''
+    const rawRevert = meta.revert ? String(meta.revert) : ''
+    const revertHash = rawRevert ? `:r${createHash('sha256').update(rawRevert).digest('hex').slice(0, 8)}` : ''
     const qualifiedModel = mapped.provider && mapped.model
       ? `${mapped.provider}/${mapped.model}`
       : (mapped.model || parseSessionModelJson(meta.model))
@@ -700,6 +877,8 @@ export function createOpencodeCompanion(options = {}) {
       items: mapped.items,
       toSeq: mapped.toSeq,
       history: `opencode:${id}${revertHash}`,
+      revert: appendRevertKey('', id, rawRevert),
+      rawRevert,
       lastText: mapped.lastText,
       model: qualifiedModel,
       tokens: mapped.tokens,
@@ -710,42 +889,56 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
+  function appendRevertKey(acc, native, revert) {
+    if (!revert) return acc
+    return acc ? `${acc}|${native}:${revert}` : `${native}:${revert}`
+  }
+
   // A conversation that moved to new native sessions (rotateNative) reads as one transcript: each native session's
   // items follow the previous one's, their seq numbers shifted past it. `segments` maps a seq back to its session.
-  async function readChainItems(id, clientMsgIdFor) {
+  async function readChainItems(id, clientMsgIdFor, { throwOnDbError = false } = {}) {
     const chain = policyStore.chainOf(id)
-    if (chain.length === 1) return readDbItems(id, clientMsgIdFor)
-    let merged = null, offset = 0, users = 0
-    for (const native of chain) {
-      const ordinalBase = users
-      const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
-      if (!data) {
-        if (native === id) return null
-        continue
+    try {
+      if (chain.length === 1) return await readDbItems(id, clientMsgIdFor)
+      let merged = null, offset = 0, users = 0, revertKey = ''
+      for (const native of chain) {
+        const ordinalBase = users
+        const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
+        if (!data) continue
+        const items = data.items.map((it) => {
+          const seq = (Number(it.seq) || 0) + offset
+          const index = String(it.id ?? '').split('#')[1] ?? '0'
+          return { ...it, seq, id: `${seq}#${index}` }
+        })
+        if (!merged) {
+          merged = { ...data, items, segments: [{ native, offset, toSeq: data.toSeq }], messages: data.messages ? [...data.messages] : undefined }
+        } else {
+          if (!(data.meta.time_updated < merged.meta.time_updated)) merged.meta = data.meta // the newest, as it is listed (named)
+          merged.items.push(...items)
+          merged.segments.push({ native, offset, toSeq: data.toSeq })
+          if (merged.messages && data.messages) merged.messages.push(...data.messages)
+          if (data.partsByMessage && merged.partsByMessage) for (const [key, value] of data.partsByMessage) merged.partsByMessage.set(key, value)
+          if (data.lastText) merged.lastText = data.lastText
+          if (data.model) merged.model = data.model
+          if (data.hasAssistant) { merged.hasAssistant = true; merged.tokens = data.tokens }
+          merged.userCount = (merged.userCount ?? 0) + (data.userCount ?? 0)
+        }
+        offset += data.toSeq
+        users += data.userCount ?? 0
+        revertKey = appendRevertKey(revertKey, native, data.rawRevert)
+        merged.toSeq = offset
+        merged.revert = revertKey
+        merged.history = `opencode:${id}:${native}${data.history.slice(`opencode:${native}`.length)}`
       }
-      const items = data.items.map((it) => {
-        const seq = (Number(it.seq) || 0) + offset
-        const index = String(it.id ?? '').split('#')[1] ?? '0'
-        return { ...it, seq, id: `${seq}#${index}` }
-      })
-      if (!merged) {
-        merged = { ...data, items, segments: [{ native, offset, toSeq: data.toSeq }], messages: data.messages ? [...data.messages] : undefined }
-      } else {
-        merged.items.push(...items)
-        merged.segments.push({ native, offset, toSeq: data.toSeq })
-        if (merged.messages && data.messages) merged.messages.push(...data.messages)
-        if (data.partsByMessage && merged.partsByMessage) for (const [key, value] of data.partsByMessage) merged.partsByMessage.set(key, value)
-        if (data.lastText) merged.lastText = data.lastText
-        if (data.model) merged.model = data.model
-        if (data.hasAssistant) { merged.hasAssistant = true; merged.tokens = data.tokens }
-        merged.userCount = (merged.userCount ?? 0) + (data.userCount ?? 0)
+      return merged
+    } catch (err) {
+      if (err === DB_MISSING) return null
+      if (err === DB_READ_ERROR) {
+        if (throwOnDbError) throw dbUnavailableError()
+        return null
       }
-      offset += data.toSeq
-      users += data.userCount ?? 0
-      merged.toSeq = offset
-      merged.history = `opencode:${id}:${native}${data.history.slice(`opencode:${native}`.length)}`
+      throw err
     }
-    return merged
   }
 
   function segmentOf(data, seq) {
@@ -753,9 +946,62 @@ export function createOpencodeCompanion(options = {}) {
     return segment ? { native: segment.native, seq: seq - segment.offset } : null
   }
 
+  async function readDbSessionSnapshotMeta(native) {
+    const kind = await detectSchema(true)
+    if (kind === 'v2') {
+      const [r] = await queryRowsStrict(
+        'select revert, (select max(seq) from session_message where session_id = s.id) as to_seq from session_v2 s where s.id = ? and s.parent_id is null',
+        native,
+      )
+      return r ? { toSeq: Number(r.to_seq) || 0, revert: r.revert ? String(r.revert) : '' } : null
+    }
+    if (kind === 'v1') {
+      const [r] = await queryRowsStrict(
+        'select revert, (select count(*) from message where session_id = s.id) as to_seq from session s where s.id = ? and s.parent_id is null',
+        native,
+      )
+      return r ? { toSeq: Number(r.to_seq) || 0, revert: r.revert ? String(r.revert) : '' } : null
+    }
+    return null
+  }
+
+  async function readChainSnapshotMeta(id) {
+    const chain = policyStore.chainOf(id)
+    let toSeq = 0
+    let found = false
+    let revert = ''
+    try {
+      for (const native of chain) {
+        const meta = await readDbSessionSnapshotMeta(native)
+        if (!meta) continue
+        found = true
+        toSeq += meta.toSeq
+        revert = appendRevertKey(revert, native, meta.revert)
+      }
+    } catch (err) {
+      if (err === DB_READ_ERROR || err === DB_MISSING) return null
+      throw err
+    }
+    return found ? { toSeq, revert } : null
+  }
+
   // ---- live session state ----
 
-  function createLiveState(id, cwd, { assistant = false, title = '', model = '', mode = 'default', effort = '', startedByPersona = false } = {}) {
+  // rows of OpenCode's sessions, newest first, as conversations: one that has had several native sessions is its newest
+  // row, under its own id and with the time it began.
+  function named(rows) {
+    const absorbed = policyStore.absorbed()
+    if (!absorbed.size) return rows
+    const byId = new Map()
+    for (const r of rows) {
+      const id = absorbed.get(r.id) ?? r.id, newest = byId.get(id)
+      if (!newest) byId.set(id, { ...r, id })
+      else if (r.time_created < newest.time_created) newest.time_created = r.time_created
+    }
+    return [...byId.values()]
+  }
+
+  function createLiveState(id, cwd, { assistant = false, title = '', model = '', mode = 'default', effort = '', startedByPersona = false, liveMode = false } = {}) {
     const s = {
       id,
       cwd,
@@ -765,6 +1011,8 @@ export function createOpencodeCompanion(options = {}) {
       effort: effort || '',
       effortConfigId: '',
       acpEfforts: [],
+      configOptionsKnown: false,
+      effortOptionsKnown: false,
       assistant,
       memoryDir: '',
       startedByPersona,
@@ -784,9 +1032,14 @@ export function createOpencodeCompanion(options = {}) {
       tail: Promise.resolve(),
       abort: null,
       mcpRoute: null,
+      toolsPid: 0,
+      loading: Promise.resolve(),
       liveItems: [],
       liveSeq: 0,
       pushedSeq: 0,
+      liveMode: Boolean(liveMode),
+      liveToken: randomBytes(4).toString('hex'),
+      dbRevert: '',
       activeText: '',
       activeThought: '',
       activeThoughtItem: null,
@@ -803,10 +1056,50 @@ export function createOpencodeCompanion(options = {}) {
       userInputCount: 0,
       hasAssistant: false,
       activeTurnDone: null,
+      turnCompactionHandled: false,
+      lastCompactionId: '',
     }
     bindNative(s, policyStore.nativeOf(id))
     live.set(id, s)
     return s
+  }
+
+  function liveHistoryOf(s) {
+    return `${s.history}:live:${s.liveToken}`
+  }
+
+  function livePlaceholderItems(s) {
+    return s.liveItems.map((it) => (
+      it.image ? { ...it, image: { mime: it.image.mime, data: '', lazy: true } } : it
+    ))
+  }
+
+  function syncIdleStateFromDb(s, dbData) {
+    if (!dbData) return
+    s.liveItems = [...dbData.items]
+    s.liveSeq = Math.max(s.liveSeq, dbData.toSeq)
+    s.pushedSeq = s.liveSeq
+    s.lastText = dbData.lastText || s.lastText
+    s.hasAssistant = s.hasAssistant || dbData.hasAssistant
+    const rotatedPrefix = s.native !== s.id ? `opencode:${s.id}:${s.native}` : ''
+    s.history = rotatedPrefix && !dbData.history.startsWith(rotatedPrefix) ? rotatedPrefix : dbData.history
+    s.dbRevert = dbData.revert ?? ''
+    s.userInputCount = Math.max(s.userInputCount, dbData.userCount ?? 0)
+  }
+
+  function resetLiveStateFromDb(s, dbData) {
+    if (!dbData) return
+    s.liveItems = [...dbData.items]
+    s.liveSeq = dbData.toSeq
+    s.pushedSeq = dbData.toSeq
+    s.lastText = dbData.lastText
+    s.hasAssistant = dbData.hasAssistant
+    const rotatedPrefix = s.native !== s.id ? `opencode:${s.id}:${s.native}` : ''
+    s.history = rotatedPrefix && !dbData.history.startsWith(rotatedPrefix) ? rotatedPrefix : dbData.history
+    s.dbRevert = dbData.revert ?? ''
+    s.userInputCount = dbData.userCount ?? 0
+    s.liveMode = false
+    s.liveToken = randomBytes(4).toString('hex')
   }
 
   function clientMsgIdLookup(s) {
@@ -818,9 +1111,10 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
-  function appendLiveItem(s, item) {
-    const seq = ++s.liveSeq
-    const full = { id: `${seq}#0`, seq, ts: new Date(now()).toISOString(), ...item }
+  function appendLiveItem(s, item, { seq, partIndex = 0 } = {}) {
+    const itemSeq = seq ?? ++s.liveSeq
+    if (itemSeq > s.liveSeq) s.liveSeq = itemSeq
+    const full = { id: `${itemSeq}#${partIndex}`, seq: itemSeq, ts: new Date(now()).toISOString(), ...item }
     s.liveItems.push(full)
     s.updatedAt = now()
     return full
@@ -830,7 +1124,7 @@ export function createOpencodeCompanion(options = {}) {
     if (stopped || closedSessions.has(s.id)) return
     if (!rt.watching(s.id) || !item) return
     if (item.seq <= s.pushedSeq) {
-      rt.append(s.id, { items: [light(item)], toSeq: s.pushedSeq, history: `${s.history}:live`, update: true })
+      rt.append(s.id, { items: [light(item)], toSeq: s.pushedSeq, history: liveHistoryOf(s), update: true })
     } else {
       pushLiveSnapshot(s)
     }
@@ -862,6 +1156,22 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
+  function onCheckUpdate(turn, upd) {
+    if (!turn || !upd) return
+    switch (upd.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const txt = upd.content?.text
+        if (typeof txt === 'string' && txt) turn.text += txt
+        break
+      }
+      case 'config_option_update': {
+        const { currentModel } = parseAcpModelOptions(upd.configOptions)
+        if (currentModel) turn.model = currentModel
+        break
+      }
+    }
+  }
+
   function onAcpUpdate(params) {
     const id = ownerOf(params?.sessionId)
     const upd = params?.update
@@ -874,12 +1184,32 @@ export function createOpencodeCompanion(options = {}) {
         applyConfigOptions(s, upd.configOptions)
         rt.sessionsChanged()
         break
-      case 'session_info_update':
-        if (typeof upd.title === 'string' && upd.title.trim()) {
+      case 'session_info_update': {
+        if (typeof upd.title === 'string' && upd.title.trim() && !s.renamed) {
           s.title = upd.title.trim()
           rt.sessionsChanged()
         }
+        const comp = upd._meta?.['opencode/compaction']
+        if (comp && typeof comp === 'object') {
+          const cid = typeof comp.messageId === 'string' ? comp.messageId : ''
+          if ((comp.status === 'completed' || comp.status === 'failed') && (!cid || cid !== s.lastCompactionId)) {
+            if (cid) s.lastCompactionId = cid
+            s.turnCompactionHandled = true
+            flushLiveText(s)
+            if (comp.status === 'completed') {
+              s.contextTokens = 0
+              appendLiveItem(s, compactionNotice(comp))
+            } else {
+              const e = comp.error
+              const msg = typeof e === 'string' ? e : (e?.message ?? '')
+              appendLiveItem(s, { role: 'system', kind: 'notice', text: msg ? `出错了：${snippet(msg)}` : '出错了' })
+            }
+            pushLiveSnapshot(s)
+            rt.sessionsChanged(0)
+          }
+        }
         break
+      }
       case 'agent_thought_chunk': {
         const txt = upd.content?.text
         if (typeof txt === 'string' && txt) {
@@ -913,13 +1243,32 @@ export function createOpencodeCompanion(options = {}) {
       case 'tool_call': {
         rt.streamEnd(id); flushLiveText(s)
         const cid = upd.toolCallId || `call_${now()}`, name = acpToolRawName(upd)
-        const item = appendLiveItem(s, { role: 'assistant', kind: 'tool_use', tool_name: toolName(name), tool_use_id: cid, tool_input: toolInput(name, upd.rawInput) })
-        s.activeTools.set(cid, { item, name, c: Array.isArray(upd.content) ? upd.content : [], r: upd.rawOutput })
+        const rawInput = upd.rawInput && typeof upd.rawInput === 'object' && !Array.isArray(upd.rawInput) && Object.keys(upd.rawInput).length > 0 ? upd.rawInput : undefined
+        const item = appendLiveItem(s, { role: 'assistant', kind: 'tool_use', tool_name: toolName(name), tool_use_id: cid, tool_input: toolInput(name, rawInput) })
+        s.activeTools.set(cid, { item, name, kind: upd.kind, title: upd.title, rawInput, c: Array.isArray(upd.content) ? upd.content : [], r: upd.rawOutput })
         pushLiveSnapshot(s); break
       }
       case 'tool_call_update': {
         const cid = upd.toolCallId, t = (cid && s.activeTools.get(cid)) || { c: [] }
-        if (t.item && upd.rawInput && typeof upd.rawInput === 'object') { t.item.tool_input = toolInput(t.name, upd.rawInput); pushLiveUpdate(s, t.item) }
+        if (t.item) {
+          const hasKind = typeof upd.kind === 'string' && Boolean(upd.kind.trim())
+          const hasInput = Boolean(upd.rawInput && typeof upd.rawInput === 'object' && !Array.isArray(upd.rawInput) && Object.keys(upd.rawInput).length > 0)
+          if (hasKind) t.kind = upd.kind
+          if (!t.title && typeof upd.title === 'string' && upd.title.trim()) t.title = upd.title
+          if (hasInput) t.rawInput = upd.rawInput
+          const nextName = (hasKind || hasInput || t.name === 'tool') ? acpToolRawName({ kind: t.kind, title: t.title, rawInput: t.rawInput }) : t.name
+          const nameChanged = nextName !== t.name
+          if (nameChanged) {
+            t.name = nextName
+            t.item.tool_name = toolName(nextName)
+          }
+          if (hasInput || (nameChanged && t.rawInput)) {
+            t.item.tool_input = toolInput(t.name, t.rawInput)
+            pushLiveUpdate(s, t.item)
+          } else if (nameChanged) {
+            pushLiveUpdate(s, t.item)
+          }
+        }
         if (Array.isArray(upd.content) && upd.content.length) t.c = upd.content
         if (upd.rawOutput != null) t.r = upd.rawOutput
         const err = upd.status === 'failed' || upd.status === 'error'
@@ -947,7 +1296,7 @@ export function createOpencodeCompanion(options = {}) {
       .map((it) => (it.image ? { ...it, image: { mime: it.image.mime, data: '', lazy: true } } : light(it)))
     const fromSeq = s.pushedSeq
     s.pushedSeq = s.liveSeq
-    rt.append(s.id, { items: fresh, fromSeq, toSeq: s.liveSeq, history: `${s.history}:live` })
+    rt.append(s.id, { items: fresh, fromSeq, toSeq: s.liveSeq, history: liveHistoryOf(s) })
   }
 
   // ---- session listing and reading ----
@@ -960,7 +1309,7 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   function liveRow(s) {
-    const status = s.asks.size > 0
+    const status = isGiven(s.id) && !s.worker?.acp.pid ? 'offline' : s.asks.size > 0 // a visitor's runs in its worker or not at all
       ? 'blocked'
       : (s.running || s.queued > 0 ? 'working' : (s.hasAssistant || s.liveItems.length > 0 ? 'done' : 'idle'))
     const efforts = effortsForModel(s)
@@ -992,15 +1341,25 @@ export function createOpencodeCompanion(options = {}) {
     return row
   }
 
+  /**
+   * The newest root sessions on disk, read at most every LIST_CACHE ms unless the cache was invalidated (at = 0). A
+   * failed read keeps the last rows that were read and waits as long as a good one; a missing database has none.
+   */
   async function dbRows() {
     if (now() - listCache.at < LIST_CACHE) return listCache.rows
-    const kind = await detectSchema()
     let rows = []
-    if (kind === 'v2') {
-      rows = await queryRows('select id, title, directory, time_updated, model from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit ?', ROOTS)
-    } else if (kind === 'v1') {
-      rows = await queryRows('select id, title, directory, time_updated, model from session where parent_id is null and time_archived is null order by time_updated desc limit ?', ROOTS)
+    try {
+      const kind = await detectSchema(true)
+      if (kind === 'v2') {
+        rows = await queryRowsStrict('select id, title, directory, time_updated, model from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit ?', ROOTS)
+      } else if (kind === 'v1') {
+        rows = await queryRowsStrict('select id, title, directory, time_updated, model from session where parent_id is null and time_archived is null order by time_updated desc limit ?', ROOTS)
+      }
+    } catch (err) {
+      if (err === DB_READ_ERROR) rows = listCache.rows
+      else if (err !== DB_MISSING) throw err
     }
+    rows = named(rows)
     listCache = { at: now(), rows }
     return rows
   }
@@ -1015,7 +1374,7 @@ export function createOpencodeCompanion(options = {}) {
     }
     const absorbed = policyStore.absorbed()
     for (const r of await dbRows()) {
-      if (seenIds.has(r.id) || closedSessions.has(r.id) || absorbed.has(r.id)) continue
+      if (seenIds.has(r.id) || closedSessions.has(r.id) || checkSessions.has(r.id) || absorbed.has(r.id)) continue
       seenIds.add(r.id)
       const directory = r.directory || ''
       const model = parseSessionModelJson(r.model)
@@ -1034,10 +1393,41 @@ export function createOpencodeCompanion(options = {}) {
         ...(model ? { model } : {}),
       })
     }
+    // OpenCode keeps a command with the native session it was started in.
+    const nativesOf = new Map(rows.map((r) => [r.session_id, new Set([r.session_id, live.get(r.session_id)?.native || r.session_id])]))
+    for (const [native, id] of absorbed) nativesOf.get(id)?.add(native)
+    const bgMap = await loadBackgroundShells(
+      queryRows,
+      [...nativesOf.values()].flatMap((natives) => [...natives]),
+      hasJobTable,
+      now(),
+      {
+        hasPartTable: () => hasSessionPartTable(false),
+        checkMessages: true,
+        isPidAlive,
+        probePtyPipes,
+        includeRunning: (nativeId) => {
+          const s = live.get(ownerOf(nativeId))
+          return s?.native === nativeId && !closedSessions.has(s.id)
+        },
+        sessionProcess: (nativeId) => {
+          const s = live.get(ownerOf(nativeId))
+          if (s?.native !== nativeId || closedSessions.has(s.id)) return { alive: false, startedAt: 0 }
+          const acp = s.assistant ? s.worker?.acp : sharedAcp
+          return { alive: Boolean(acp?.pid), startedAt: Number(acp?.startedAt) || 0 }
+        },
+      },
+    )
+    for (const r of rows) {
+      const bg = [...nativesOf.get(r.session_id)].flatMap((native) => bgMap.get(native) ?? [])
+      const running = bg.flatMap((b) => b.running), ended = bg.flatMap((b) => b.ended)
+      if (r.status !== 'offline' && running.length > 0) r.background = running
+      if (ended.length > 0) r.background_ended = bg.length > 1 ? ended.sort((a, b) => Date.parse(a.ended_at) - Date.parse(b.ended_at)).slice(-20) : ended
+    }
     return rt.recent(rows, {
       days: listDays,
       max: maxSessions,
-      pinned: (r) => r.status === 'working' || r.status === 'blocked',
+      pinned: (r) => r.status === 'working' || r.status === 'blocked' || (r.background?.length ?? 0) > 0,
       id: (r) => r.session_id,
       updatedAt: (r) => Date.parse(r.updated_at) || 0,
     })
@@ -1086,6 +1476,10 @@ export function createOpencodeCompanion(options = {}) {
           partsFor = d
           partsPresent = true
         }
+        if (db === d && tables.has('job')) {
+          jobsFor = d
+          jobsPresent = true
+        }
         kind = 'v2'
       } else if (tables.has('session') && tables.has('message') && tables.has('part')) {
         schemaKind = 'v1'
@@ -1108,17 +1502,19 @@ export function createOpencodeCompanion(options = {}) {
   async function listHistory(params) {
     const rows = []
     const seenIds = new Set()
+    const absorbed = policyStore.absorbed()
     let complete = true
     try {
       const d = await database()
       if (!d) {
-        // No readable opencode.db (missing file, no sqlite binding or a repeated open failure): the only history this
-        // companion can know is the ACP sessions it drives in memory. The disk catalog is not proven complete.
+        if (!dbMissing) throw new Error('opencode database unavailable')
+        // No opencode.db: the only history this companion can know is the ACP sessions it drives in memory. The disk
+        // catalog is not proven complete.
         complete = false
       } else {
-        const absorbed = policyStore.absorbed()
-        for (const r of historyDbRows(d)) {
-          if (!r?.id || seenIds.has(r.id) || absorbed.has(r.id)) continue
+        const historyRows = named(historyDbRows(d))
+        for (const r of historyRows) {
+          if (!r?.id || seenIds.has(r.id) || absorbed.has(r.id) || checkSessions.has(r.id)) continue
           seenIds.add(r.id)
           rows.push(historyRowFromDb(r))
         }
@@ -1129,7 +1525,7 @@ export function createOpencodeCompanion(options = {}) {
       complete = false
       // Degrade to the last capped live catalog rather than answering an empty source.
       for (const r of listCache.rows) {
-        if (!r?.id || seenIds.has(r.id)) continue
+        if (!r?.id || seenIds.has(r.id) || absorbed.has(r.id) || checkSessions.has(r.id)) continue
         seenIds.add(r.id)
         rows.push(historyRowFromDb(r))
       }
@@ -1145,20 +1541,56 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   async function sessionContent(id) {
+    if (checkSessions.has(id)) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
     const s = live.get(id)
-    const dbData = await readChainItems(id, clientMsgIdLookup(s))
-    if (s && (s.running || !dbData || dbData.items.length < s.liveItems.length)) {
-      const placeholderItems = s.liveItems.map((it) => (
-        it.image ? { ...it, image: { mime: it.image.mime, data: '', lazy: true } } : it
-      ))
+    if (s) {
+      if (s.liveMode || s.running || s.queued > 0) {
+        if (!s.running && s.queued === 0) {
+          const meta = await readChainSnapshotMeta(id)
+          if (meta && meta.revert !== s.dbRevert) {
+            const dbData = await readChainItems(id, clientMsgIdLookup(s))
+            if (dbData && (dbData.revert ?? '') !== s.dbRevert) {
+              resetLiveStateFromDb(s, dbData)
+              return {
+                items: dbData.items,
+                fullItems: dbData.items,
+                toSeq: dbData.toSeq,
+                history: dbData.history,
+                dbData,
+              }
+            }
+          }
+        }
+        return {
+          items: livePlaceholderItems(s),
+          fullItems: s.liveItems,
+          toSeq: s.liveSeq,
+          history: liveHistoryOf(s),
+          dbData: null,
+        }
+      }
+      const dbData = await readChainItems(id, clientMsgIdLookup(s))
+      if (dbData) {
+        const nextRevert = dbData.revert ?? ''
+        if (nextRevert !== s.dbRevert) resetLiveStateFromDb(s, dbData)
+        else syncIdleStateFromDb(s, dbData)
+        return {
+          items: dbData.items,
+          fullItems: dbData.items,
+          toSeq: dbData.toSeq,
+          history: dbData.history,
+          dbData,
+        }
+      }
       return {
-        items: placeholderItems,
+        items: livePlaceholderItems(s),
         fullItems: s.liveItems,
         toSeq: s.liveSeq,
-        history: `${s.history}:live`,
-        dbData,
+        history: s.history,
+        dbData: null,
       }
     }
+    const dbData = await readChainItems(id, undefined, { throwOnDbError: true })
     if (dbData) {
       return {
         items: dbData.items,
@@ -1167,9 +1599,6 @@ export function createOpencodeCompanion(options = {}) {
         history: dbData.history,
         dbData,
       }
-    }
-    if (s) {
-      return { items: [], fullItems: [], toSeq: 0, history: s.history, dbData: null }
     }
     throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
   }
@@ -1198,20 +1627,26 @@ export function createOpencodeCompanion(options = {}) {
     const [seqText, idxText] = String(params.item_id).split('#')
     const seq = Number(seqText)
     const idx = Number(idxText)
-    if (c.dbData?.meta?._schema === 'v1' && Number.isSafeInteger(seq) && seq >= 1) {
-      const msg = c.dbData.messages?.[seq - 1]
-      const rawParts = msg ? (c.dbData.partsByMessage.get(msg.id) ?? []).map((p) => {
+    const dbData = c.dbData ?? await readChainItems(params.session_id, clientMsgIdLookup(live.get(params.session_id)), { throwOnDbError: true })
+    if (dbData?.meta?._schema === 'v1' && Number.isSafeInteger(seq) && seq >= 1) {
+      const msg = dbData.messages?.[seq - 1]
+      const rawParts = msg ? (dbData.partsByMessage.get(msg.id) ?? []).map((p) => {
         try { return JSON.parse(p.data) } catch { return {} }
       }) : []
       const img = v1ImageOf(rawParts, idx)
       if (img) return img
-    } else if (c.dbData?.meta?._schema === 'v2' && Number.isSafeInteger(seq) && seq >= 1) {
-      const at = segmentOf(c.dbData, seq) ?? { native: params.session_id, seq }
-      const [r] = await queryRows('select id, seq, type, data from session_message where session_id = ? and seq = ?', at.native, at.seq)
-      if (r) {
-        const msg = fromRow(r)
-        const img = imageOf(msg, idx) || await loadBlobImage(queryRows, { sessionId: at.native, msg, seq: at.seq, idx })
-        if (img) return img
+    } else if (dbData?.meta?._schema === 'v2' && Number.isSafeInteger(seq) && seq >= 1) {
+      const at = segmentOf(dbData, seq) ?? { native: params.session_id, seq }
+      try {
+        const [r] = await queryRowsStrict('select id, seq, type, data from session_message where session_id = ? and seq = ?', at.native, at.seq)
+        if (r) {
+          const msg = fromRow(r)
+          const img = imageOf(msg, idx) || await loadBlobImage(queryRowsStrict, { sessionId: at.native, msg, seq: at.seq, idx })
+          if (img) return img
+        }
+      } catch (err) {
+        if (err === DB_READ_ERROR) throw dbUnavailableError()
+        if (err !== DB_MISSING) throw err
       }
     }
     throw new RpcError(`no image ${params.item_id}`, 'not_found')
@@ -1311,7 +1746,12 @@ export function createOpencodeCompanion(options = {}) {
   async function handlePermissionRequest(params) {
     const id = ownerOf(params?.sessionId)
     const s = live.get(id)
-    if (!s || closedSessions.has(id)) return { outcome: { outcome: 'cancelled' } }
+    const turnAbort = s?.abort
+    const worker = s?.worker
+    const isCancelled = () => stopped || !s || closedSessions.has(id) || live.get(id) !== s
+      || Boolean(turnAbort?.signal.aborted)
+      || Boolean(s.assistant && worker && (worker.retiring || s.worker !== worker))
+    if (isCancelled()) return { outcome: { outcome: 'cancelled' } }
     const options = Array.isArray(params?.options) ? params.options : []
     const allowOnce = pickOption(options, 'allow_once') ?? options[0]
     const allowAlways = pickOption(options, 'allow_always') ?? allowOnce
@@ -1321,24 +1761,35 @@ export function createOpencodeCompanion(options = {}) {
       ? params.toolCall.rawInput
       : {}
     const shellCommands = []
+    let uninspectableShellCommand = false
     for (const candidate of [rawInput.command, rawInput.cmd, card.tool_input?.command, card.tool_input?.cmd]) {
-      if (typeof candidate === 'string' && candidate.trim()) shellCommands.push(candidate)
+      if (candidate === undefined || candidate === null) continue
+      if (typeof candidate === 'string') {
+        if (candidate.trim()) shellCommands.push(candidate)
+      } else {
+        uninspectableShellCommand = true
+      }
     }
     const toolKind = String(params?.toolCall?.kind ?? '').trim().toLowerCase()
-    const isShell = card.raw_name === 'bash' || card.raw_name === 'shell' || toolKind === 'execute' || shellCommands.length > 0
+    const isShell = card.raw_name === 'bash' || card.raw_name === 'shell'
+      || toolKind === 'execute' || toolKind === 'terminal'
+      || shellCommands.length > 0 || uninspectableShellCommand
 
     // 1. Assistant command gates are never auto-approved, even in bypassPermissions.
     // Match against all unclipped command fields and fail closed if gate rules or command text are unavailable.
     if (s.assistant && isShell) {
-      if (!gateShellRulesReady) await refreshGateRules()
+      if (!gates.ready) {
+        await gates.refresh()
+        if (isCancelled()) return { outcome: { outcome: 'cancelled' } }
+      }
       for (const cmd of shellCommands) {
-        if (matchShellGate(cmd, gateShellRules)) {
+        if (gates.match(cmd)) {
           return rejectOnce
             ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
             : { outcome: { outcome: 'cancelled' } }
         }
       }
-      if (!gateShellRulesReady || !rt.hubConnected || shellCommands.length === 0) {
+      if (uninspectableShellCommand || !gates.ready || !rt.hubConnected || shellCommands.length === 0) {
         return rejectOnce
           ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
           : { outcome: { outcome: 'cancelled' } }
@@ -1405,7 +1856,7 @@ export function createOpencodeCompanion(options = {}) {
   // A new native session for a conversation whose policy changed on the rotate channel. Its system prompt carries the
   // new policy (none after a demotion); the earlier native sessions stay on disk and are read as one transcript.
   async function rotateNative(s, acp) {
-    const created = await acp.newSession({ cwd: s.cwd, mcpServers: [s.mcpRoute.acpServer] })
+    const created = await acp.newSession({ cwd: s.cwd, mcpServers: s.mcpRoute ? [s.mcpRoute.acpServer] : [] })
     const native = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
     if (!native || native === s.native || live.has(native) || nativeOwner.has(native)) throw new RpcError('OpenCode did not start a new session. Nothing was sent.', SUPERVISION_ERROR_CODE)
     assertSessionOpen(s.id)
@@ -1415,18 +1866,67 @@ export function createOpencodeCompanion(options = {}) {
     s.snapshot = snapshot
     s.rotating = false
     s.history = `opencode:${s.id}:${native}`
+    if (!s.mcpRoute) await withTools(s, acp)
     return created
   }
 
-  async function ensureLoaded(s, acp, { isCancelled } = {}) {
+  // Loads an Assistant conversation with its tools: a process of its own below it, by which the node knows whose they
+  // are. OpenCode answers once they are listed, or without a word when they could not be, so the process leaves its pid
+  // and a newline in a file when it has listed them. Where none does (the program is missing, broken or older than this,
+  // or the file cannot be made) the proxy serves them.
+  async function withTools(s, acp) {
+    const load = (server) => acp.resumeSession({ sessionId: s.native, cwd: s.cwd, mcpServers: [server], ...nativePolicy(s) })
+    if (!s.mcpRoute) {
+      await gates.refresh()
+      const root = stateDir(home, env), file = join(env.TMPDIR || tmpdir(), `persona-${randomUUID()}`)
+      const command = [options.personadBin, join(root, 'bin', 'persona-node'), join(root, 'bin', 'personad')].find((path) => path && existsSync(path)) || root
+      const variables = { SESSION_ID: s.id, ASSISTANT: '1', HOME: root, MCP_PLAIN: file }
+      let why = await writeFile(file, '', { mode: 0o600, flag: 'wx' }).then(() => '', (err) => err.message)
+      if (!why) try {
+        const res = await load({ name: 'persona', command, args: ['mcp'], env: Object.entries(variables).map(([name, value]) => ({ name: 'PERSONA_' + name, value })) })
+        const said = await readFile(file, 'utf8').catch(() => '')
+        s.toolsPid = /^\d+\n$/.test(said) ? Number(said) : 0
+        if (toolsRun(s)) return res
+        why = `${command} did not list them`
+      } finally { await rm(file, { force: true }).catch(() => {}) }
+      log(`persona: opencode: a conversation has no tools of its own: ${why}`)
+      if (isGiven(s.id)) throw noVisitor()
+      const route = await mcpProxy.allocate({ session: s, sessionId: s.id, assistant: true })
+      if (stopped || closedSessions.has(s.id)) {
+        route.release()
+        throw new RpcError('opencode 会话已关闭', 'closed')
+      }
+      s.mcpRoute = route
+    }
+    return load(s.mcpRoute.acpServer)
+  }
+
+  // The tools' process runs, and is this user's: one that may not be signalled is another's.
+  function toolsRun(s) {
+    try { return s.toolsPid > 0 && process.kill(s.toolsPid, 0) } catch { return false }
+  }
+
+  // Loads s for a message, again when its tools have ended.
+  function loadWithTools(s, acp, options) {
+    return ensureLoaded(s, acp, { ...options, tools: true })
+  }
+
+  // Loads of one conversation follow one another, so each sees what the one before it left.
+  function ensureLoaded(s, acp, options) {
+    if (!s.assistant || !ownTools) return loadOnce(s, acp, options)
+    return s.loading = s.loading.catch(() => {}).then(() => loadOnce(s, acp, options))
+  }
+
+  async function loadOnce(s, acp, { isCancelled, tools } = {}) {
     if (acp === sharedAcp) cancelAcpIdleStop()
     const initialized = await acp.ensureStarted()
     assertSessionOpen(s.id)
     if (isCancelled?.()) return
     verifyWorkerPolicy(s, initialized)
+    if (tools && s.assistant && !s.mcpRoute && !toolsRun(s)) s.loadedGeneration = 0
     if (!s.rotating && s.loadedGeneration === acp.generation && acp.loadedSessions.has(s.native)) return
     const desiredMode = s.mode
-    if (!s.mcpRoute) {
+    if (!s.mcpRoute && !(s.assistant && ownTools)) {
       const route = s.assistant
         ? await mcpProxy.allocate({ session: s, sessionId: s.id, assistant: true })
         : await mcpProxy.forSession(s)
@@ -1442,9 +1942,7 @@ export function createOpencodeCompanion(options = {}) {
       if (isCancelled?.()) return
     }
     const desired = { model: s.model, effort: s.effort, permission_mode: desiredMode }
-    const res = s.rotating ? await rotateNative(s, acp) : await (s.assistant ? acp.resumeSession({
-      sessionId: s.native, cwd: s.cwd, mcpServers: [s.mcpRoute.acpServer], ...nativePolicy(s),
-    }) : acp.loadSession({
+    const res = s.rotating ? await rotateNative(s, acp) : await (s.assistant ? withTools(s, acp) : acp.loadSession({
       sessionId: s.native, cwd: s.cwd, mcpServers: [s.mcpRoute.acpServer],
     }))
     if (stopped || closedSessions.has(s.id)) {
@@ -1458,7 +1956,11 @@ export function createOpencodeCompanion(options = {}) {
     if (s.assistant) {
       try {
         await applySessionConfig(s, {
-          ...desired, forceModel: Boolean(desired.model), forceEffort: Boolean(desired.effort), forceMode: true, isCancelled,
+          ...desired,
+          forceModel: Boolean(desired.model),
+          forceEffort: Boolean(desired.effort),
+          forceMode: true,
+          isCancelled,
         }, acp)
         assertSessionOpen(s.id)
         if (isCancelled?.()) {
@@ -1498,7 +2000,7 @@ export function createOpencodeCompanion(options = {}) {
     s.loadedGeneration = acp.generation
   }
 
-  async function applySessionConfig(s, { model, effort, permission_mode, forceModel = false, forceEffort = false, forceMode = false, isCancelled }, acp = s.worker?.acp || sharedAcp) {
+  async function applySessionConfig(s, { model, effort, permission_mode, forceModel = false, forceEffort = false, forceMode = false, strictEffort = false, isCancelled }, acp = s.worker?.acp || sharedAcp) {
     if (permission_mode) {
       assertSessionOpen(s.id)
       if (isCancelled?.()) return
@@ -1542,6 +2044,13 @@ export function createOpencodeCompanion(options = {}) {
           throw new RpcError(`opencode 切换模型失败（${resolved.id}）：${err.message}`, 'opencode')
         }
         assertSessionOpen(s.id)
+        if (!Array.isArray(res?.configOptions) && resolved.id !== s.model) {
+          s.configOptionsKnown = false
+          s.effortConfigId = ''
+          s.acpEfforts = []
+          s.effortOptionsKnown = false
+          s.effort = ''
+        }
         applyConfigOptions(s, res?.configOptions, { preserveMode: true })
         s.model = resolved.id
       }
@@ -1555,12 +2064,47 @@ export function createOpencodeCompanion(options = {}) {
         throw new RpcError(`不支持的思考深度 "${effort}"`, 'bad_request')
       }
       if (forceEffort || normalizedEffort !== s.effort) {
+        const support = inspectEffortSupport(s, normalizedEffort)
+        if (support.supported === false) {
+          if (strictEffort) {
+            throw new RpcError(
+              `OpenCode model "${s.model || 'default'}" does not support reasoning effort "${normalizedEffort}" (${support.reason})`,
+              'unsupported',
+            )
+          }
+          if (!s.effortConfigId) {
+            s.effort = ''
+          } else if (s.effort && !s.acpEfforts.includes(s.effort)) {
+            s.effort = ''
+          }
+          log(`persona: opencode skipping unsupported effort "${normalizedEffort}" for model "${s.model || 'default'}": ${support.reason}`)
+          return
+        }
         const configId = s.effortConfigId || 'variant'
         let res
         try {
           res = await acp.setConfigOption(s.native, configId, normalizedEffort)
         } catch (err) {
           assertSessionOpen(s.id)
+          if (isUnsupportedEffortError(err)) {
+            const detail = errorDetailText(err)
+            if (!s.effortConfigId || err.code === -32601 || UNSUPPORTED_OPTION_ID_RE.test(detail)) {
+              s.effortConfigId = ''
+              s.acpEfforts = []
+              s.effortOptionsKnown = false
+              s.effort = ''
+            } else if (s.effort === normalizedEffort || (s.acpEfforts.length > 0 && !s.acpEfforts.includes(s.effort))) {
+              s.effort = ''
+            }
+            if (strictEffort) {
+              throw new RpcError(
+                `OpenCode model "${s.model || 'default'}" does not support reasoning effort "${normalizedEffort}": ${err.message}`,
+                'unsupported',
+              )
+            }
+            log(`persona: opencode effort "${normalizedEffort}" unsupported via ACP "${configId}" for model "${s.model || 'default'}": ${err.message}; continuing without setting effort`)
+            return
+          }
           throw new RpcError(`opencode 切换思考深度失败（${normalizedEffort}）：${err.message}`, 'opencode')
         }
         assertSessionOpen(s.id)
@@ -1595,40 +2139,46 @@ export function createOpencodeCompanion(options = {}) {
     }
 
     const isAsst = assistantEnabled && (params.assistant === true || isAssistantDir(cwd, home))
-    if (isAsst) await ensureGateRules()
+    const given = isGiven(params.session_id) ? params.session_id : undefined
+    if (given && !(isAsst && ownTools)) throw noVisitor()
+    if (isAsst) await gates.ensure()
     if (initialPolicy && !isAsst) throw new RpcError('Follow-up instructions require an Assistant conversation', SUPERVISION_ERROR_CODE)
-    let worker, record
+    let worker, record, seed
     let acp = sharedAcp
     let route
     let sessionId = ''
     let createdState
     if (!worker) cancelAcpIdleStop()
     try {
-      route = await mcpProxy.allocate({ assistant: isAsst, mode: reqMode || 'default' })
+      if (!isAsst || !ownTools) route = await mcpProxy.allocate({ assistant: isAsst })
       record = isAsst ? await policyStore.create(initialPolicy) : null
-      const seed = { policy: initialPolicy, policyRecord: record, mcpRoute: route }
+      seed = { id: given, policy: initialPolicy, policyRecord: record, mcpRoute: route }
       worker = isAsst ? await assistantWorkers.reserve(seed) : null
       acp = worker?.acp || sharedAcp
       const initialized = await acp.ensureStarted()
       verifyWorkerPolicy(seed, initialized)
-      const created = await acp.newSession({ cwd, mcpServers: [route.acpServer], ...(isAsst ? nativePolicy(seed) : {}) })
-      sessionId = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
-      if (!sessionId) throw new RpcError('opencode ACP 没有返回新会话 ID', 'opencode')
+      const created = await acp.newSession({ cwd, mcpServers: route ? [route.acpServer] : [], ...(isAsst ? nativePolicy(seed) : {}) })
+      const native = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
+      if (!native) throw new RpcError('opencode ACP 没有返回新会话 ID', 'opencode')
+      sessionId = given ?? native
+      // The process of a conversation's tools is told its id, so they join it once it has one.
+      if (!route) await withTools(Object.assign(seed, { id: sessionId, native, cwd }), acp)
       await policyStore.bind(record, sessionId)
 
       const initialTitle = typeof params.prompt === 'string' && params.prompt.trim()
         ? snippet(visibleUserText(params.prompt))
         : ''
       // Leave model empty until ACP reports its actual currentValue or setConfigOption succeeds.
-      if (live.has(sessionId) || closedSessions.has(sessionId) || nativeOwner.has(sessionId)) throw new Error('ACP returned an already-owned session')
+      if (live.has(sessionId) || closedSessions.has(sessionId) || nativeOwner.has(native)) throw new Error('ACP returned an already-owned session')
       // The rotate channel compares later policies with the one this session was created with, across restarts.
-      if (isAsst && supervisionReady?.channel === 'rotate') await policyStore.setNative(sessionId, sessionId, policyFingerprint(initialPolicy))
+      if (given || isAsst && supervisionReady?.channel === 'rotate') await policyStore.setNative(sessionId, native, policyFingerprint(initialPolicy))
       const s = createLiveState(sessionId, cwd, {
         assistant: isAsst,
         title: initialTitle,
         model: '',
         mode: reqMode || 'default',
         startedByPersona: true,
+        liveMode: true,
       })
       createdState = s
       s.policy = initialPolicy
@@ -1636,10 +2186,12 @@ export function createOpencodeCompanion(options = {}) {
       if (worker) {
         assistantWorkers.bind(worker, s)
         rt.assistantPid(s.id, acp.pid)
+        rt.sessionPid(s.id, acp.pid)
       }
       s.loadedGeneration = acp.generation
-      s.mcpRoute = route
-      route.bind(s)
+      s.toolsPid = seed.toolsPid
+      s.mcpRoute = seed.mcpRoute
+      s.mcpRoute?.bind(s)
       onSessionId?.(sessionId)
       applyConfigOptions(s, created.configOptions, { preserveMode: Boolean(reqMode) })
 
@@ -1679,10 +2231,10 @@ export function createOpencodeCompanion(options = {}) {
       scheduleAcpIdleStop()
       return { session: liveRow(s) }
     } catch (err) {
-      route?.release()
+      ;(seed?.mcpRoute || route)?.release()
       if (createdState && live.get(sessionId) === createdState) {
         live.delete(sessionId)
-        await acp.closeSession(sessionId).catch(() => {})
+        await acp.closeSession(createdState.native).catch(() => {})
       }
       if (worker) await assistantWorkers.discard(worker)
       else scheduleAcpIdleStop()
@@ -1701,26 +2253,26 @@ export function createOpencodeCompanion(options = {}) {
     if (s) return s
     if (nativesError && assistantEnabled) {
       // Without the native-session map a rotated conversation would resume the session it left, and its old policy.
-      const meta = await readDbSessionMeta(id)
+      let meta = null
+      try {
+        meta = await readDbSessionMeta(id, true)
+      } catch (err) {
+        if (err === DB_READ_ERROR) throw dbUnavailableError()
+        if (err !== DB_MISSING) throw err
+      }
       if (meta && isAssistantDir(meta.directory || home, home)) throw new RpcError('OpenCode could not read which session this conversation runs on. Nothing was sent.', SUPERVISION_ERROR_CODE)
     }
-    if (nativeOwner.has(id) || policyStore.absorbed().has(id)) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
-    const dbData = await readChainItems(id)
+    if (nativeOwner.has(id) || checkSessions.has(id) || policyStore.absorbed().has(id)) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
+    const dbData = await readChainItems(id, undefined, { throwOnDbError: true })
     if (!dbData) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
     const cwd = dbData.meta.directory || home
     s = createLiveState(id, cwd, {
-      assistant: assistantEnabled && isAssistantDir(cwd, home),
+      assistant: isGiven(id) || assistantEnabled && isAssistantDir(cwd, home),
       title: dbData.meta.title || basename(cwd) || 'opencode',
       model: dbData.model || '',
       mode: 'default',
     })
-    s.liveItems = [...dbData.items]
-    s.liveSeq = dbData.toSeq
-    s.pushedSeq = dbData.toSeq
-    s.lastText = dbData.lastText
-    s.hasAssistant = dbData.hasAssistant
-    s.history = dbData.history
-    s.userInputCount = dbData.userCount ?? 0
+    syncIdleStateFromDb(s, dbData)
     return s
   }
 
@@ -1734,7 +2286,7 @@ export function createOpencodeCompanion(options = {}) {
       throw new RpcError('消息是空的', 'bad_request')
     }
 
-    const isAsst = assistantEnabled && (params.assistant === true || s.assistant)
+    const isAsst = isGiven(id) || assistantEnabled && (params.assistant === true || s.assistant)
     if (isAsst && !s.assistant && (s.running || s.queued || s.asks.size || s.admitting)) throw new RpcError('Wait for the Agent turn to finish before changing its role', 'busy')
     if (isAsst && !s.assistant && sharedAcp.loadedSessions.has(s.native)) {
       throw new RpcError('Start a new assistant conversation instead of sharing an Agent execution process', 'busy')
@@ -1758,7 +2310,7 @@ export function createOpencodeCompanion(options = {}) {
           if (catalog.length === 0) await models()
           resolveModel(params.model, catalog)
         }
-        if (isAsst) await ensureGateRules()
+        if (isAsst) await gates.ensure()
       }
       transition = await synchronizePolicy(s, policy, interruptVersion)
       worker = isAsst ? await assistantWorkers.acquire(s) : null
@@ -1772,9 +2324,15 @@ export function createOpencodeCompanion(options = {}) {
     let enqueued = false
     try {
 
-      const promptText = isAsst && typeof params.context === 'string' && params.context.trim()
+      const rawPromptText = isAsst && typeof params.context === 'string' && params.context.trim()
         ? promptWithContext(rawText, params.context)
         : rawText
+      const shown = visibleUserText(rawText)
+      const isCompact = images.length === 0 && isCompactCommand(rawPromptText)
+      const promptText = isCompact ? rawPromptText.trim() : rawPromptText
+
+      // A visitor is told why at once, before the message is taken: also of one that comes while another is looked at.
+      if (isGiven(id) && !s.running) await loadWithTools(s, acp)
 
       // Validate model/mode/effort upfront when idle so invalid requests fail immediately instead of asynchronously.
       if (!wasBusy) {
@@ -1794,7 +2352,7 @@ export function createOpencodeCompanion(options = {}) {
         }
         if (isAsst) {
           try {
-            await ensureGateRules()
+            await gates.ensure()
           } catch (err) {
             throw err
           }
@@ -1805,12 +2363,13 @@ export function createOpencodeCompanion(options = {}) {
       if (stopped || closedSessions.has(id) || interruptVersion !== s.interruptVersion) {
         throw new RpcError('Input was interrupted before delivery', 'busy', { delivered: 'none' })
       }
+      let activeWorker = worker
       const turnDone = s.tail.catch(() => {}).then(async () => {
         s.queued = Math.max(0, s.queued - 1)
         if (stopped || closedSessions.has(id) || interruptVersion !== s.interruptVersion) {
           listCache.at = 0
           if (!stopped) rt.sessionsChanged(0)
-          if (!worker) scheduleAcpIdleStop()
+          if (!activeWorker) scheduleAcpIdleStop()
           return
         }
         s.running = true
@@ -1821,35 +2380,14 @@ export function createOpencodeCompanion(options = {}) {
         s.activeThought = ''
         s.activeThoughtItem = null
         s.activeTools.clear()
-
-        const shown = visibleUserText(rawText)
-        s.userInputCount++
-        if (shown) {
-          if (params.client_msg_id) {
-            s.sentClientMsgIds.set(s.userInputCount, { text: shown, id: params.client_msg_id })
-          }
-          appendLiveItem(s, {
-            role: 'user',
-            kind: 'text',
-            text: shown,
-            ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
-          })
-        }
-        for (const img of images) {
-          appendLiveItem(s, {
-            role: 'user',
-            kind: 'image',
-            image: { mime: img.mime || img.media_type || 'image/png', data: img.data },
-          })
-        }
-        pushLiveSnapshot(s)
-        rt.sessionsChanged(0)
+        s.turnCompactionHandled = false
 
         const cancelledBeforePrompt = () => (
           stopped || closedSessions.has(id) || interruptVersion !== s.interruptVersion || Boolean(s.abort?.signal.aborted)
         )
         const finishPrePromptCancel = () => {
           if (stopped || closedSessions.has(id)) return
+          s.liveMode = true
           if (s.processFailure) {
             const msg = s.turnError || 'OpenCode execution process exited unexpectedly'
             s.turnError = msg
@@ -1858,20 +2396,80 @@ export function createOpencodeCompanion(options = {}) {
             appendLiveItem(s, { role: 'system', kind: 'notice', text: '已中断' })
           }
         }
+        let turnAcp = activeWorker?.acp || sharedAcp
         try {
-          if (isAsst) await ensureGateRules()
+          if (isAsst && (!activeWorker || activeWorker.retiring)) {
+            if (activeWorker) {
+              assistantWorkers.release(activeWorker)
+              activeWorker = null
+            }
+            activeWorker = await assistantWorkers.acquire(s)
+            turnAcp = activeWorker.acp
+          }
+          if (!s.liveMode) {
+            const dbData = await readChainItems(id, clientMsgIdLookup(s))
+            if (stopped || closedSessions.has(id)) return
+            if (dbData) syncIdleStateFromDb(s, dbData)
+            s.liveMode = true
+          } else {
+            const meta = await readChainSnapshotMeta(id)
+            if (stopped || closedSessions.has(id)) return
+            if (meta && meta.toSeq > s.liveSeq) s.liveSeq = meta.toSeq
+          }
+
           if (cancelledBeforePrompt()) {
             finishPrePromptCancel()
             return
           }
-          await ensureLoaded(s, acp, { isCancelled: cancelledBeforePrompt })
+
+          if (isCompact) {
+            appendLiveItem(s, {
+              role: 'system',
+              kind: 'notice',
+              text: COMPACT_NOTICE,
+              ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
+            })
+          } else {
+            s.userInputCount++
+            if (shown || images.length > 0) {
+              const userSeq = ++s.liveSeq
+              if (shown) {
+                if (params.client_msg_id) {
+                  s.sentClientMsgIds.set(s.userInputCount, { text: shown, id: params.client_msg_id })
+                }
+                appendLiveItem(s, {
+                  role: 'user',
+                  kind: 'text',
+                  text: shown,
+                  ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
+                }, { seq: userSeq, partIndex: 0 })
+              }
+              for (let i = 0; i < images.length; i++) {
+                const img = images[i]
+                appendLiveItem(s, {
+                  role: 'user',
+                  kind: 'image',
+                  image: { mime: img.mime || img.media_type || 'image/png', data: img.data },
+                }, { seq: userSeq, partIndex: 1 + i })
+              }
+            }
+          }
+          pushLiveSnapshot(s)
+          rt.sessionsChanged(0)
+
+          if (isAsst) await gates.ensure()
+          if (cancelledBeforePrompt()) {
+            finishPrePromptCancel()
+            return
+          }
+          await loadWithTools(s, turnAcp, { isCancelled: cancelledBeforePrompt })
           if (cancelledBeforePrompt()) {
             finishPrePromptCancel()
             return
           }
           await applySessionConfig(s, {
             model: params.model, effort: reqEffort, permission_mode: reqMode, isCancelled: cancelledBeforePrompt,
-          }, acp)
+          }, turnAcp)
           if (cancelledBeforePrompt()) {
             finishPrePromptCancel()
             return
@@ -1885,10 +2483,13 @@ export function createOpencodeCompanion(options = {}) {
               mimeType: img.mime || img.media_type || 'image/png',
             })
           }
-          const res = await acp.prompt(s.native, promptBlocks, 0, s.abort?.signal)
+          const res = await turnAcp.prompt(s.native, promptBlocks, 0, s.abort?.signal)
           flushLiveText(s)
           if (res?.stopReason === 'cancelled' && !stopped && !closedSessions.has(id)) {
             appendLiveItem(s, { role: 'system', kind: 'notice', text: '已中断' })
+          } else if (isCompact && !s.turnCompactionHandled && !stopped && !closedSessions.has(id)) {
+            s.contextTokens = 0
+            appendLiveItem(s, compactionNotice({ trigger: 'manual' }))
           }
         } catch (err) {
           flushLiveText(s)
@@ -1915,9 +2516,9 @@ export function createOpencodeCompanion(options = {}) {
           listCache.at = 0
           if (!stopped && !closedSessions.has(id)) pushLiveSnapshot(s)
           if (!stopped) rt.sessionsChanged(0)
-          if (!worker && !stopped) scheduleAcpIdleStop()
+          if (!activeWorker && !stopped) scheduleAcpIdleStop()
         }
-      }).finally(() => { if (worker) assistantWorkers.release(worker) })
+      }).finally(() => { if (activeWorker) assistantWorkers.release(activeWorker) })
       s.tail = turnDone
       s.activeTurnDone = turnDone
       enqueued = true
@@ -1965,11 +2566,16 @@ export function createOpencodeCompanion(options = {}) {
     const s = await resolveSession(params.session_id)
     if (s.policyFlight) throw new RpcError('Follow-up instructions are changing; try again shortly', 'busy')
     if (!s.assistant) cancelAcpIdleStop()
+    const hasModel = typeof params.model === 'string' && Boolean(params.model.trim())
+    const hasPermissionMode = typeof params.permission_mode === 'string' && Boolean(params.permission_mode.trim())
     try {
       await withSessionWorker(s, async (acp) => {
         await ensureLoaded(s, acp)
         await applySessionConfig(s, {
-          model: params.model, effort: params.effort, permission_mode: params.permission_mode,
+          model: params.model,
+          effort: params.effort,
+          permission_mode: params.permission_mode,
+          strictEffort: !hasModel && !hasPermissionMode,
         }, acp)
       })
       listCache.at = 0
@@ -1979,11 +2585,166 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
+  function withDeadline(promise, ms, signal) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new RpcError('OpenCode availability check aborted', 'closed'))
+    }
+    let timer
+    let onAbort
+    return new Promise((resolvePromise, rejectPromise) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      if (signal) {
+        onAbort = () => {
+          cleanup()
+          rejectPromise(signal.reason instanceof Error ? signal.reason : new RpcError('OpenCode availability check aborted', 'closed'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      timer = setTimeout(() => {
+        cleanup()
+        rejectPromise(new RpcError('OpenCode availability check timed out', 'timeout'))
+      }, Math.max(1, ms))
+      timer.unref?.()
+      Promise.resolve(promise).then(
+        (val) => { cleanup(); resolvePromise(val) },
+        (err) => { cleanup(); rejectPromise(err) },
+      )
+    })
+  }
+
+  async function check(params = {}) {
+    if (stopped) throw new RpcError('opencode companion stopped', 'closed')
+    const cwd = typeof params?.cwd === 'string' && params.cwd.trim() ? resolve(params.cwd.trim()) : ''
+    const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : ''
+    if (!cwd || !prompt) {
+      throw new RpcError('OpenCode availability check requires a temporary directory and prompt', 'bad_request')
+    }
+    const rawTimeout = typeof params?.timeout_ms === 'number' && Number.isFinite(params.timeout_ms) && params.timeout_ms > 0
+      ? params.timeout_ms
+      : (typeof params?.timeout === 'number' && Number.isFinite(params.timeout) && params.timeout > 0
+        ? params.timeout
+        : (options.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS))
+    const timeoutMs = Math.max(1, Math.floor(rawTimeout))
+    const started = Date.now()
+    const deadline = started + timeoutMs
+    const remaining = () => {
+      const left = deadline - Date.now()
+      if (left <= 0) throw new RpcError('OpenCode availability check timed out', 'timeout')
+      return left
+    }
+
+    const reqModel = typeof params?.model === 'string' ? params.model.trim() : ''
+    let chosenModel = null
+    const ac = new AbortController()
+    activeChecks.add(ac)
+    cancelAcpIdleStop()
+    let probeId = ''
+    let promptStarted = false
+    let promptDone = false
+    try {
+      if (reqModel) {
+        if (catalog.length === 0) {
+          try { await withDeadline(models(), remaining(), ac.signal) } catch (err) {
+            if (err instanceof RpcError && (err.code === 'timeout' || err.code === 'closed')) throw err
+          }
+        }
+        if (catalog.length > 0) {
+          chosenModel = resolveModel(reqModel, catalog)
+        }
+      }
+
+      await withDeadline(sharedAcp.ensureStarted(remaining()), remaining(), ac.signal)
+      if (stopped) throw new RpcError('opencode companion stopped', 'closed')
+
+      const newSessionPromise = sharedAcp.newSession({ cwd, mcpServers: [] }, remaining())
+      let created
+      try {
+        created = await withDeadline(newSessionPromise, remaining(), ac.signal)
+      } catch (err) {
+        void newSessionPromise.then((late) => {
+          const lateId = typeof late?.sessionId === 'string' ? late.sessionId.trim() : ''
+          if (lateId && !live.has(lateId) && !nativeOwner.has(lateId)) {
+            checkSessions.add(lateId)
+            if (checkSessions.size > 500) checkSessions.delete(checkSessions.values().next().value)
+            void sharedAcp.closeSession(lateId).catch(() => {})
+          }
+        }, () => {})
+        throw err
+      }
+
+      const rawProbeId = typeof created?.sessionId === 'string' ? created.sessionId.trim() : ''
+      if (!rawProbeId) throw new RpcError('opencode ACP did not return a check session ID', 'opencode')
+      if (live.has(rawProbeId) || nativeOwner.has(rawProbeId)) {
+        throw new RpcError('opencode ACP returned an already-owned session for availability check', 'opencode')
+      }
+      probeId = rawProbeId
+      checkSessions.add(probeId)
+      if (checkSessions.size > 500) checkSessions.delete(checkSessions.values().next().value)
+
+      const { models: acpModels, currentModel } = parseAcpModelOptions(created?.configOptions)
+      if (acpModels.length > 0 && catalog.length === 0) {
+        publishCatalog(acpModels, currentModel)
+      }
+      if (reqModel && !chosenModel) {
+        chosenModel = resolveModel(reqModel, catalog)
+      }
+      const probe = { text: '', model: currentModel || '' }
+      checkTurns.set(probeId, probe)
+
+      const targetModel = chosenModel?.id || (explicitDefaultModel && explicitDefaultModel !== probe.model ? explicitDefaultModel : '')
+      if (targetModel && (chosenModel ? targetModel !== probe.model : true)) {
+        const res = await withDeadline(sharedAcp.setConfigOption(probeId, 'model', targetModel, remaining()), remaining(), ac.signal)
+        const updated = parseAcpModelOptions(res?.configOptions)
+        probe.model = updated.currentModel || targetModel
+      }
+
+      if (stopped) throw new RpcError('opencode companion stopped', 'closed')
+      promptStarted = true
+      const res = await withDeadline(
+        sharedAcp.prompt(probeId, [{ type: 'text', text: prompt }], remaining(), ac.signal),
+        remaining(),
+        ac.signal,
+      )
+      promptDone = true
+      if (res?.stopReason !== 'end_turn') {
+        throw new RpcError(`OpenCode availability check ended with ${res?.stopReason || 'no stop reason'}`, 'opencode')
+      }
+      const answer = probe.text.trim()
+      if (!answer) {
+        throw new RpcError('OpenCode availability check returned no answer', 'opencode')
+      }
+      return {
+        ok: true,
+        agent: 'opencode',
+        ...(probe.model ? { model: probe.model } : {}),
+        answer: answer.slice(0, 400),
+        millis: Math.max(0, Date.now() - started),
+      }
+    } catch (err) {
+      if (err instanceof RpcError) throw err
+      throw new RpcError(err?.message ?? String(err), 'opencode')
+    } finally {
+      activeChecks.delete(ac)
+      if (probeId) {
+        checkTurns.delete(probeId)
+        if (promptStarted && !promptDone) {
+          try { sharedAcp.cancel(probeId) } catch {}
+        }
+        await sharedAcp.closeSession(probeId).catch(() => {})
+      }
+      if (!stopped) scheduleAcpIdleStop()
+    }
+  }
+
   async function rename(params) {
     const title = typeof params.title === 'string' ? params.title.trim() : ''
     if (!title) throw new RpcError('名字是空的', 'bad_request')
     const s = await resolveSession(params.session_id)
     s.title = title
+    s.renamed = true // OpenCode's own title for its next native session does not take its place
     s.updatedAt = now()
     rt.sessionsChanged(0)
   }
@@ -2046,6 +2807,9 @@ export function createOpencodeCompanion(options = {}) {
   async function stopCompanion() {
     stopped = true
     cancelAcpIdleStop()
+    for (const ac of activeChecks) ac.abort(new RpcError('opencode companion stopped', 'closed'))
+    activeChecks.clear()
+    checkTurns.clear()
     clearInterval(assistantReaper)
     assistantReaper = null
     for (const s of live.values()) {
@@ -2066,6 +2830,8 @@ export function createOpencodeCompanion(options = {}) {
     rt.stop()
     try { db?.close() } catch {}
     db = undefined
+    dbFailedAt = 0
+    dbMissing = false
   }
 
   return {

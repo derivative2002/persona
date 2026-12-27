@@ -24,8 +24,8 @@ internal fun readOnlySessionMetadata(key: SessionKey, historyReadOnly: Boolean, 
  */
 internal fun sessionWithDetail(row: Session, previous: Session?, info: SessionInfo?, complete: Session? = null): Session {
     if (row.waiting == null) return row
-    val held = previous?.takeIf { it.key == row.key }
-    val read = complete?.takeIf { it.key == row.key && it.waiting == null }
+    val held = previous?.takeIf { it.key == row.key && !it.unlisted }
+    val read = complete?.takeIf { it.key == row.key && !it.unlisted && it.waiting == null }
     val queuedSource = when {
         row.queued != null -> row
         read != null -> read
@@ -48,6 +48,7 @@ internal fun sessionWithDetail(row: Session, previous: Session?, info: SessionIn
         },
         effort = row.effort ?: read?.effort ?: info?.effort ?: held?.effort,
         model = row.model ?: read?.model ?: info?.model ?: held?.model,
+        requestedModel = row.requestedModel ?: read?.requestedModel ?: held?.requestedModel,
         efforts = row.efforts.ifEmpty { if (read != null) read.efforts else held?.efforts.orEmpty() },
         serviceTier = row.serviceTier ?: if (read != null) read.serviceTier else held?.serviceTier,
         serviceTiers = row.serviceTiers.ifEmpty { if (read != null) read.serviceTiers else held?.serviceTiers.orEmpty() },
@@ -58,6 +59,7 @@ internal fun sessionWithDetail(row: Session, previous: Session?, info: SessionIn
         ports = row.ports ?: if (read != null) read.ports else held?.ports,
         queued = queuedSource?.queued,
         queuedRelayed = queuedSource?.queuedRelayed,
+        withdrawnQueuedIds = row.withdrawnQueuedIds ?: if (read != null) read.withdrawnQueuedIds else held?.withdrawnQueuedIds,
         background = row.background ?: if (read != null) read.background else held?.background,
         backgroundEnded = row.backgroundEnded ?: if (read != null) read.backgroundEnded else held?.backgroundEnded,
         subagents = row.subagents ?: if (read != null) read.subagents else held?.subagents,
@@ -73,6 +75,9 @@ internal fun sessionWithDetail(row: Session, previous: Session?, info: SessionIn
         asks = row.asks ?: if (read != null) read.asks else held?.asks,
         undelivered = row.undelivered ?: if (read != null) read.undelivered else held?.undelivered,
         compaction = row.compaction ?: if (read != null) read.compaction else held?.compaction,
+        archiveSource = row.archiveSource ?: read?.archiveSource ?: info?.archiveSource ?: held?.archiveSource,
+        archiveChangedAt = row.archiveChangedAt ?: read?.archiveChangedAt ?: info?.archiveChangedAt ?: held?.archiveChangedAt,
+        readOnlyReason = row.readOnlyReason ?: read?.readOnlyReason ?: info?.readOnlyReason ?: held?.readOnlyReason,
     )
 }
 
@@ -89,7 +94,7 @@ internal class SessionDetailObservations(private val key: SessionKey) {
     }
 
     fun pushed(row: Session, trackSwitch: Boolean = true) {
-        if (row.key != key || row.waiting != null) return
+        if (row.key != key || row.waiting != null || row.unlisted) return
         // A push arriving after an HTTP read started takes precedence over that read.
         request++
         completeRow = row
@@ -99,8 +104,13 @@ internal class SessionDetailObservations(private val key: SessionKey) {
     suspend fun read(row: Session, actions: ChatActions, trackSwitch: Boolean, sessions: SessionsRepository? = null) {
         val ticket = ++request
         val optimisticBefore = sessions?.optimisticUndeliveredVersion(row.machineId) ?: 0L
-        val complete = actions.completeRow(row) ?: return
+        val complete = actions.completeRow(row, includeArchived = true) ?: return
         if (request != ticket || complete.key != key || complete.waiting != null) return
+        // Page-only history has no delivery queue or switch authority. Keep any newer listed observation.
+        if (complete.unlisted) {
+            if (completeRow == null || completeRow?.unlisted == true) completeRow = complete
+            return
+        }
         completeRow = complete
         if (trackSwitch) acceptSwitch(complete)
         sessions?.reconcileUndelivered(listOf(complete), optimisticBefore)

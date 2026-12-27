@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -8,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -84,6 +87,21 @@ func RollbackBlocked() RollbackVerdict         { return RollbackVerdict{} }
 func OrdinaryRollback() RollbackVerdict        { return RollbackVerdict{1} }
 func PreviousProgramRollback() RollbackVerdict { return RollbackVerdict{2} }
 
+// rollbackReceipt is the durable direction credential for a retired attempt. It is written only when a
+// pre-commit rollback claim restores the previous programs and resolves the attempt. A commit confirmation
+// resolves through Resolve without a receipt, so a bare resolved phase can never be read as a rollback.
+// FromPhase records the pre-fence phase the rollback started from; it must stay below the commit fence.
+// The type is unexported: it is journal data, not an exported domain record.
+type rollbackReceipt struct {
+	AttemptID string    `json:"attempt_id"`
+	FromPhase string    `json:"from_phase"`
+	At        time.Time `json:"at"`
+}
+
+// preFencePhases are the phases a pre-commit rollback may start from. Crossing any of the commit-fence
+// phases (may_commit, committed, commit_unknown, recovery_blocked) forbids an automatic program rollback.
+var preFencePhases = map[string]bool{prepared: true, quiesced: true, rollingBack: true}
+
 // SwitchIntent describes the material the installer retained before beginning a controlled switch.
 // Database labels and paths are local recovery data.
 type SwitchIntent struct {
@@ -150,13 +168,51 @@ func (m installMaterial) validate() error {
 	return nil
 }
 
+// recoveryArtifact is one candidate program artifact and its digest at the fence. The digest is recomputed from the
+// installed candidate file so an offline reviewer can confirm exactly which artifact crossed the commit boundary.
+type recoveryArtifact struct {
+	Target string `json:"target"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// recoveryGeneration snapshots one database track's admitted generation range. It is the DB-generation half of the
+// paired recovery set; the backup manifest carries the matching dump and park/restore commands.
+type recoveryGeneration struct {
+	Part     string `json:"part"`
+	Identity string `json:"identity,omitempty"`
+	From     int64  `json:"from_generation"`
+	To       int64  `json:"to_generation"`
+}
+
+// recoveryManifest is the complete paired recovery checklist persisted atomically with the commit-fence record. It
+// pairs the candidate identity/digest and failure stage with the database generation snapshot, the verified backup
+// manifest and the previous-program preimages, plus the exact paths an offline human or Agent reconciles against.
+// It deliberately records evidence for offline repair instead of driving a blind automatic rollback past the fence.
+type recoveryManifest struct {
+	CandidateID      string               `json:"candidate_id"`
+	CandidateLabel   string               `json:"candidate_label,omitempty"`
+	CandidateBuild   int64                `json:"candidate_build,omitempty"`
+	Artifacts        []recoveryArtifact   `json:"artifacts,omitempty"`
+	Stage            string               `json:"stage"`
+	Detail           string               `json:"detail,omitempty"`
+	Generations      []recoveryGeneration `json:"db_generations,omitempty"`
+	BackupPath       string               `json:"backup_path"`
+	BackupManifest   string               `json:"backup_manifest"`
+	PreviousPrograms []string             `json:"previous_programs"`
+	ReconcilePaths   []string             `json:"reconcile_paths,omitempty"`
+	RecordedAt       time.Time            `json:"recorded_at"`
+	UpdatedAt        time.Time            `json:"updated_at,omitempty"`
+}
+
 type installRecord struct {
 	Version   int    `json:"version"`
 	AttemptID string `json:"attempt_id"`
 	Phase     string `json:"phase"`
 	installMaterial
-	Reason    string   `json:"block_reason,omitempty"`
-	NextSteps []string `json:"next_steps,omitempty"`
+	Reason    string            `json:"block_reason,omitempty"`
+	NextSteps []string          `json:"next_steps,omitempty"`
+	Rollback  *rollbackReceipt  `json:"rollback,omitempty"`
+	Recovery  *recoveryManifest `json:"recovery_manifest,omitempty"`
 }
 
 func (r installRecord) rollbackVerdict() RollbackVerdict {
@@ -172,8 +228,9 @@ func (r installRecord) rollbackVerdict() RollbackVerdict {
 
 // InstallStatus is a snapshot for startup and inspection. ClaimRollback reserves the right to actually roll back.
 type InstallStatus struct {
-	record          installRecord
-	resolvedAttempt AttemptID
+	record           installRecord
+	resolvedAttempt  AttemptID
+	resolvedRollback *rollbackReceipt
 }
 
 func (s InstallStatus) AttemptID() AttemptID     { return AttemptID{s.record.AttemptID} }
@@ -187,6 +244,18 @@ func (s InstallStatus) BlocksRollback() bool { return s.record.rollbackVerdict()
 // Resolved identifies the retired attempt without treating it as active.
 func (s InstallStatus) Resolved(id AttemptID) bool {
 	return id != (AttemptID{}) && s.resolvedAttempt == id
+}
+
+// RetiredPreCommitRollback reports whether id is the same retired attempt and ended through a completed
+// pre-commit rollback whose receipt started from a phase below the commit fence. A commit confirmation that
+// reached resolved through Resolve carries no receipt and is rejected, so the caller can never infer rollback
+// direction from the bare resolved phase.
+func (s InstallStatus) RetiredPreCommitRollback(id AttemptID) bool {
+	if id == (AttemptID{}) || s.resolvedAttempt != id || s.resolvedRollback == nil {
+		return false
+	}
+	r := s.resolvedRollback
+	return r.AttemptID == id.String() && preFencePhases[r.FromPhase]
 }
 
 // InstallState is the pre-database-open journal for one installation. Hub and its built-in Manager use the
@@ -243,7 +312,7 @@ func (s InstallState) Inspect() (InstallStatus, error) {
 		return InstallStatus{record: r}, err
 	}
 	if r.Phase == resolved {
-		return InstallStatus{resolvedAttempt: AttemptID{r.AttemptID}}, nil
+		return InstallStatus{resolvedAttempt: AttemptID{r.AttemptID}, resolvedRollback: r.Rollback}, nil
 	}
 	return InstallStatus{record: r}, nil
 }
@@ -344,6 +413,10 @@ func (s InstallState) claimRollback(expected AttemptID, restore func() error) (R
 		return verdict, err
 	}
 	if verdict == PreviousProgramRollback() {
+		// Record the direction credential in the same locked write that retires the attempt. The
+		// phase read here is the pre-fence phase the claim resumed from (the earlier transition to
+		// rolling_back mutated only its by-value copy).
+		r.Rollback = &rollbackReceipt{AttemptID: r.AttemptID, FromPhase: r.Phase, At: time.Now()}
 		return verdict, s.savePhase(r, resolved)
 	}
 	return verdict, nil
@@ -380,8 +453,32 @@ func (s InstallState) MarkQuiesced(id AttemptID) error {
 	return s.transition(id, quiesced, prepared)
 }
 
-func (s InstallState) markCutoverMayCommit(id AttemptID) error {
-	return s.transition(id, mayCommit, quiesced)
+// Compare the complete intent after waiting for the journal lock. A supervisor
+// may have claimed rollback or rewritten the record while the dump was running.
+// manifest is the paired recovery checklist built from the verified backup; it is
+// persisted in the same locked write that crosses the commit fence. budget is the time the selected steps still need.
+func (s InstallState) markCutoverMayCommit(ctx context.Context, expected InstallStatus, manifest *recoveryManifest, budget time.Duration) error {
+	return s.withAttempt(expected.AttemptID(), func(r installRecord) error {
+		if r.Phase != quiesced || !reflect.DeepEqual(r.installMaterial, expected.record.installMaterial) {
+			return ErrInstallTransition
+		}
+		if err := checkCommitBudget(ctx, budget); err != nil {
+			return err
+		}
+		if manifest != nil {
+			if manifest.CandidateID == "" {
+				manifest.CandidateID = r.Candidate
+			}
+			if manifest.RecordedAt.IsZero() {
+				manifest.RecordedAt = time.Now().UTC()
+			}
+			if manifest.Stage == "" {
+				manifest.Stage = mayCommit
+			}
+			r.Recovery = manifest
+		}
+		return s.savePhase(r, mayCommit)
+	})
 }
 
 // RecordCommitted records proof that the controlled database work committed.
@@ -406,6 +503,21 @@ func (s InstallState) Resolve(id AttemptID) error {
 }
 
 func (s InstallState) transition(id AttemptID, next string, allowed ...string) error {
+	return s.withAttempt(id, func(r installRecord) error {
+		if !slices.Contains(allowed, r.Phase) {
+			return ErrInstallTransition
+		}
+		if (next == quiesced && len(r.Changes) == 0) || (next == mayCommit && len(r.Changes) != 0) {
+			return ErrInstallTransition
+		}
+		if next == recoveryBlocked && r.Manager == nil {
+			return ErrInstallTransition
+		}
+		return s.savePhase(r, next)
+	})
+}
+
+func (s InstallState) withAttempt(id AttemptID, fn func(installRecord) error) error {
 	unlock, err := s.lock(false)
 	if err != nil {
 		return err
@@ -418,21 +530,62 @@ func (s InstallState) transition(id AttemptID, next string, allowed ...string) e
 	if err != nil {
 		return err
 	}
-	if id.id == "" || id.id != r.AttemptID || !slices.Contains(allowed, r.Phase) {
+	if id.id == "" || id.id != r.AttemptID {
 		return ErrInstallTransition
 	}
-	if (next == quiesced && len(r.Changes) == 0) || (next == mayCommit && len(r.Changes) != 0 && r.Phase != quiesced) {
-		return ErrInstallTransition
+	return fn(r)
+}
+
+// Record only the failed operation alongside the recovery material. Receipt
+// history stays in PostgreSQL, and SQL errors can contain private row data.
+func (s InstallState) recordCutoverFailure(id AttemptID, operation string) error {
+	return s.withAttempt(id, func(r installRecord) error {
+		if r.Phase != mayCommit && r.Phase != commitUnknown {
+			return ErrInstallTransition
+		}
+		s.stampRecoveryStage(&r, "migration_failed", operation)
+		return s.saveDiagnostic(r, commitUnknown, commitUnknown+": "+operation)
+	})
+}
+
+// recordCommitOutcomeUnknown retains the rollback fence and records that the commit receipt could not be proved. It
+// updates the paired manifest's failure stage in the same locked write; the verdict stays fail-closed (no automatic
+// rollback past the fence).
+func (s InstallState) recordCommitOutcomeUnknown(id AttemptID, detail string) error {
+	return s.withAttempt(id, func(r installRecord) error {
+		if r.Phase != mayCommit && r.Phase != commitUnknown {
+			return ErrInstallTransition
+		}
+		s.stampRecoveryStage(&r, commitUnknown, detail)
+		return s.saveDiagnostic(r, commitUnknown, commitUnknown+": "+detail)
+	})
+}
+
+// stampRecoveryStage updates the durable paired checklist's failure stage without changing its evidence. A record
+// written before this field existed simply gains the stage on the first fenced failure.
+func (s InstallState) stampRecoveryStage(r *installRecord, stage, detail string) {
+	if r.Recovery == nil {
+		r.Recovery = &recoveryManifest{
+			CandidateID:      r.Candidate,
+			CandidateBuild:   r.Build,
+			Generations:      recoveryGenerations(r.Changes),
+			BackupPath:       r.Backup,
+			PreviousPrograms: slices.Clone(r.PreviousPrograms),
+			RecordedAt:       time.Now().UTC(),
+		}
 	}
-	if next == recoveryBlocked && r.Manager == nil {
-		return ErrInstallTransition
-	}
-	return s.savePhase(r, next)
+	r.Recovery.Stage = stage
+	r.Recovery.Detail = detail
+	r.Recovery.UpdatedAt = time.Now().UTC()
 }
 
 func (s InstallState) savePhase(r installRecord, next string) error {
+	return s.saveDiagnostic(r, next, recoveryReason(next))
+}
+
+func (s InstallState) saveDiagnostic(r installRecord, next, reason string) error {
 	r.Phase = next
-	r.Reason = recoveryReason(next)
+	r.Reason = reason
 	r.NextSteps = nil
 	if r.Reason != "" {
 		r.NextSteps = []string{

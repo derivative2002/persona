@@ -43,6 +43,9 @@ type Run struct {
 	Started time.Time `json:"started"`
 	// Seen: the conversation was seen working since (until then a quiet one may just not have started).
 	Seen bool `json:"seen,omitempty"`
+	// ReceiptPending keeps the original IDs after a missing reply. Only a matching
+	// transcript can resolve it. Never send more input on this run.
+	ReceiptPending bool `json:"receipt_pending,omitempty"`
 	// Held: answered once; its background work goes on, and the turn that work starts is answered too.
 	Held bool `json:"held,omitempty"`
 	// HeldAt is when the current background wait began. Started stays at the original message for HeldMost; HeldAt
@@ -62,6 +65,11 @@ type Run struct {
 	// external wait) and later untagged continuation or wake inputs in the conversation belong to it rather than
 	// starting a separate request.
 	FollowContinuations bool `json:"follow_continuations,omitempty"`
+	// RelatedIDs are the client_msg_ids of other requests answered in the same place by runs of their own: mid-turn they
+	// are follow-ups, not another destination. RelatedProbes find those whose message carries none. Filled in by the
+	// caller for a read, never stored.
+	RelatedIDs    []string `json:"-"`
+	RelatedProbes []string `json:"-"`
 	// ToneCard is the tone card the message it answers carried (a public mention's), which its answer is written with
 	// and the sent-as-user ledger names (#28985); none for no card. A fold keeps the later message's.
 	ToneCard proto.ToneCardRef `json:"tone_card,omitzero"`
@@ -143,10 +151,19 @@ func (m Message) PluginRunExt(v View) map[string]string {
 	}
 	if v.Capabilities.Threads {
 		thread := strings.TrimSpace(m.Thread)
+		chatID := ext["chat_id"]
+		topicID := ext["topic_id"]
+		kind := m.ChatKind.Known()
 		switch {
+		case chatID != "" && topicID == "" && (kind == ChatKindGroup || kind == ChatKindDirect) &&
+			(thread == "" || m.ID != "" && thread == chatID+":"+m.ID):
+			// Top-level messages in a structured group or direct chat share one chat destination even when a
+			// thread-capable plugin also sends a per-message legacy thread key (<chat_id>:<msg_id>). Different
+			// sessions still never fold because Foldable checks SessionID.
+			ext["reply_scope"] = "chat:" + string(kind)
 		case thread != "":
 			ext["reply_scope"] = "thread:" + thread
-		case ext["chat_id"] != "" && ext["topic_id"] != "" && m.ChatKind.Known() != ChatKindDirect:
+		case chatID != "" && topicID != "" && kind != ChatKindDirect:
 			ext["reply_scope"] = "topic"
 		default:
 			ext["reply_scope"] = "message:" + m.ID
@@ -211,7 +228,10 @@ const (
 	QueuedMost = 10 * time.Minute // the message is not in the conversation yet: it waits behind another turn
 	// AnswerSettle is how long a turn read as over without words at its end is read again before it counts as one
 	// without an answer: the node says a turn is over a moment before its last words are in the transcript.
-	AnswerSettle  = 10 * time.Second
+	AnswerSettle = 10 * time.Second
+	// InFlightMost bounds how long a run waits out a turn whose transcript ends in a tool call while the conversation
+	// says it is not working: new items keep it waiting, and silence past this lets the usual settle rule run.
+	InFlightMost  = 3 * time.Minute
 	MissingAfter  = 3 * time.Minute // the conversation is not listed (closed, deleted)
 	OfflineGrace  = time.Minute
 	HeldIdleMost  = 10 * time.Minute // a held run's background work ended without a word
@@ -313,7 +333,7 @@ type End string
 const (
 	EndDone      End = ""
 	EndStopped   End = "stopped"   // interrupted (/stop, the app, the terminal)
-	EndError     End = "error"     // the turn ended in a model API error
+	EndError     End = "error"     // the turn failed or returned no answer after recovery
 	EndGaveUp    End = "gave_up"   // not done in RunMost (HeldMost for a held run)
 	EndGone      End = "gone"      // the conversation was closed or deleted
 	EndOffline   End = "offline"   // its machine is offline
@@ -366,9 +386,12 @@ func (r *Run) Check(l Look) Step {
 
 // Reading is what reading the conversation found.
 type Reading struct {
-	Answer string // the turn's answer ("" when it has no words)
-	Found  bool   // the run's message is in the conversation
-	Last   int    // the last line read
+	// receiptTail identifies the watched input at the end of this transcript, even if its answer is not yet confirmed.
+	receiptTail   bool
+	receiptLastID string // guards a continuation-only page against history renumbering
+	Answer        string // the turn's answer ("" when it has no words)
+	Found         bool   // the run's message is in the conversation
+	Last          int    // the last line read
 	// History is the transcript history generation observed while reading ("" when the source reports none).
 	History string
 	// Rescanned reports that ReadTurn recovered the turn by scanning from the start after a history change or seq shrink.
@@ -380,17 +403,29 @@ type Reading struct {
 	// Completed: the last answered turn's items end in the assistant's words and carry a closing turn_duration
 	// marker belonging to that turn, proving it finished cleanly before a subsequent restart or offline blip.
 	Completed bool
+	// InFlight: the turn's items end in a tool call or its result, with no turn_duration after them — the turn is
+	// still running, whatever the conversation's status says (#31323).
+	InFlight bool
+	// LastItemAt is the newest timestamp the turn's items carry (zero when the transcript has none).
+	LastItemAt time.Time
+	// Mixed: the turn also took in a message from another destination, so Answer speaks to more than this run's.
+	Mixed bool
+	// Requests are the run's own messages, set with Answer.
+	Requests []string
+	openSeq  int // the run's first message was absorbed into a turn that began before this seq (OpenedElsewhere)
 	// Unrelated: an ordinary user turn followed a held run, rather than the background wake it was waiting for.
 	Unrelated bool
 }
 
 // Result is what to send when a run is over (or held: answered once, waiting on its background work).
 type Result struct {
-	Answer string
-	Note   string
-	Held   bool
-	End    End // how a final one ended
-	Last   int
+	// ReceiptOnly closes an earlier watch without claiming the conversation's current turn.
+	ReceiptOnly bool
+	Answer      string
+	Note        string
+	Held        bool
+	End         End // how a final one ended
+	Last        int
 	// History is the transcript history generation the read ended in ("" when unknown).
 	History string
 	// Rescanned reports that the read recovered from a renumbered or shrunk transcript.
@@ -400,15 +435,30 @@ type Result struct {
 	Quiet bool
 	// Stopped is why the turn ended without words, when known (Reading.Stopped).
 	Stopped string
+	// Mixed: Answer was written for several destinations and must not be sent (WithholdMixed). Withheld: it was replaced by a neutral line.
+	Mixed, Withheld bool
 }
 
-// Decide is, after reading, whether the run is answered: nil to keep waiting. A message not found past QueuedMost
-// never gets here: the caller gives up and asks for it again (reading the whole tail would answer with the previous
-// turn's words).
+// MarkNoAnswer explains a silent or placeholder reply once recovery is exhausted.
+// The explanation must not turn that failure into a successful completion.
+func (res *Result) MarkNoAnswer(lang i18n.Lang) {
+	reason := i18n.T(lang, "assistant-channels_runs.reason_silent")
+	if Placeholder(res.Answer) {
+		reason = i18n.T(lang, "assistant-channels_runs.reason_placeholder", i18n.Args{"text": strings.TrimSpace(res.Answer)})
+	}
+	res.Answer = i18n.T(lang, "assistant-channels_runs.no_answer", i18n.Args{"reason": reason})
+	res.End = EndError
+}
+
+// Decide is, after reading, whether the run is answered: nil to keep waiting.
+// The caller handles a missing answer without borrowing another turn's words.
 func (r *Run) Decide(rd Reading, l Look) *Result {
 	held := l.Background > 0
 	if r.Held && rd.Unrelated {
 		return &Result{Quiet: true, End: EndUnrelated, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
+	}
+	if rd.InFlight && rd.Stopped == "" && !l.Failed && !rd.LastItemAt.IsZero() && l.Now.Sub(rd.LastItemAt) < InFlightMost {
+		return nil // the turn may still be running or resume after a restart
 	}
 	if strings.TrimSpace(rd.Answer) == "" {
 		switch {
@@ -425,7 +475,7 @@ func (r *Run) Decide(rd Reading, l Look) *Result {
 			return nil // not started yet (queued behind another message, a slow start)
 		}
 	}
-	res := &Result{Answer: rd.Answer, Held: held, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
+	res := &Result{Answer: rd.Answer, Mixed: rd.Mixed, Held: held, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
 	if strings.TrimSpace(rd.Answer) == "" {
 		res.Stopped = rd.Stopped
 	}
@@ -501,23 +551,42 @@ func (r *Run) Find(items []proto.Item, holds func(proto.Item) bool) (int, bool) 
 // Answer picks a turn's answer out of its items: every text the assistant wrote after the last message it was given
 // (a message taken mid-turn) or notice, in order, but the passing lines said right before a tool call
 // (transcript.AnswerParts, the rule the push body follows); without any after those, its last text. A report written
-// before a tool call is part of the answer, not only the words after the last call.
+// before a tool call is part of the answer, not only the words after the last call. A turn that ended with nothing to say
+// (CodexHeartbeatQuiet) has none, whatever it wrote on the way.
 func Answer(items []proto.Item) []proto.Item {
 	var texts []proto.Item
 	var parts []transcript.AnswerPart
+	// placeholderMarks indexes texts/parts that are a terminal whole-reply sentinel
+	// projected as folded thinking. Indices are per reset segment, so a notice or a
+	// new user input clears the segment and the marks together.
+	placeholderMarks := map[int]bool{}
 	var last *proto.Item
 	for i, it := range items {
 		switch {
+		case it.CodexHeartbeatQuiet:
+			last, texts, parts, placeholderMarks = nil, nil, nil, map[int]bool{}
 		case it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "":
 			last = &items[i]
 			texts = append(texts, it)
 			parts = append(parts, transcript.AnswerPart{Text: it.Text})
+		case it.Role == "assistant" && it.Kind == proto.KindThinking && it.FullSize == 0 &&
+			transcript.ReplyPlaceholder(it.Text):
+			// The node projects a whole-reply sentinel (foreground work or a background round) as folded
+			// thinking. Keep it as the terminal placeholder answer for a bare turn so channel recovery still
+			// asks again and names the sentinel. When AnswerParts also retains substantive text, the sentinel
+			// is terminal classification only: appending it would join the runtime words onto the report,
+			// stop Placeholder matching the whole answer and leak the sentinel into the channel message.
+			last = &items[i]
+			idx := len(texts)
+			texts = append(texts, it)
+			parts = append(parts, transcript.AnswerPart{Text: it.Text})
+			placeholderMarks[idx] = true
 		case it.Kind == proto.KindToolUse:
 			if n := len(parts); n > 0 {
 				parts[n-1].BeforeTool = true
 			}
 		case it.Kind == proto.KindNotice || it.Role == "user" && it.Kind == proto.KindText:
-			texts, parts = nil, nil
+			texts, parts, placeholderMarks = nil, nil, map[int]bool{}
 		}
 	}
 	if len(texts) == 0 {
@@ -527,6 +596,17 @@ func Answer(items []proto.Item) []proto.Item {
 		return nil
 	}
 	keep := transcript.AnswerParts(parts)
+	// Drop the sentinel only when real text survives; a turn whose only retained block is the sentinel
+	// keeps it so the placeholder classification and recovery path are unchanged.
+	substantive := make([]int, 0, len(keep))
+	for _, i := range keep {
+		if !placeholderMarks[i] {
+			substantive = append(substantive, i)
+		}
+	}
+	if len(substantive) > 0 {
+		keep = substantive
+	}
 	out := make([]proto.Item, 0, len(keep))
 	for _, i := range keep {
 		out = append(out, texts[i])
@@ -590,7 +670,7 @@ func Working(s proto.Session) bool {
 
 // Background is how much background work a conversation still runs (commands, Monitors, subagents).
 func Background(s proto.Session) int {
-	n := len(s.Background)
+	n := s.BlockingBackgroundCount()
 	for _, a := range s.Subagents {
 		if a.Running {
 			n++

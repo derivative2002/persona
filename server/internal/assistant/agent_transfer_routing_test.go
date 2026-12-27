@@ -49,13 +49,17 @@ func TestAgentTransferPlanSignalsAndReload(t *testing.T) {
 				for _, pinned := range []string{"", "conv1"} {
 					g := superviseSignal{Todo: task.ID, Kind: kind, To: pinned}
 					cfg := s.settings(t.Context())
-					if got := s.digestTarget(t.Context(), cfg, g); got != "lead1" {
+					want := "lead1"
+					if kind == sigLeaderStuck {
+						want = cfg.Main
+					}
+					if got := s.digestTarget(t.Context(), cfg, g); got != want {
 						t.Errorf("immediate %s/%s pinned=%s: %s", state, kind, pinned, got)
 					}
-					if got := s.routeTo(t.Context(), cfg, g, func(string) bool { return false }); got != "lead1" {
+					if got := s.routeTo(t.Context(), cfg, g, func(string) bool { return false }); got != want {
 						t.Errorf("unavailable explicit supervisor for %s: %s", kind, got)
 					}
-					if got := s.recheckDigestTarget(t.Context(), cfg, g); got != "lead1" {
+					if got := s.recheckDigestTarget(t.Context(), cfg, g); got != want {
 						t.Errorf("queued %s/%s pinned=%s: %s", state, kind, pinned, got)
 					}
 				}
@@ -235,8 +239,8 @@ func TestAgentTransferQueuedOrdinarySignalOnlyReachesNewSupervisor(t *testing.T)
 		drainRelayTest(t, s, idle)
 	}
 	got := strings.Join(f.noticesTo("lead1"), "\n")
-	if strings.Count(got, "Transferred task") != 2 || strings.Contains(got, "Unchanged task") {
-		// The fixture has two distinct signals for each task, carried in one message.
+	if strings.Count(got, "Transferred task") != 1 || strings.Contains(got, "Unchanged task") || !strings.Contains(got, "signal=interrupted") || !strings.Contains(got, "Capacity unavailable") || !strings.Contains(got, "signal=unjudged") || !strings.Contains(got, "Needs review") {
+		// The fixture has two distinct signals for each task, grouped under one header in one message.
 		t.Fatalf("new supervisor's signals: %s", got)
 	}
 	if len(f.noticesTo("lead1")) != 1 {
@@ -335,16 +339,15 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 }
 
 func TestAgentTransferInDoubtCardKeepsRelayIdentityAndMovesPendingQuestion(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
+	e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) { rows[0].Status = proto.StatusWorking })
 	if _, _, err := e.s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true }); err != nil {
 		t.Fatal(err)
 	}
-	e.supervisorState(proto.StatusWorking, proto.StatusIdle)
 	e.raise(askQuestion("in-doubt", "worker-1"))
 	waitFor(t, "queued question", func() bool { return e.s.queuedFor("conv1") == 1 })
 	e.s.relays.mu.Lock()
 	original := e.s.relays.st.Queue["conv1"][0]
-	original.TriedAt = time.Now()
+	original.TriedAt = time.Now().UTC()
 	e.s.relays.st.Queue["conv1"][0] = original
 	e.s.relays.mu.Unlock()
 	transferPlannedTask(t, e.s, e.f, todoNow(e.s, e.todo.ID), "lead1")

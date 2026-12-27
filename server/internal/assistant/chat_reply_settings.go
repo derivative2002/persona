@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -159,7 +160,7 @@ func (s *Service) getChatReplyMutedChats(ctx context.Context) (string, error) {
 		b.WriteString("- (none)\n")
 		return strings.TrimRight(b.String(), "\n"), nil
 	}
-	relayOn := chatReplyRelayOn(cfg)
+	relayOn := cfg.ChatReplyRelay != nil && *cfg.ChatReplyRelay
 	for _, c := range recent {
 		status := "active"
 		switch {
@@ -181,26 +182,8 @@ func (s *Service) getChatReplyMutedChats(ctx context.Context) (string, error) {
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
-func parseChatReplyMuteInput(v json.RawMessage) (chat, title string, err error) {
-	if len(v) == 0 || string(v) == "null" {
-		return "", "", errors.New(`value must be a chat ID string or {"chat", "title"?}`)
-	}
-	var str string
-	if json.Unmarshal(v, &str) == nil {
-		return str, "", nil
-	}
-	var obj struct {
-		Chat  string `json:"chat"`
-		Title string `json:"title"`
-	}
-	if err := json.Unmarshal(v, &obj); err != nil {
-		return "", "", errors.New(`value must be a chat ID string or {"chat", "title"?}`)
-	}
-	return obj.Chat, obj.Title, nil
-}
-
 func (s *Service) changeChatReplyMutedChats(ctx context.Context, action string, v json.RawMessage) (*ownChange, error) {
-	rawChat, rawTitle, err := parseChatReplyMuteInput(v)
+	rawChat, rawTitle, err := settings.ParseMutedChat(v)
 	if err != nil {
 		return nil, err
 	}
@@ -224,11 +207,12 @@ func (s *Service) changeChatReplyMutedChats(ctx context.Context, action string, 
 		if title == "" {
 			title = s.chatReplyTitle(feed)
 		}
-		displayTitle := cmp.Or(title, feed)
+		displayTitle := cmp.Or(title, settings.ShortApprovalID(feed))
 		return &ownChange{
-			summary: "Mute chat_reply relays for " + feed,
+			summary:        "Mute chat_reply relays for " + feed,
+			proposalDigest: settingProposalDigest(chatReplyMutedChatsKey, action, "", feed),
 			cardText: func(l i18n.Lang) string {
-				return i18n.T(l, "assistant-settings_tool.change_chat_reply_relay_muted_add", i18n.Args{"title": displayTitle, "chat": feed})
+				return i18n.T(l, "assistant-settings_tool.change_chat_reply_relay_muted_add", i18n.Args{"title": displayTitle})
 			},
 			apply: func(ctx context.Context) (string, error) {
 				if _, err := s.updateSettings(ctx, func(v *Settings) error {
@@ -264,11 +248,12 @@ func (s *Service) changeChatReplyMutedChats(ctx context.Context, action string, 
 		if found == nil {
 			return nil, fmt.Errorf("chat %s is not muted in %s (get lists muted chats)", feed, chatReplyMutedChatsKey)
 		}
-		displayTitle := cmp.Or(found.Title, s.chatReplyTitle(feed), feed)
+		displayTitle := cmp.Or(found.Title, s.chatReplyTitle(feed), settings.ShortApprovalID(feed))
 		return &ownChange{
-			summary: "Unmute chat_reply relays for " + feed,
+			summary:        "Unmute chat_reply relays for " + feed,
+			proposalDigest: settingProposalDigest(chatReplyMutedChatsKey, action, feed, ""),
 			cardText: func(l i18n.Lang) string {
-				return i18n.T(l, "assistant-settings_tool.change_chat_reply_relay_muted_remove", i18n.Args{"title": displayTitle, "chat": feed})
+				return i18n.T(l, "assistant-settings_tool.change_chat_reply_relay_muted_remove", i18n.Args{"title": displayTitle})
 			},
 			apply: func(ctx context.Context) (string, error) {
 				if _, err := s.updateSettings(ctx, func(v *Settings) error {

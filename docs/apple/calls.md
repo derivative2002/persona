@@ -18,10 +18,10 @@ never stops the call.
   twins (`AttachMenuSection.common`). CarPlay, Siri and App Shortcuts, Recents and the DEBUG switches stay. The icon
   shows where a call can start (`VoiceAvailability`, as before: a read-only conversation, a meeting's room or a hub
   without a usable voice extension has none); the call asks the same rules again once the hub answered and refuses with
-  the same note (`VoiceUnavailableNote.make`). While the hub has no voice service but offers one for calls (#23457,
-  `VoiceSupport.callsSetupOffer`), the icon shows and opens the offer's steps (`SpeechSetupSheet`), and a call placed from
-  Siri, Shortcuts or Recents is refused with those steps in the call's window instead of the alert (#23926,
-  `PersonaCalls.speechSetup`); their Save goes through `VoiceSupport.setUpCalls`, and the next call goes through. VoiceOver hears what a tap does there (`VoiceEntry.iconLabel`, through
+  the same note (`VoiceUnavailableNote.make`). Core no longer hardcodes a vendor speech service recommendation or setup
+  flow (#41174): with no voice extension installed or enabled the icon stays absent, and a call placed from Siri,
+  Shortcuts or Recents is refused with the ordinary note and alert in the call's window; the app never reads
+  `/api/v1/extensions/-/speech-setup` for an offer. VoiceOver hears what a tap does there (`VoiceEntry.iconLabel`, through
   `ShellComposerBar`'s `voiceLabel` to both of `ComposerVoiceButton`'s shapes): "Call This Conversation" on the iPhone
   (asked first while a call is on elsewhere), "Show Call" in the conversation the call is with, "Start Voice Chat" where
   the icon is the voice chat in the app; the meeting's own button stays "Voice Chat".
@@ -286,13 +286,13 @@ and nothing in the app ends a live call by itself ("Nothing in the app ends a ca
 
 | Piece | What it does |
 | --- | --- |
-| `PersonaCalls` (`PersonaCalls.swift`, `OwnerCall.swift`) | The app's one call manager (`PersonaCalls.shared`, `@MainActor @Observable`). It owns the calls list the pages read (`calls`, `ownerCall`, `presented`, `refusal`, `speechSetup`, `route`), places calls to Persona (`callPersona`), rings urgent calls for `UrgentCallCenter` (`ring`, `answer`, `settle`), sends each system action to its call by conversation UUID, and carries out what the call's machine says. |
+| `PersonaCalls` (`PersonaCalls.swift`, `OwnerCall.swift`) | The app's one call manager (`PersonaCalls.shared`, `@MainActor @Observable`). It owns the calls list the pages read (`calls`, `ownerCall`, `presented`, `refusal`, `route`), places calls to Persona (`callPersona`), rings urgent calls for `UrgentCallCenter` (`ring`, `answer`, `settle`), sends each system action to its call by conversation UUID, and carries out what the call's machine says. |
 | `CallMachine` (`CallMachine.swift`) | One per call, both kinds: a pure `nonisolated` value type with no LiveCommunicationKit and no audio. Events in (the system's actions and callbacks, the page, the engine, timers), effects out (fulfil or fail, report, engine start/stop/mute/hold, ask the system to mute, unpause or end, activate the session once, schedule a timer). Every rule below is a unit test. |
 | `CallSystem` (`CallSystem.swift`) | The seam to the system. `LCKCallSystem` on devices: the app's only `ConversationManager`, made the first time a call needs it (never at launch, #9264), and its delegate `PersonaCallsLCKDelegate`, whose methods are all `nonisolated` and hop to the main actor in order (`CallMain`; an unmarked delegate method traps when LiveCommunicationKit calls it from its own queue). `SimulatedCallSystem` in the Simulator. A fake in the tests. LiveCommunicationKit's action objects cannot be made by anyone else, so each action reaches `PersonaCalls` as a `CallSystemAction` with its own fulfil and fail. |
 | `CallEngine` (`CallEngine.swift`) | What runs the conversation: `OwnerCallEngine` for a call to Persona (a `VoiceConversation(surface: .call)` on the system's audio session, `PhoneVoiceAudio(session: .system)`), `UrgentCallEngine` for an urgent call (`UrgentCallSession`, turn by turn). |
 | `CallRoute` (`CallRoute.swift`) | Where the sound goes now (receiver, speaker, Bluetooth by name, headphones, car), read from the session on every route change while there is a call, never from what the app asked for. Speaker on is `overrideOutputAudioPort(.speaker)`, handed back when the last call ends. |
 | `CallScreen`, `CallAvatar`, `CallControls`, `CallDetailsSheet`, `UrgentCallView` | The pages. The assistant in the middle of the call screen is `CallAvatar` (its look moving with the call, a ring of the voice's level). What the call screen and the bar shorten (a long title, a long answer) stays whole for VoiceOver and in Call Details (`CallDetailsSheet`, a tap on the name or the caption: the whole name, whose it is, the call's line and every caption); why a call ended and every word of the urgent call's page wrap whole (#9887 polish, docs/design/DESIGN_SYSTEM.md "Call screen"). Who a call is with is the call's own `CallAssistant` (`PersonaCall.assistant`): the look and name taken together when the call is made and once more just before the system's Start, then fixed, so the face beside the name never follows an avatar chosen during the call; a package's frames and face are read and decoded off the main actor into it (`PersonaStore.decodedFrames`, `decodedFace`), and the pages (`CallAssistantDot`, `CallAssistantFace`) only arrange what is there, the built-in drawing meanwhile. Every control goes through `PersonaCalls`, never to the voice directly, so the system's call UI and AirPods say the same. |
-| `CallWindow` (`CallWindow.swift`) | The call screen and the bar back to a minimised call, in a passthrough window at `.normal + 0.75` over the app's windows (the + panel's, the screen viewer's) and under the toasts', the system's alerts and the keyboard. It takes touches only where it shows something: the whole screen for the call screen and a refusal's alert (or the hub's speech setup steps, #23926), the bar alone while minimised. The pages under the bar get its room (`additionalSafeAreaInsets` on the app's root, and on every sheet or cover whose content would start under it; never on an alert or action sheet, `CallWindow.takesRoom`; the toasts' window above the call's gets it too, so a toast stays just below the top bars, `TakesCallBarRoom`), looked at again four times a second while the bar shows and the app is active; the watch is cancelled as the app leaves the front (Home, the lock, another app) and the room put right at once as it comes back (`CallWindow.watchesRoom`, docs/apple/performance.md P9). |
+| `CallWindow` (`CallWindow.swift`) | The call screen and the bar back to a minimised call, in a passthrough window at `.normal + 0.75` over the app's windows (the + panel's, the screen viewer's) and under the toasts', the system's alerts and the keyboard. It takes touches only where it shows something: the whole screen for the call screen and a refusal's alert, the bar alone while minimised. The pages under the bar get its room (`additionalSafeAreaInsets` on the app's root, and on every sheet or cover whose content would start under it; never on an alert or action sheet, `CallWindow.takesRoom`; the toasts' window above the call's gets it too, so a toast stays just below the top bars, `TakesCallBarRoom`), looked at again four times a second while the bar shows and the app is active; the watch is cancelled as the app leaves the front (Home, the lock, another app) and the room put right at once as it comes back (`CallWindow.watchesRoom`, docs/apple/performance.md P9). |
 | `CallIcon` (`CallIcon.swift`) | The system call UI's template icon: Mochi's silhouette, 40 pt at 3×, drawn and encoded off the main actor before the manager is made (`PersonaCalls.readySystem`, the first call placed or rung), which only takes the finished PNG. |
 | `CallLedger`, the sweep (`CallLeftovers.swift`) | The conversations the system may still hold, on disk, and the sweep that ends what no live call of ours has, after a call, on launch and on return to the front ("Leftover system calls" below, #28350). |
 | `CallGuards` (`CallGuards.swift`), `LiveCallGate` (`apple/Shared/Recording/LiveCallGate.swift`) | What keeps in-app actions from ending a live call: the manager answers whether a call is live (`guardsLive`), the assistant's name for the questions, the call's own conversation; web pages' media waits (`CallMediaGuard`). |
@@ -460,6 +460,57 @@ no Live Activity for calls: the Dynamic Island is the system's call.
    Any other refusal falls back to the in-app voice chat on the same conversation, with a toast saying why.
 7. On the system's Start: the voice, `VoiceCalls.begin` of a `VoiceConversation(surface: .call)` bound to the
    conversation with its recent lines; its `start` frame carries `"surface":"call"`.
+
+**From the new-conversation page** (#31254, `PersonaCalls.callOpening`, docs/assistant/voice.md 6.14): there is no
+conversation yet (a new one, or the main page before there is a main conversation), so the call opens one. The phone
+icon shows there only where the hub's voice extension takes a call, nothing holds the page (a start under way, an
+offline assistant) and there is no setup gate (Send would go to what is missing first). A voice chat in the app that is
+on refuses the tap at once on either device ("On a call with <name> · End it first, then call again.",
+`VoiceUnavailableNote.liveCallFirst`). A call to Persona that is on: the iPhone shows its screen, as in step 1; the iPad
+refuses the tap the same way (`StarterDialer.whatIsOn`). Then:
+
+- **Before anything is opened**: the hub's voice extension (`VoiceSupport.extensionAvailability`, the same notes), the microphone, an urgent call and a recording, so a call that cannot be placed leaves no empty conversation.
+- **One start at a time** (`AssistantStarts`, per hub): the call's start and a typed first message both open a
+  conversation, and on the main page before there is one both would open the main one, which the hub hands everything
+  the old main conversation held. Whichever starts first holds the page's start until its request settles, also after
+  a hang-up, since the hub may still open it: the composer, the suggestions, Resend (shown disabled) and the phone icon
+  wait, a send from dictation's ↑ or the + panel keeps the draft instead of sending (`StarterComposer.submitting`,
+  `DictationSend`), and a second start is refused ("A conversation is already starting here"). While a call's start
+  holds the page and nothing else says so (the call hung up or minimised, the iPad's row gone), "Opening the
+  conversation…" shows over the composer (`StarterOpeningLine`). The Inbox's hand-off to a main conversation not opened
+  yet takes the same start, and so does Siri and Shortcuts' Ask Persona (`AskPersonaFlow`): the intent runs in the
+  app's process, holds `AppModel.shared.assistantStarts` for its hub, asks the hub for the main conversation again once
+  it holds it, and while another start holds it answers with that same sentence instead of opening another.
+- **The start**: the page opens the conversation (`StarterCall.persona`: the start a typed first message makes, with
+  the page's launcher, model, mode and effort, `main` on the main page before there is a main conversation and the
+  durable start, but an empty first message, `APIClient.openConversation`) on the route the call resolved, and lists it
+  at once. Meanwhile the call screen says "Opening the conversation…" under the name, then "Still opening the
+  conversation…" after 8 s (`StarterCall.slowAfter`). The durable start tries again through a gap only while the call
+  is on; past `StarterCall.limit` (2 minutes) the request is given up and the call ends with "The computer that runs the
+  assistant didn't respond in time". A start that fails refuses the call with "Couldn’t open the conversation" and the
+  hub's words (`VoiceUnavailableNote.notOpened`); a coded refusal also leaves the page's failure card.
+- **Then** the page moves to the conversation (`show`: only while it still shows its new conversation at its root),
+  and the call goes on from step 4 with that conversation as its own, on the voice extension checked before it opened.
+  The call screen shows the assistant's look and name alone: a conversation just opened has no title of its own yet.
+- **Hung up, or past the limit**, while it opens: no further try; a conversation the hub opened anyway stays (empty,
+  untitled and listed, as the web's) and nothing calls it; a main start that already reached the hub may still become
+  the main conversation, which the page then shows as any main conversation.
+
+The iPad's phone icon there is the voice chat in the app (`StarterDialer`): "Calling <name>…" takes the composer's place
+at once (`VoiceDialingBar`, "Still opening the conversation…" after 8 s, Hang Up), then the same checks, one start at a
+time, limit and start, and the voice chat starts in the conversation, whose bar takes over, only if the page did move
+there. Hang Up, or the page no longer showing its new conversation, gives the call up and starts nothing: another
+conversation or a pushed page (`ConversationVoice.leaveStarter`); the page out of sight (another tab picked, the
+Sidebar layout's root swapped: `VoiceStarterSupport`'s `onTabVisibility`), after a second's grace in which nothing
+starts; and the window in the background, at once (the app left; a closing iPad window passes through the background).
+Only inactive is not enough: the first call's microphone prompt makes the scene inactive mid-dial (`StarterDialer.givesUp`).
+The grace is for the composer rebuilt when the window's width crosses compact and regular (Stage Manager, Split View):
+its support view leaves and comes back for the same page, the grace's timer is cleared, and the call goes on
+(`StarterDialer.pageAppeared` / `pageDisappeared`, the grace on the dialer's clock). The page stays the same page there:
+the classic layout switches its split and its drawer inside `AssistantView`, which keeps its id; in the Sidebar layout
+`AssistantView` is the split's root and is drawn anew (the split becomes one stack, the page changes from
+`AssistantHome` to `ShellHome`), so the id is the window's, kept in its `UnifiedSidebar` (`starterPage`). Each window's
+page has its own row and alert (`StarterCall.page`).
 
 The urgent call sets the same category as it rings (`PersonaCalls.prepareAudio`), unless a call to Persona has set it
 already (one still being placed has not), or an in-app voice chat is on: its loudspeaker stays while the call rings, and
@@ -675,7 +726,23 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   elsewhere, the call's kind carrying its key and its voice bound to it, the fixed handle and the redial to the main
   conversation, a refused Start falling back with its line, the conversation on the pages and whose it is with another
   assistant's conversation open, the voice chat's bar, End and Call while the old call dials or is held without its
-  audio), `VoiceCallsTests` (the voice chat surviving the background and leaving its page, the bar staying until its
+  audio), `StarterCallTests` (#31254, on the page's real start, an `AppModel` on a `FakeHub`, the real voice probe and,
+  for the iPad, a real `VoiceCalls` start on a fake socket: the icon's rule and the composer as drawn (none for Health or
+  a space, during a start or behind the setup gate); the call-first start's request, listing and failure card; the page
+  moving only while it shows the starter; one `main: true` start while a call's start is in flight, the page's own typed
+  start and Resend (`AssistantStarts.typed`), a second call and the hang-up included; both pages as drawn while a start
+  holds them (the opening line, no phone icon, the suggestions disabled) and after; Resend waiting; a send while the page
+  is held keeping the draft, dictation's ↑ on the bar included; both pages' Resend waiting; the iPad's dial given up
+  when another tab is picked, when the page is taken out of the view tree and when the scene goes to the background,
+  not while it is only inactive, and kept when its support view is drawn anew for the same page; the dialer's grace
+  on its own clock, a page back within it keeping its call with no more time passing; the Sidebar layout's page
+  keeping its id across a width change (`ChatsView` with the window's `UnifiedSidebar`, its size class turned compact,
+  the split becoming one stack); retries
+  stopping on a hang-up; the time limit; the iPhone's "Opening…" and
+  "Still opening…" lines, the call placed to the conversation it opened, nothing opened when the extension or the
+  microphone refuses, a failed start's note and card, the limit and a hang-up; the iPad's row, its slow line, the voice
+  chat bound to the opened conversation, nothing started when the page was left or the call hung up, and nothing opened
+  when the hub, the microphone or a call that is on refuses), `VoiceCallsTests` (the voice chat surviving the background and leaving its page, the bar staying until its
   page shows, the interruption's pause and resume, new rates during the pause, the idle rule in the background going by
   the voice connection), `CallScreenTests` (no voice or call rows in +; the long texts: whole for VoiceOver, the
   reason's line never cut, the name and the line between Minimize and the controls on a large and a short phone at the
@@ -722,7 +789,9 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   pause showing the running time); `testTheCallFollowsTheAssistant` with `MOCK_PERSONAS=builtin MOCK_LOOK=nwverse
   MOCK_MANAGERS=1`, one assistant, so the top bar says the look's name) and
   `CallPersonaShortcutTests` (Call Persona and Talk to Persona from Spotlight, over Settings and an Agent's
-  conversation, the microphone refused).
+  conversation, the microphone refused), `StarterCallUITests` (#31254: the new-conversation page's phone icon, and its
+  tap's "Calling…": the call screen on the iPhone, the composer's row on the iPad; hung up while it opens, the page's
+  "Opening the conversation…" until the start settles; `MOCK_ASSISTANT_START_SECONDS` holds the start so it shows).
 - The avatar's video (#29298): unit `VoiceAvatarTests` (the frames, Annex-B and Opus made in the test, the playout clock,
   the schedule, when the video comes and goes, a call with and without an avatar, VideoToolbox starting at a keyframe);
   UI `CallAvatarVideoTests` against the mock with `/mock/voice2?avatar=on` (the idle and speaking faces read off the

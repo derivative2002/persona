@@ -26,6 +26,7 @@ extension MarkdownUI.Theme {
                 // (`runFonts`); its ink is `InlineCodeInk`'s. A thin space where it meets a CJK letter (`InlineCodeGap`).
                 FontFamilyVariant(.monospaced)
                 FontSize(.em(ReplyMetrics.inlineCode))
+                MarkdownTracking(points: 0) // monospace keeps neutral tracking, not the prose negative tracking
                 InlineCodeInk()
             }
             .strong { FontWeight(.semibold) }
@@ -110,25 +111,38 @@ extension MarkdownUI.Theme {
         .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
     }
 
-    /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it).
+    /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it). Its words and headings',
+    /// cells' and list items' (paragraphs too) are drawn with their inline formulas on the baseline (`formulaBaselines`).
     @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
-        // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+        // Wide screens cap plain prose at `MarkdownProse.measure`; image-bearing paragraphs opt out inside the helper.
+        config.label
+            .markdownMeasure(config.content)
+            .markdownTracking(.body)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
             .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
     }
 
     @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+        config.label
+            .markdownMeasure(config.content)
+            .markdownTracking(.title)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
             .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
     }
 
     @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+        config.label
+            .markdownMeasure(config.content)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+        config.label
+            .markdownMeasure(config.content)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
@@ -136,7 +150,10 @@ extension MarkdownUI.Theme {
     /// below the third level (the secondary level's size), semibold in the quieter ink, more space above than below.
     /// Its label is built as heading1–3's are: a modifier theirs gains (the style's run fonts, say) belongs here too.
     @MainActor static func minorHeading(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
+        config.label
+            .markdownMeasure(config.content)
+            .markdownTracking(.secondary)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
             .markdownTextStyle {
                 FontWeight(.semibold)
                 FontSize(.em(ReplyMetrics.heading4.size))
@@ -332,7 +349,8 @@ struct UserBubble: View, Equatable {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("UserBubble")
         #endif
-        let d = RowMemo.user(RowMemo.key(memoScope, item.id)) { _ in UserRowText(item.text ?? "") } // once per message
+        let key = RowMemo.renderKey(memoScope, item)
+        let d = RowMemo.user(key) { _ in UserRowText(item.text ?? "") } // once per message
         let parsed = (refs: d.refs, rest: d.text)
         let shown = d.shown
         let images = d.images
@@ -343,7 +361,7 @@ struct UserBubble: View, Equatable {
             case .attached(let source):
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     CardReplyNote(id: item.id, text: shown, source: source, pathRefs: d.pathRefs, attached: true, cardLineID: nil)
-                    if let note = d.side { SideRequestLine(note: note, key: RowMemo.key(memoScope, item.id)) }
+                    if let note = d.side { SideRequestLine(note: note, key: key) }
                     if let branchSwitcher, let onBranchPrev, let onBranchNext {
                         BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
                     }
@@ -358,7 +376,7 @@ struct UserBubble: View, Equatable {
                     if !d.attached.isEmpty { AttachedFileCards(files: d.attached) }
                     if let openFile, !d.chips.isEmpty { FileChips(paths: d.chips, open: openFile.open) }
                     CardReplyNote(id: item.id, text: shown, source: source, pathRefs: d.pathRefs, attached: false, cardLineID: cardLineID)
-                    if let note = d.side { SideRequestLine(note: note, key: RowMemo.key(memoScope, item.id)) }
+                    if let note = d.side { SideRequestLine(note: note, key: key) }
                     if let branchSwitcher, let onBranchPrev, let onBranchNext {
                         BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
                     }
@@ -395,7 +413,7 @@ struct UserBubble: View, Equatable {
                         Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                             .accessibilityIdentifier("assistant-card-source")
                     }
-                    if let note = d.side { SideRequestLine(note: note, key: RowMemo.key(memoScope, item.id)) }
+                    if let note = d.side { SideRequestLine(note: note, key: key) }
                     if let branchSwitcher, let onBranchPrev, let onBranchNext {
                         BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
                     }
@@ -466,7 +484,8 @@ struct PeerMessage: View {
 
     /// The message in its card (also what a long press lifts).
     var card: some View {
-        let d = RowMemo.assistant(RowMemo.key(memoScope, item.id)) { _ in AssistantRowText(item.text ?? "") } // once per message
+        let key = RowMemo.renderKey(memoScope, item)
+        let d = RowMemo.assistant(key) { _ in AssistantRowText(item.text ?? "") } // once per message
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Label("From \(from)", systemImage: "arrow.left.arrow.right.circle")
                 .font(Theme.Font.labelStrong)
@@ -474,10 +493,10 @@ struct PeerMessage: View {
                 .lineLimit(1)
             if Self.isHandback(from: from, agents: agents.values) {
                 // A subagent's report that came as a message: one line until opened, as in its card.
-                FoldedReport(id: pinKey, text: item.text ?? "", font: Theme.Font.secondary) { words(d) }
+                FoldedReport(id: pinKey, text: item.text ?? "", font: Theme.Font.secondary) { words(d, key: key) }
             } else {
                 // A long one: its first lines until opened, as many as an exchange shows (#2010).
-                LineFold(lines: ChatLayoutSettings.defaultLines, id: pinKey) { words(d) }
+                LineFold(lines: ChatLayoutSettings.defaultLines, id: pinKey) { words(d, key: key) }
             }
         }
         .padding(Theme.Space.m)
@@ -487,12 +506,12 @@ struct PeerMessage: View {
 
     private var pinKey: String { "peer-" + item.id }
 
-    private func words(_ d: AssistantRowText) -> some View {
+    private func words(_ d: AssistantRowText, key: String) -> some View {
         Markdown(d.markdown)
             .markdownSoftBreakMode(.lineBreak)
             .markdownTheme(.persona)
             .readingContent()
-            .environment(\.replyKey, RowMemo.key(memoScope, item.id)) // its quotes' folds, the lifted copy's too
+            .environment(\.replyKey, key) // its quotes' folds, the lifted copy's too
             .selectableInLift(item.text ?? "", as: .reply(quiet: false)) // #603
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -505,7 +524,8 @@ private struct SendingClockTaskKey: Equatable {
 
 /// A message just sent from this phone, before the transcript has it: drawn like a sent bubble right away, with a
 /// quiet delayed clock while sending (hidden once the hub accepts the message), the clock and "Sends when connected"
-/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed. A long
+/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed, with why
+/// under the bubble for as long as it stays. A long
 /// press gives an action bar like a sent message's, with Copy, Select Text and Share (#6427): one that never went out
 /// can be copied rather than typed again. One only on this phone (failed or waiting) ends the bar in Delete / Don't
 /// Send, as its mark's menu does (#4626).
@@ -528,6 +548,14 @@ struct PendingBubble: View {
         feedbackID == messageID ? phase : nil
     }
 
+    /// Why a failed one did not go, as its notice said (`PendingMessage.failure`); nil while it is going out or waits, and
+    /// for a failed edit, whose line has it beside its Retry.
+    nonisolated static func shownReason(_ msg: PendingMessage) -> String? {
+        guard msg.state == .failed, msg.editGroupID == nil,
+              let reason = msg.failure?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        return reason
+    }
+
     var msg: PendingMessage
     var sendPhase: ChatSendFeedback.Phase? = nil
     /// Standalone first-message views animate insertion; rows inside the flipped chat `LazyVStack` omit row-level
@@ -535,6 +563,9 @@ struct PendingBubble: View {
     var animatesTransition = true
     var retry: () -> Void
     var discard: () -> Void
+    /// A failed one's Resend can go now: a new conversation's first message waits while another start holds the page
+    /// (`AssistantStarts`, #31254), and its Resend shows so.
+    var canRetry = true
     @State private var showSendingClock = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.viewImages) private var viewImages
@@ -602,6 +633,7 @@ struct PendingBubble: View {
                 case .failed:
                     Menu {
                         Button(action: retry) { Label("Resend", systemImage: Theme.Icon.retry) }
+                            .disabled(!canRetry)
                         Button(role: .destructive, action: discard) { Label("Delete", systemImage: Theme.Icon.delete) }
                     } label: {
                         ThemedIcon(Theme.Icon.errorFilled).font(Theme.Font.body).foregroundStyle(Theme.danger)
@@ -612,7 +644,7 @@ struct PendingBubble: View {
                     .accessibilityLabel("Failed to send. Resend or delete.")
                     // The menu's items as actions too: VoiceOver's Actions rotor, and the Runtime CLI (`activate`
                     // `action:`), which cannot touch a menu's items.
-                    .accessibilityAction(named: Text("Resend"), retry)
+                    .accessibilityAction(named: Text("Resend")) { if canRetry { retry() } }
                     .accessibilityAction(named: Text("Delete"), discard)
                 }
             }
@@ -636,6 +668,9 @@ struct PendingBubble: View {
                     .themedButton()
                     .accessibilityIdentifier("chat.editRetrySend")
                 }
+            } else if let reason = Self.shownReason(msg) {
+                Text(reason).font(Theme.Font.label).foregroundStyle(Theme.danger).multilineTextAlignment(.trailing).lineLimit(4)
+                    .accessibilityIdentifier("chat.sendFailure")
             }
             if cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1087,8 +1122,7 @@ struct AssistantText: View, Equatable {
     }
 
     /// The answer's words, in their box when there is one (also what a long press lifts).
-    private func answer(_ d: AssistantRowText) -> some View {
-        let key = RowMemo.key(memoScope, item.id)
+    private func answer(_ d: AssistantRowText, key: String) -> some View {
         let translation = ReplyTranslations.shared.row(key)
         let splitBox = splitsCardsOutOfBox && translation.shown(for: item.text ?? "") == nil
         // Its translation in its place, or under its blocks, while one shows (#20662).
@@ -1101,7 +1135,7 @@ struct AssistantText: View, Equatable {
             .modifier(QuietMarkdown(on: quiet))
             .markdownTheme(.persona)
             .readingContent()
-            .environment(\.replyKey, RowMemo.key(memoScope, item.id)) // its quotes' folds, the lifted copy's too
+            .environment(\.replyKey, key) // its quotes' folds, the lifted copy's too
             .selectableInLift(item.text ?? "", as: .reply(quiet: quiet), translation: translation) // #603; what shows, #21598
             .frame(maxWidth: .infinity, alignment: .leading)
             .chatBoxed(Theme.ChatBox.persona, on: boxed && !splitBox)
@@ -1111,14 +1145,16 @@ struct AssistantText: View, Equatable {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AssistantText")
         #endif
-        let d = RowMemo.assistant(RowMemo.key(memoScope, item.id)) { _ in AssistantRowText(item.text ?? "") } // once per message
+        let key = RowMemo.renderKey(memoScope, item)
+        let d = RowMemo.assistant(key) { _ in AssistantRowText(item.text ?? "") } // once per message
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            answer(d)
+            answer(d, key: key)
                 .environment(\.pressesLinks, d.pressesLinks) // a long press on a link shows its address (#26211)
-                .task(id: item.id) { await Self.preloadLinks(item) }
+                .environment(\.drawsFormulas, d.drawsFormulas) // formulas on the baseline (#36057)
+                .task(id: key) { await Self.preloadLinks(item) }
                 .contentShape(.rect)
                 // A boxed answer is lifted in its own box, a bare one on a card.
-                .messageLongPress(id: item.id, card: !boxed) { answer(d) }
+                .messageLongPress(id: item.id, card: !boxed) { answer(d, key: key) }
             if let openFile {
                 // Pictures as thumbnails, documents as cards with their first page (#1543), the rest as chips; the files
                 // other than pictures folded past one (#25541).
@@ -1129,7 +1165,7 @@ struct AssistantText: View, Equatable {
         // A single line break is one, as in the terminal and Claude's web chat (#2088): not a space.
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet)
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
@@ -1321,6 +1357,7 @@ nonisolated enum ModeChangeWords {
         default:
             let who = who(c)
             if c.applied == "restart" { return String(localized: "\(who) picked “\(to)”: the session restarts in it once this turn ends") }
+            if c.applied == "resume" { return String(localized: "\(who) saved “\(to)” for next start") }
             let from = mode(c.from, session: session)
             return from.isEmpty || from == to ? String(localized: "\(who) changed the permission mode to “\(to)”")
                 : String(localized: "\(who) changed the permission mode from “\(from)” to “\(to)”")
@@ -1451,7 +1488,8 @@ struct NoticeRow: View {
     @Environment(\.chatPin) private var pin
 
     var body: some View {
-        if let r = item.modelRefusal { RefusalNotice(refusal: r) } // an upstream refusal (#4489)
+        if item.isModelSwitch { EmptyView() } // drawn on the next reply (#26534)
+        else if let r = item.modelRefusal { RefusalNotice(refusal: r) } // an upstream refusal (#4489)
         else if item.compact != nil { CompactDivider(item: item) }
         else if item.wake == true { wake } else if item.task != nil { TaskNoteRow(item: item) } else if Self.isShort(item.text ?? "") { plain } else { long }
     }
@@ -1661,7 +1699,7 @@ struct RecapDrawer: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.l) {
+                LazyVStack(alignment: .leading, spacing: Theme.Space.l) {
                     ForEach(Array(items.reversed().enumerated()), id: \.element.id) { n, item in
                         if n > 0 { Divider() }
                         VStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -1669,7 +1707,7 @@ struct RecapDrawer: View {
                                 Text(Self.written(ts, latest: n == 0 && items.count > 1))
                                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                             }
-                            Markdown(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
+                            Markdown(MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
                                 .markdownTheme(.persona)
                                 .readingContent()
                                 .markdownSoftBreakMode(.lineBreak)
@@ -1728,6 +1766,7 @@ struct StreamingText: View {
 /// being written is parsed and laid out again.
 private struct StreamingMarkdown: View {
     var text: String
+    @Environment(\.rowMemoScope) private var memoScope
 
     var body: some View {
         #if DEBUG
@@ -1736,7 +1775,7 @@ private struct StreamingMarkdown: View {
         let parts = StreamChunks.split(AssistantCardText.replacingCards(text))
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(parts.done.enumerated()), id: \.offset) { i, chunk in
-                StreamChunk(text: chunk).equatable()
+                StreamChunk(text: chunk, scope: memoScope).equatable()
                     .padding(.top, i == 0 ? 0 : StreamChunks.gap(after: parts.done[i - 1], before: chunk))
             }
             Markdown(StreamTail.content(parts.tail))
@@ -1745,6 +1784,7 @@ private struct StreamingMarkdown: View {
         }
         .markdownSoftBreakMode(.lineBreak) // as the finished reply (`AssistantText`)
         .environment(\.replyStreaming, true) // its quotes fold once it is done
+        .environment(\.drawsFormulas, InlineFormula.mayBeIn(text)) // formulas on the baseline (#36057)
         .readingContent()
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1845,7 +1885,7 @@ nonisolated enum StreamTail {
         memo(tail) { tail in
             var shown = StreamRepair.repair(StreamRepair.plainOpenFence(tail) { RenderedFence.kind($0) != nil })
             if StreamRepair.end(of: tail) == .text { shown += " ▍" }
-            return MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown))))))))
+            return MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown)))))))
         }
     }
 }
@@ -1853,14 +1893,15 @@ nonisolated enum StreamTail {
 /// A finished block of a streaming reply: the same text draws the same, so later deltas skip it.
 private struct StreamChunk: View, Equatable {
     var text: String
+    var scope: String
 
     var body: some View {
         // A finished block: its paths are written whole, so they are asked about and linked (the block still being
         // written is not: its last word may be half a path).
         let paths = MarkdownMemo.paths(text)
-        LinkedMarkdown(plain: MarkdownMemo.content(text), paths: paths, key: text)
+        LinkedMarkdown(plain: MarkdownMemo.lines(text), paths: paths, key: RowMemo.key(scope, text))
             .markdownTheme(.persona)
-            .lookUpFiles(paths.paths)
+            .lookUpFiles(paths.asked)
     }
 }
 
@@ -1882,10 +1923,20 @@ nonisolated enum WebLinks {
 }
 
 
+extension MarkdownContent {
+    /// Markdown for a page that draws a line break as one (`markdownSoftBreakMode(.lineBreak)`), every chat and what reads
+    /// like one: the space behind what starts a line stays (`LineStartSpaces`).
+    nonisolated init(lines source: String) { self.init(LineStartSpaces.apply(SingleTildeEscape.apply(source))) }
+}
+
 /// Parsed Markdown per text: MarkdownUI parses (cmark) in `Markdown.init`, on every redraw of the row.
 nonisolated enum MarkdownMemo {
     private static let memo = TextMemo<MarkdownContent>(limit: 128)
     static func content(_ text: String) -> MarkdownContent { memo(text) { MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0)))))))) } }
+
+    private static let linesMemo = TextMemo<MarkdownContent>(limit: 128)
+    /// The same for a page that draws a line break as one.
+    static func lines(_ text: String) -> MarkdownContent { linesMemo(text) { MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0))))))) } }
 
     private static let pathsMemo = TextMemo<PathMarkdown>(limit: 128)
     /// Where the paths are in the same Markdown (`content`).
@@ -1894,11 +1945,14 @@ nonisolated enum MarkdownMemo {
 
 /// Markdown with the paths that are there on the conversation's machine as links (docs/apple/ios.md「File viewer」), the code
 /// spans that are a whole path too; tapping one opens it in the file viewer at its line (`PathLinkURL`, the chat's
-/// `openURL`). Until the machine answers, and outside a chat, the plain Markdown: the same words in the same place, only
-/// their color changes when the answer comes (a link is the text's size, so the row does not grow).
+/// `openURL`), a file as its name with its icon (#40074). Until the machine answers, and outside a chat, the plain
+/// Markdown; when it does while the reader is above the chat's newest end, only the words' color changes
+/// (`FilePresence.settled`).
 struct LinkedMarkdown: View {
     @Environment(AppModel.self) private var model: AppModel?
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
+    @Environment(\.answerFiles) private var answerFiles
     var plain: MarkdownContent
     var paths: PathMarkdown
     /// The message's memo key: with the paths linked, the key of the linked Markdown.
@@ -1910,18 +1964,44 @@ struct LinkedMarkdown: View {
     /// reads the presence (and is drawn again when an answer comes). Also how its words are laid out to select them
     /// in place (`SelectableInLift`): a path written as code that is linked is drawn as words.
     static func linkable(_ paths: PathMarkdown, model: AppModel?, scope: FileScope?) -> [String] {
-        guard !paths.paths.isEmpty, let model, let scope else { return [] }
-        return paths.paths.filter { model.filePresence.linkable($0, in: scope) }
+        let all = paths.asked
+        guard !all.isEmpty, let model, let scope else { return [] }
+        return all.filter { model.filePresence.linkable($0, in: scope) }
+    }
+
+    /// The ones of them drawn as their names with an icon; the others are links as they were written, until that moves no
+    /// line the reader looks at (`FilePresence.settled`).
+    static func settled(_ there: [String], model: AppModel?, scope: FileScope?, pin: ChatPin?) -> Set<String> {
+        guard !there.isEmpty, let model, let scope else { return [] }
+        return Set(there.filter { model.filePresence.settled($0, in: scope, on: pin) })
+    }
+
+    private static let namesMemo = TextMemo<[String: String]>(limit: 256)
+
+    /// What each file reads as: its name, with the folders that tell it from the other paths of the answer that end alike
+    /// (`among`: those of its other parts). Whether those are there does not count, so that a name never changes when an
+    /// answer comes.
+    static func names(_ paths: PathMarkdown, among: [String]) -> [String: String] {
+        let all = PathRefs.unique(paths.nameable + among, limit: 80)
+        return all.isEmpty ? [:] : namesMemo(all.joined(separator: "\n")) { _ in PathMarkdown.names(of: all) }
     }
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("LinkedMarkdown")
         #endif
-        Markdown(content)
+        let there = Self.linkable(paths, model: model, scope: scope)
+        let drawn = Self.settled(there, model: model, scope: scope, pin: pin)
+        Markdown(content(there, drawn: drawn))
+            .environment(\.fileIconFolders, drawn.isEmpty ? nil : folders(in: drawn))
+            .transformEnvironment(\.pressesLinks) { $0 = $0 || !paths.asked.isEmpty } // a long press on one shows its whole path
     }
 
-    private var content: MarkdownContent {
+    private func kind(_ path: String) -> FilePresence.Kind? { scope.flatMap { model?.filePresence.kind(path, in: $0) } }
+
+    private func folders(in drawn: Set<String>) -> Set<String> { drawn.filter { kind($0) == .dir } }
+
+    private func content(_ there: [String], drawn: Set<String>) -> MarkdownContent {
         // In a chat on the iPhone and iPad a tap on inline code copies it (#2984): its spans are links the chat's
         // `openURL` answers (`CodeCopyMarkdown`), the ones linked to a file first.
         #if os(iOS)
@@ -1930,23 +2010,22 @@ struct LinkedMarkdown: View {
         let copies = false
         #endif
         let paths = paths
-        let there = Self.linkable(paths, model: model, scope: scope)
         guard !there.isEmpty else {
-            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(SingleTildeEscape.apply(CodeCopyMarkdown.linked(paths.source))) } : plain
+            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(lines: CodeCopyMarkdown.linked(paths.source)) } : plain
         }
-        return Self.memo(key + "\u{0}" + there.joined(separator: "\n")) { _ in
-            let linked = paths.linked(plainCode: copies) { there.contains($0) }.markdown
-            return MarkdownContent(SingleTildeEscape.apply(copies ? CodeCopyMarkdown.linked(linked) : linked))
+        // A file reads as its name with its icon (#40074); a folder keeps its path. What each reads as is part of the key: the
+        // answers may change.
+        let names = Self.names(paths, among: answerFiles).filter { drawn.contains($0.key) && kind($0.key) == .file }
+        let reads = there.map { $0 + "\u{1}" + (drawn.contains($0) ? "+" : "") + (names[$0] ?? "") }
+        return Self.memo(key + "\u{0}" + reads.joined(separator: "\n")) { _ in
+            let linked = paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(linked) : linked)
         }
     }
 }
 
-/// What a chat row derives from its message (parsed Markdown, paths, links, the shown text), computed once per
-/// message and keyed by its session and its id (`key`): rows redraw constantly, and hashing a long text on every
-/// redraw was itself measurable. An item never changes its text under the same id — within its session. Ids are not
-/// unique across sessions: a runtime's are "<seq>#<block>" (DSH, pi), Codex lines without one are "line<seq>#<n>",
-/// and two branches of one DSH session share theirs up to where they part — keyed by the id alone, a branch showed
-/// the other branch's message in its place (#372).
+/// Stable row IDs keep scroll targets and receipts intact. Only derived output includes the
+/// input revision, so a late prewarm can populate only the old message's entry.
 nonisolated enum RowMemo {
     static let assistant = TextMemo<AssistantRowText>(limit: 20_000) // a very long session's worth of messages
     static let user = TextMemo<UserRowText>(limit: 20_000)
@@ -1954,44 +2033,65 @@ nonisolated enum RowMemo {
     /// The memo key of item `id` in the chat of `scope` (`scope(_:)`; "" outside a chat: the id alone).
     static func key(_ scope: String, _ id: String) -> String { MemoScope.key(scope, id) }
 
-    /// A chat's scope: its machine and session.
-    static func scope(_ key: SessionKey) -> String { MemoScope.of(machine: key.machineID, session: key.sessionID) }
+    static func scope(_ key: SessionKey) -> String { key.path }
 
-    /// Whether rows are prewarmed while the app's scene is in `phase`: not in the background, where nothing draws them
-    /// and the app may be running only for a recording; iOS kills an app that uses too much CPU there, and the
-    /// recording with it (#9108: a row's path detection did). Back in front, the chat prewarms what came meanwhile.
-    static func prewarms(in phase: ScenePhase) -> Bool { phase != .background }
+    /// Compute only for the individual row being drawn or warmed. Never walk the transcript
+    /// to construct a projection key. These keys live only in this process.
+    static func renderKey(_ scope: String, _ item: Item) -> String {
+        var revision = Hasher()
+        revision.combine(item.text)
+        revision.combine(item.toolName)
+        revision.combine(item.toolInput)
+        revision.combine(item.fullSize)
+        revision.combine(item.sourceFingerprint)
+        revision.combine(item.isWithdrawn)
+        return key(scope, item.id) + "\u{2}" + String(revision.finalize())
+    }
 
     /// Fills both memos off the main thread for messages just loaded (of the chat of `scope`), so a row scrolling
     /// into view only lays out.
     static func prewarm(_ items: [Item], scope: String) {
-        for it in items {
+        for it in items where !it.isWithdrawn {
             if Task.isCancelled { return }
             if it.botmux?.isInbound == true {
                 let shown = BotmuxPresentation.user(it)
-                _ = user(key(scope, shown.id)) { _ in UserRowText(shown.text ?? "") }
+                _ = user(renderKey(scope, shown)) { _ in UserRowText(shown.text ?? "") }
             }
             if let reply = it.botmux, reply.kind == "reply" {
                 let shown = BotmuxPresentation.reply(reply, from: it)
-                _ = assistant(key(scope, shown.id)) { _ in AssistantRowText(reply.text) }
+                _ = assistant(renderKey(scope, shown)) { _ in AssistantRowText(reply.text) }
             }
             for (index, reply) in (it.fold?.botmux ?? []).enumerated() where reply.kind == "reply" {
                 let shown = BotmuxPresentation.reply(reply, from: it, index: index)
-                _ = assistant(key(scope, shown.id)) { _ in AssistantRowText(reply.text) }
+                _ = assistant(renderKey(scope, shown)) { _ in AssistantRowText(reply.text) }
             }
             if it.kind == .toolUse { ToolDiffMemo.prewarm(it) }
             if it.kind == .toolUse || it.kind == .toolResult { ToolTextMemo.prewarm(it, scope: scope) }
             guard it.kind == .text else { continue }
             guard let text = it.text, !text.isEmpty else { continue }
+            let message = renderKey(scope, it)
             if it.role == "assistant" {
-                _ = assistant(key(scope, it.id)) { _ in AssistantRowText(text) }
+                _ = assistant(message) { _ in AssistantRowText(text) }
                 // A long answer's parts, as their rows draw them (`AssistantTextPart`).
                 for (n, part) in AnswerPartMemo.parts(text).enumerated() {
-                    _ = assistant(AnswerPartMemo.key(key(scope, it.id), n)) { _ in AssistantRowText(part.text) }
+                    _ = assistant(AnswerPartMemo.key(message, n)) { _ in AssistantRowText(part.text) }
                 }
             }
-            if it.role == "user" { _ = user(key(scope, it.id)) { _ in UserRowText(text) } }
+            if it.role == "user" { _ = user(message) { _ in UserRowText(text) } }
         }
+    }
+
+    /// The paths the messages of `items` ask about, the newest message's first, from what `prewarm` kept (`askAhead`).
+    static func asked(_ items: [Item], scope: String, limit: Int) -> [String] {
+        var seen: Set<String> = [], out: [String] = []
+        for it in items.reversed() where it.kind == .text && !it.isWithdrawn {
+            if Task.isCancelled || out.count >= limit { break }
+            guard let text = it.text, !text.isEmpty else { continue }
+            let key = renderKey(scope, it)
+            let paths = it.role == "user" ? user(key) { _ in UserRowText(text) }.asked : assistant(key) { _ in AssistantRowText(text) }.asked
+            for path in paths where seen.insert(path).inserted { out.append(path) }
+        }
+        return Array(out.prefix(limit))
     }
 }
 
@@ -2012,17 +2112,20 @@ nonisolated struct AssistantRowText {
     let chips: [String]
     /// It has a web link: its blocks read where their links are, for a long press on one (#26211, `pressableLinks`).
     let pressesLinks: Bool
+    /// It has an inline formula: its blocks are drawn with formulas on the baseline (#36057, `formulaBaselines`).
+    let drawsFormulas: Bool
     init(_ text: String) {
         pressesLinks = !Links.scan(text).isEmpty
         // Steps that go on at "5." under a line of text are a list (`ReplyBreaks`, #2088); bold next to CJK punctuation
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
-        markdown = MarkdownContent(SingleTildeEscape.apply(source))
+        drawsFormulas = source.contains("](\(MathMarkdown.scheme):")
+        markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths
         let files = FilePaths.find(in: text)
         self.files = files
-        asked = PathRefs.unique(paths.paths + files, limit: 40)
+        asked = PathRefs.unique(paths.asked + files, limit: 40)
         let inline = Set(paths.paths)
         // A picture the reply draws (`ReplyImages`, #9474) is not a chip too: a path found inside its address is its.
         let pictures = ReplyImages.all(in: text).map(\.url)

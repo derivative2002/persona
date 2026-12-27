@@ -9,9 +9,11 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { AgyAcpClient } from '../lib/acp.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import { legacyDaemonBinOption } from '../lib/compat.js'
-import { credentialStampReader, keychainStamp } from '../lib/sign-in.js'
+import { credentialStampReader, kcDates } from '../lib/sign-in.js'
+
+const keychainStamp = async options => (await kcDates(options))[0]
 
 const MODELS = [{ modelId: 'gemini-flash-high', name: 'Gemini Flash (High)' }]
 const QUOTA = /Individual quota reached/
@@ -114,35 +116,37 @@ test('a sign-in during a running turn waits for the turn to end, then replaces t
   await f.replied(id, 'OK (second)')
 })
 
-test('a quota error replaces the process once idle when the sign-in change is not visible', async (t) => {
-  // No token file: the CLI keeps its sign-in where Persona cannot stamp it, so only the quota error tells.
-  const f = await fixture(t, { tokenFile: false, quota: 'exhausted' })
+test('a visible sign-in change after quota exhaustion still replaces the old worker', async (t) => {
+  const f = await fixture(t, { quota: 'exhausted' })
   const id = await f.start()
   await f.failedWithQuota(id)
   f.signIn('second')
   const [old] = f.processes()
   await until('the old agy acp process to exit', () => !f.alive(old), WAIT)
-  assert.ok(f.logs.some((line) => /replacing the process \(agy reported a quota or sign-in error\)/.test(line)))
+  assert.ok(f.logs.some((line) => /replacing the process \(the Antigravity CLI signed in again\)/.test(line)))
 
   await f.send(id, 'Again')
   await f.replied(id, 'OK (second)')
   assert.equal(f.processes().length, 2)
 })
 
-test('an account that really is out of quota is not replaced again and again', async (t) => {
+test('quota alone never replaces a worker even when a credential stamp is unavailable', async (t) => {
   const f = await fixture(t, { tokenFile: false, quota: 'exhausted' })
-  const id = await f.start()
-  await f.failedWithQuota(id)
+  const id = await f.start({})
+  await f.send(id, '/compact', { silent_compaction: true })
+  const result = await until('silent compact result', () => f.n.last('session.compaction.settled'), WAIT)
+  assert.equal(result.session_id, id)
+  assert.match(result.error, QUOTA)
   const [old] = f.processes()
-  await until('the first replacement', () => !f.alive(old), WAIT)
 
   for (const text of ['Again', 'And again']) {
     await f.send(id, text)
     await until(`the quota error after ${text}`, () => f.calls().filter((call) => call.method === 'session/prompt').length === (text === 'Again' ? 2 : 3), WAIT)
     await until('the turn to settle', () => f.row(id)?.status !== 'working', WAIT)
   }
-  assert.equal(f.processes().length, 2, 'the fresh process on the same account stays')
-  assert.equal(f.logs.filter((line) => /replacing the process/.test(line)).length, 1)
+  assert.deepEqual(f.processes(), [old])
+  assert.equal(f.alive(old), true)
+  assert.deepEqual(f.logs.filter((line) => /replacing the process/.test(line)), [])
 })
 
 test('the sign-in stamp follows who the token file belongs to, not each rewrite of it', async (t) => {
@@ -257,11 +261,12 @@ test('the keychain stamp is the item dates from security, never its secret', asy
   const dir = mkdtempSync(join(tmpdir(), 'agy-keychain-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const args = join(dir, 'args')
+  const unifiedSessionPath = join(dir, 'no-unified-session')
   const security = (body) => {
     const program = join(dir, 'security')
     writeFileSync(program, `#!/bin/sh\necho "$@" >> '${args}'\n${body}\n`)
     chmodSync(program, 0o755)
-    return { program }
+    return { program, unifiedSessionPath }
   }
   const item = [
     'keychain: "/Users/me/Library/Keychains/login.keychain-db"',
@@ -275,9 +280,12 @@ test('the keychain stamp is the item dates from security, never its secret', asy
   assert.equal(await keychainStamp(security(item)), 'keychain:20261112163904Z:20261128105340Z')
   assert.equal(await keychainStamp(security('exit 44')), 'keychain:none')
   assert.equal(await keychainStamp(security('exit 1')), null, 'a failed read is unknown, not a sign-in change')
-  for (const line of readFileSync(args, 'utf8').trim().split('\n')) {
-    assert.equal(line, 'find-generic-password -s gemini -a antigravity')
-  }
+  assert.deepEqual(readFileSync(args, 'utf8').trim().split('\n'), [
+    'find-generic-password -s gemini -a antigravity',
+    'find-generic-password -s gemini -a antigravity',
+    'find-generic-password -s gemini -a antigravity-unified',
+    'find-generic-password -s gemini -a antigravity',
+  ])
   const unread = await credentialStampReader({ agyDir: dir, keychain: true, platform: 'darwin', security: security('exit 1') })()
   assert.equal(unread, null)
 })
@@ -367,7 +375,7 @@ test('Verification Required replaces only the agy acp process that reported it',
   await until('the verification error', () => /Verification Required/.test(f.row(id)?.turn_error || ''), WAIT)
   const failed = f.processes().find((pid) => pid !== idle)
   await until('the failed agy acp process to exit', () => !f.alive(failed), WAIT)
-  assert.ok(f.logs.some((line) => /replacing the process \(agy reported a quota or sign-in error\)/.test(line)))
+  assert.ok(f.logs.some((line) => /replacing the process \(agy reported a sign-in error\)/.test(line)))
   assert.equal(f.alive(idle), true, 'the idle assistant process keeps running')
 })
 
@@ -1152,4 +1160,258 @@ test('intentional switch back B -> A succeeds immediately after a clean check co
   await until('intentional B -> A switch replaces B immediately', () => !f.alive(pidB), WAIT)
   await f.send(id, 'Back on A')
   await f.replied(id, 'OK (first)')
+})
+
+test('transient keychain secret failure with unchanged cdat preserves resolved account identity and retries after cooldown', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-keychain-flap-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const state = join(dir, 'state')
+  const calls = join(dir, 'calls')
+  const program = join(dir, 'security')
+  writeFileSync(program, [
+    '#!/bin/sh',
+    `mode=$(sed -n 1p '${state}')`,
+    `cdat=$(sed -n 2p '${state}')`,
+    `mdat=$(sed -n 3p '${state}')`,
+    `value=$(sed -n 4p '${state}')`,
+    'if [ "$mode" = "none" ]; then exit 44; fi',
+    'case "$*" in',
+    `  *" -w") echo x >> '${calls}'; if [ "$mode" = "unreadable" ]; then exit 1; fi; printf "%s\\n" "$value" ;;`,
+    '  *) echo "    \\"cdat\\"<timedate>=0x00  \\"${cdat}\\\\000\\""; echo "    \\"mdat\\"<timedate>=0x00  \\"${mdat}\\\\000\\"" ;;',
+    'esac',
+  ].join('\n') + '\n')
+  chmodSync(program, 0o755)
+  const keyring = (email, refresh, access) =>
+    'go-keyring-base64:' + Buffer.from(oauthJson(email, refresh, access)).toString('base64')
+  const setState = (mode, cdat, mdat, value = '') =>
+    writeFileSync(state, `${mode}\n${cdat}\n${mdat}\n${value}\n`)
+  const secretReads = () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).length : 0)
+
+  let nowMs = 1_000_000
+  const read = credentialStampReader({
+    agyDir: dir,
+    keychain: true,
+    platform: 'darwin',
+    security: { program },
+    retryDelayMs: 60_000,
+    now: () => nowMs,
+  })
+  setState('readable', '20261210072229Z', '20261217043033Z', keyring('me@example.com', 'rt-a', 'at-1'))
+  const first = await read()
+  assert.match(first, /^account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  assert.equal(secretReads(), 1)
+
+  // Keychain briefly locked (-w exits 1) on an mdat change with unchanged cdat: preserves first without spamming -w inside cooldown.
+  setState('unreadable', '20261210072229Z', '20261217053033Z', '')
+  assert.equal(await read(), first)
+  assert.equal(secretReads(), 2)
+  nowMs += 15_000
+  assert.equal(await read(), first)
+  assert.equal(secretReads(), 2, 'poll inside cooldown skips repeated -w')
+
+  // Concurrent account switch hidden by that transient failure is picked up once retryDelayMs elapses without waiting for another mdat write.
+  setState('readable', '20261210072229Z', '20261217053033Z', keyring('other@example.com', 'rt-b', 'at-2'))
+  nowMs += 45_000
+  const switched = await read()
+  assert.notEqual(switched, first)
+  assert.equal(secretReads(), 3)
+
+  // Recreated item (new cdat) with unreadable -w still falls back to new cdat; sign-out yields none.
+  setState('unreadable', '20261218010000Z', '20261218010000Z', '')
+  assert.equal(await read(), 'keychain:cdat:20261218010000Z')
+  setState('none', '', '', '')
+  assert.equal(await read(), 'none')
+})
+
+test('default signInGraceMs is 10 minutes (bounded up to 24h) so active turns are not aborted after 5s', async (t) => {
+  const f = await fixture(t, {
+    initialToken: oauthJson('alpha@example.com', 'refresh-alpha', 'access-1'),
+    runtimeOptions: { credentialCheckMs: 30, assistantAcpIdleMs: 600_000 },
+  })
+  f.hold(true, 'first')
+  const id = await f.start({ cwd: f.home, prompt: 'Keep running' })
+  await until('running turn on old account', () => f.calls().some((c) => c.method === 'session/prompt'), WAIT)
+  const [oldPid] = f.processes()
+
+  f.signIn('second', {}, oauthJson('beta@example.com', 'refresh-beta', 'access-b1'))
+  await until('default grace logged as 600000ms', () =>
+    f.logs.some((line) => /agy sign-in changed under 1 running agy acp process; replacing it \(grace 600000ms\)/.test(line)), WAIT)
+  assert.equal(f.alive(oldPid), true)
+  f.hold(false, 'first')
+  await f.replied(id, 'OK (first)')
+  await until('old worker exits cleanly once turn finishes', () => !f.alive(oldPid), WAIT)
+
+  const custom = await fixture(t, {
+    initialToken: oauthJson('alpha@example.com', 'refresh-alpha', 'access-1'),
+    runtimeOptions: {
+      credentialCheckMs: 30,
+      assistantAcpIdleMs: 600_000,
+      env: { ...process.env, PERSONA_AGY_SIGNIN_GRACE_MS: '120000' },
+    },
+  })
+  custom.hold(true, 'first')
+  const customId = await custom.start({ cwd: custom.home, prompt: 'Respects >60s env' })
+  await until('custom turn running', () => custom.calls().some((c) => c.method === 'session/prompt'), WAIT)
+  custom.signIn('second', {}, oauthJson('beta@example.com', 'refresh-beta', 'access-b1'))
+  await until('env grace > 60s honored', () =>
+    custom.logs.some((line) => /replacing it \(grace 120000ms\)/.test(line)), WAIT)
+  custom.hold(false, 'first')
+  await custom.replied(customId, 'OK (first)')
+})
+
+test('macOS keychain probes antigravity-unified and legacy antigravity with unified-session marker priority matching Go', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-keychain-unified-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = join(dir, 'home')
+  const agyDir = join(home, '.gemini', 'antigravity-cli')
+  const accountsDir = join(dir, 'accounts')
+  mkdirSync(agyDir, { recursive: true })
+  mkdirSync(accountsDir, { recursive: true })
+  const callsFile = join(dir, 'calls')
+  const program = join(dir, 'security')
+  writeFileSync(program, [
+    '#!/bin/sh',
+    `echo "$@" >> '${callsFile}'`,
+    'acct=""',
+    'secret=0',
+    'while [ $# -gt 0 ]; do',
+    '  case "$1" in',
+    '    -a) acct="$2"; shift 2 ;;',
+    '    -w) secret=1; shift ;;',
+    '    *) shift ;;',
+    '  esac',
+    'done',
+    `file='${accountsDir}/'"$acct"`,
+    '[ -f "$file" ] || exit 44',
+    'mode=$(sed -n 1p "$file")',
+    'cdat=$(sed -n 2p "$file")',
+    'mdat=$(sed -n 3p "$file")',
+    'val=$(sed -n 4p "$file")',
+    'case "$mode" in',
+    '  missing) exit 44 ;;',
+    '  error) exit 1 ;;',
+    'esac',
+    'if [ "$secret" -eq 1 ]; then',
+    '  case "$mode" in',
+    '    unreadable) exit 1 ;;',
+    '    secret-missing) exit 44 ;;',
+    '  esac',
+    '  printf "%s\\n" "$val"',
+    '  exit 0',
+    'fi',
+    'echo "    \\"acct\\"<blob>=\\"${acct}\\""',
+    '[ -n "$cdat" ] && echo "    \\"cdat\\"<timedate>=0x00  \\"${cdat}\\\\000\\""',
+    'echo "    \\"mdat\\"<timedate>=0x00  \\"${mdat}\\\\000\\""',
+  ].join('\n') + '\n')
+  chmodSync(program, 0o755)
+
+  const keyring = (email, refresh, access) =>
+    'go-keyring-base64:' + Buffer.from(oauthJson(email, refresh, access)).toString('base64')
+  const setAcct = (acct, mode, cdat = '', mdat = '', val = '') => {
+    const file = join(accountsDir, acct)
+    if (!mode) {
+      rmSync(file, { force: true })
+      return
+    }
+    writeFileSync(file, `${mode}\n${cdat}\n${mdat}\n${val}\n`)
+  }
+  const markerPath = join(home, '.gemini', 'antigravity-unified-session')
+  const setMarker = (present) => {
+    if (present) writeFileSync(markerPath, '')
+    else rmSync(markerPath, { force: true })
+  }
+  const clearCalls = () => rmSync(callsFile, { force: true })
+  const readCalls = () => (existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean) : [])
+
+  const unifiedToken = keyring('unified@example.com', 'rt-unified', 'at-u1')
+  const legacyToken = keyring('legacy@example.com', 'rt-legacy', 'at-l1')
+  // Matches server/internal/node/agentexec/agy/account_test.go for identical Go/TS identities.
+  const wantUnified = 'account:0874dfa7001863c8:c9ea13ed7e57649b'
+  const wantLegacy = 'account:2aa1d6a92ecb8130:0e451d3f4a2269b2'
+
+  const makeReader = () =>
+    credentialStampReader({ agyDir, keychain: true, platform: 'darwin', security: { program }, env: { HOME: home } })
+
+  // 1. Unified-only with marker: probes antigravity-unified directly.
+  setMarker(true)
+  setAcct('antigravity-unified', 'ok', '20261224010000Z', '20261224010000Z', unifiedToken)
+  setAcct('antigravity', '')
+  clearCalls()
+  assert.equal(await makeReader()(), wantUnified)
+  assert.deepEqual(readCalls(), [
+    'find-generic-password -s gemini -a antigravity-unified',
+    'find-generic-password -s gemini -a antigravity-unified -w',
+  ])
+  assert.equal(await keychainStamp({ program, unifiedSessionPath: markerPath }), 'keychain:20261224010000Z:20261224010000Z')
+
+  // 2. Unified-only without marker: probes legacy (44), then falls back to antigravity-unified.
+  setMarker(false)
+  clearCalls()
+  assert.equal(await makeReader()(), wantUnified)
+  assert.deepEqual(readCalls(), [
+    'find-generic-password -s gemini -a antigravity',
+    'find-generic-password -s gemini -a antigravity-unified',
+    'find-generic-password -s gemini -a antigravity-unified -w',
+  ])
+  assert.equal(await keychainStamp({ program, unifiedSessionPath: markerPath }), 'keychain:20261224010000Z:20261224010000Z')
+
+  // 3. Legacy-only without marker: probes antigravity directly.
+  setAcct('antigravity-unified', '')
+  setAcct('antigravity', 'ok', '20261224010000Z', '20261224010000Z', legacyToken)
+  clearCalls()
+  assert.equal(await makeReader()(), wantLegacy)
+  assert.deepEqual(readCalls(), [
+    'find-generic-password -s gemini -a antigravity',
+    'find-generic-password -s gemini -a antigravity -w',
+  ])
+
+  // 4. Legacy-only with marker: probes unified (44), then falls back to antigravity.
+  setMarker(true)
+  clearCalls()
+  assert.equal(await makeReader()(), wantLegacy)
+  assert.deepEqual(readCalls(), [
+    'find-generic-password -s gemini -a antigravity-unified',
+    'find-generic-password -s gemini -a antigravity',
+    'find-generic-password -s gemini -a antigravity -w',
+  ])
+
+  // 5. Both items coexist with identical cdat/mdat: marker selects unified; removing marker switches immediately to legacy.
+  const sharedReader = makeReader()
+  setAcct('antigravity-unified', 'ok', '20261224020000Z', '20261224020000Z', unifiedToken)
+  setAcct('antigravity', 'ok', '20261224020000Z', '20261224020000Z', legacyToken)
+  setMarker(true)
+  assert.equal(await sharedReader(), wantUnified)
+  setMarker(false)
+  assert.equal(await sharedReader(), wantLegacy)
+
+  // 6. Both missing (exit 44 on both): returns none / keychain:none regardless of marker.
+  setAcct('antigravity-unified', '')
+  setAcct('antigravity', '')
+  for (const marker of [false, true]) {
+    setMarker(marker)
+    clearCalls()
+    assert.equal(await sharedReader(), 'none')
+    assert.equal(readCalls().length, 2)
+    assert.equal(await keychainStamp({ program, unifiedSessionPath: markerPath }), 'keychain:none')
+  }
+
+  // 7. Non-44 error on first candidate or fallback candidate returns null, never none.
+  setMarker(true)
+  setAcct('antigravity-unified', 'error')
+  setAcct('antigravity', '')
+  assert.equal(await sharedReader(), null)
+  assert.equal(await keychainStamp({ program, unifiedSessionPath: markerPath }), null)
+  setAcct('antigravity-unified', 'missing')
+  setAcct('antigravity', 'error')
+  assert.equal(await sharedReader(), null)
+  assert.equal(await keychainStamp({ program, unifiedSessionPath: markerPath }), null)
+
+  // 8. Secret disappears (44) between dates and -w while alternate still exists: returns null, never none.
+  setAcct('antigravity-unified', 'secret-missing', '20261224040000Z', '20261224040000Z')
+  setAcct('antigravity', 'ok', '20261224010000Z', '20261224010000Z', legacyToken)
+  assert.equal(await sharedReader(), null)
+
+  // 9. Secret disappears (44) and alternate is also missing (44): returns none.
+  setAcct('antigravity', 'missing')
+  assert.equal(await sharedReader(), 'none')
 })

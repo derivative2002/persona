@@ -2,7 +2,7 @@ import Foundation
 
 // What the voice bar says (docs/assistant/voice.md 6.2): the first line's state beside the orb, and the second line about the
 // bound conversation, with the buttons that go with it. Pure: the bar only draws them, the tests hold them to the cases
-// (docs/assistant/voice.md 6.10「VoiceBarLine 的各种相位」).
+// (docs/assistant/voice.md 6.10 "Captions/state").
 
 /// The voice bar's second line: what the bound conversation does, what needs the user, or why the last instruction did
 /// not go, and what can be done about it. Every button is a single line; the bar puts the ones that do not fit in ⋯.
@@ -31,7 +31,7 @@ nonisolated struct VoiceBarLine: Equatable, Sendable {
         /// A system call to Persona on hold (#9290): nothing said goes and nothing plays until it is off hold.
         case held
 
-        /// Worth saying to VoiceOver as it comes (docs/assistant/voice.md 6.6「无障碍」): it asks for the user, or the voice stops.
+        /// Worth saying to VoiceOver as it comes (docs/assistant/voice.md 6.6「Accessibility」): it asks for the user, or the voice stops.
         var announced: Bool {
             switch self {
             case .needsTap, .asking, .notSent, .offline, .paused, .held: true
@@ -99,9 +99,10 @@ nonisolated struct VoiceBarLine: Equatable, Sendable {
     static func make(phase: VoicePhase, link: VoiceLink, runs: [VoiceRun], session: Session?, cards: [Interaction],
                      muted: Bool, held: Bool = false, asking: String? = nil, notice: VoiceFailure? = nil, label: String,
                      dismissed: Set<String> = [], resendable: Set<String> = []) -> VoiceBarLine {
-        // A card its task's supervisor holds (`Interaction.supervisorHeld`) is the supervisor's, not the user's:
-        // neither asking, needing a tap, nor taking refused speech back as plan feedback.
-        let cards = cards.filter(\.answerableHere)
+        // A card its task's supervisor holds (`Interaction.supervisorHeld`), or one only another app or the computer
+        // takes the answer to (`terminal_only`, #41220), is not answerable here: neither asking, needing a tap, nor
+        // taking refused speech back as plan feedback.
+        let cards = cards.filter { $0.answerableHere && $0.codexSourceBlock == nil }
         let live = runs.filter { !dismissed.contains($0.id) && $0.state != .folded }
         // What did not go, while it is the latest word on it: a later instruction that went takes its place.
         if let last = live.last, [.refused, .failed, .unknown].contains(last.state) {

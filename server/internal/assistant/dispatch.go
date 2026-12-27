@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -66,7 +67,6 @@ type dispatchTask struct {
 
 // dispatchBook is the dispatched tasks, read from the settings on first use and saved on every change.
 type dispatchBook struct {
-	admit  sync.Mutex
 	mu     sync.Mutex
 	loaded bool
 	tasks  []dispatchTask
@@ -162,29 +162,38 @@ func (s *Service) dispatchTool(ctx context.Context, machine, session, name strin
 
 // dispatchStart starts a new agent on another computer for agent machine/session and records it as that agent's.
 func (s *Service) dispatchStart(ctx context.Context, machine, session string, args json.RawMessage, now time.Time) (result string, resultErr error) {
-	var a struct {
-		Machine    string `json:"machine"`
-		Cwd        string `json:"cwd"`
-		Prompt     string `json:"prompt"`
-		Launcher   string `json:"launcher"`
-		Runtime    string `json:"runtime"`
-		Channel    string `json:"channel"`
-		Model      string `json:"model"`
-		Effort     string `json:"effort"`
-		Speed      string `json:"speed"`
-		Capability string `json:"capability"`
-		Tier       string `json:"tier"`
-		MessageID  string `json:"message_id"`
-		Worktree   struct {
-			Branch string `json:"branch"`
-		} `json:"worktree"`
-	}
+	var a assistantwire.DispatchStartArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	a.Machine, a.Cwd, a.Prompt = strings.TrimSpace(a.Machine), strings.TrimSpace(a.Cwd), strings.TrimSpace(a.Prompt)
+	a.Normalize()
 	if a.Machine == "" || a.Cwd == "" || a.Prompt == "" {
 		return "", errors.New("machine, cwd and prompt are required; nothing was started")
+	}
+	if strings.EqualFold(a.Machine, "auto") {
+		from, ok := s.machineByName(ctx, machine)
+		if !ok {
+			return "", errors.New("the calling computer is unknown; nothing was started")
+		}
+		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
+		task.Model, task.Effort, task.Runtime, task.Channel, task.Speed, task.Capability = a.Model, a.Effort, a.Runtime, a.Channel, a.Speed, a.Capability
+		task.PlacementConstraints = a.PlacementConstraints
+		if err := s.normalizePlacementConstraints(ctx, &task); err != nil {
+			return "", fmt.Errorf("placement_constraints: %v; nothing was started", err)
+		}
+		workload := []string(nil)
+		if task.PlacementConstraints != nil {
+			workload = []string{task.PlacementConstraints.Workload}
+		}
+		suitable := func(alt Device) bool {
+			return s.admissionRerouteCompatible(ctx, task, from, alt, s.models().StartLauncher(ctx, a.Launcher))
+		}
+		alt, ok := s.recommendMachine(placementrank.WithManifestConstraints(ctx, task.PlacementConstraints), machine, suitable, workload...)
+		if !ok {
+			return "", errors.New("no available computer can take this task with its directory and launcher; nothing was started")
+		}
+		a.Machine = alt.ID
+		a.Cwd = proto.ExpandHome(s.rerouteCwd(ctx, task, from, alt), alt.Home)
 	}
 	am, ok := s.machineByName(ctx, a.Machine)
 	if !ok {
@@ -199,20 +208,22 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
 	source := a2aRef{machine, session}
 	launch := a2aLaunch{
-		CWD: a.Cwd, Launcher: strings.TrimSpace(a.Launcher), Runtime: strings.TrimSpace(a.Runtime),
-		Channel: strings.TrimSpace(a.Channel), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
-		Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability),
-		Tier: strings.TrimSpace(a.Tier), Branch: strings.TrimSpace(a.Worktree.Branch), Title: clip(oneLine(a.Prompt), 100),
+		CWD: a.Cwd, Launcher: a.Launcher, Runtime: a.Runtime,
+		Channel: a.Channel, Model: a.Model, Effort: a.Effort,
+		Speed: a.Speed, Capability: a.Capability,
+		Tier: a.Tier, Branch: a.Worktree.Branch, Title: clip(oneLine(a.Prompt), 100),
 	}
 	callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, session)
 	launch.CallerCeiling, launch.CallerCeilingSource = callerCeiling, callerCeilingSource
 	var resolved assistantwire.ResolvedLaunchWire
+	var fit models.StartAgent
 	var refused error
-	if !s.dispatchRetry(sctx, source, a.MessageID) {
+	if !s.dispatchRetry(sctx, source, string(a.MessageID)) {
 		var rerr error
 		resolved, _, rerr = s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
 			Draft:   assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability},
 			DraftFn: launchadapt.DraftFromDispatchStart, EntryPoint: "dispatch_start", Target: &am, RequireCompatibleEffort: true,
+			OutAgent:               &fit,
 			Caller:                 assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, ParentMachine: machine, ParentSession: session, Outbound: "allowed"},
 			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
 		})
@@ -227,12 +238,12 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 			launch.Resolved = &resolved
 		}
 	}
-	tracker, existing, err := s.admitDispatchA2A(sctx, source, s.canonical(am.ID), a.MessageID, a.Prompt, launch, now, refused, dispatchlimit.SurfaceDispatch)
+	tracker, existing, err := s.admitDispatchA2A(sctx, source, s.canonical(am.ID), string(a.MessageID), a.Prompt, launch, now, refused, dispatchlimit.SurfaceDispatch)
 	if err != nil {
 		return "", err
 	}
 	if existing {
-		return dispatchA2AResult(tracker.task, fmt.Sprintf("Task %s on %s: %s.", tracker.task.TargetSession, am.Name, dispatchA2AStatus(tracker.task))), nil
+		return dispatchA2AResult(tracker.Task, fmt.Sprintf("Task %s on %s: %s.", tracker.Task.TargetSession, am.Name, dispatchA2AStatus(tracker.Task))), nil
 	}
 	var started proto.Session
 	attempted := false
@@ -255,18 +266,18 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		from.From = agentLabel(c)
 	}
 	title := localTabName(a.Prompt)
-	params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title,
+	params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title, "title_placeholder": true,
 		"prompt": s.withCloseoutBrief(sctx, am.ID, prompts.RenderDispatchTask(from), false)}
 	if resolved.Runtime == "" && launch.Resolved != nil {
 		resolved = *launch.Resolved
 	}
-	s.models().ApplyResolvedToParams(sctx, resolved, params)
+	s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 	if resolved.Capability != "readonly" && resolved.Sources.Capability != "explicit" && dispatchcap.Covers(callerCeiling, "full") {
 		delete(params, "permission_mode")
 		dispatchAllowAll(sctx, s, am, cmp.Or(resolved.LegacyLauncher, a.Launcher), params)
 	}
 	if tracker != nil {
-		task := tracker.task
+		task := tracker.Task
 		first := task.Events[0]
 		first.Text = params["prompt"].(string)
 		params["prompt"] = a2aPrompt(task, &first, source, string(s.lang(sctx)), s.a2aLaunchExecutable(sctx, am, params))
@@ -274,6 +285,11 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		params["client_msg_id"] = a2aDeliveryID(task.ID, 1)
 		params["message_source"] = a2aMessageSource(source)
 	}
+	ct := s.autonomyEngine().PropagateTaint(ctx, s.canonical(machine), session, nil, a.Prompt, nil, "", true, now)
+	if tracker != nil && tracker.Task.ContentTaint.Active() {
+		ct = tracker.Task.ContentTaint
+	}
+	s.autonomyEngine().PutContentTaint(params, ct)
 	note := ""
 	if branch := launch.Branch; branch != "" {
 		wt, err := s.newWorktree(sctx, am.ID, a.Cwd, branch)
@@ -294,13 +310,13 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	s.setPlanThen(ctx, am.ID, params, resolved.Capability)
 	decision := newPlacement(am.ID, "report")
 	if tracker != nil {
-		decision.TaskID = tracker.task.ID
+		decision.TaskID = tracker.Task.ID
 	}
 	sctx = context.WithValue(sctx, placementBindKey{}, decision)
 	attempted = true
 	custody := launchCustodyMeta{ParentMachine: machine, ParentSession: session, Origin: proto.SubagentOriginDispatch}
 	if tracker != nil {
-		custody.A2ATaskID = tracker.task.ID
+		custody.A2ATaskID = tracker.Task.ID
 	}
 	started, startErr = s.startResolved(sctx, resolved, params, custody)
 	if startErr != nil {
@@ -309,7 +325,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 			return "", fmt.Errorf("%s is offline; nothing was started", am.Name)
 		case startResultUnknown(startErr) || sendUnknown(startErr):
 			if tracker != nil {
-				return "", fmt.Errorf("%s has not confirmed the start of A2A task %s. Check that task before starting another Agent", am.Name, tracker.task.ID)
+				return "", fmt.Errorf("%s has not confirmed the start of A2A task %s. Check that task before starting another Agent", am.Name, tracker.Task.ID)
 			}
 			return "", fmt.Errorf("%s did not answer the start in time: an agent may or may not have started there, and it is "+
 				"not recorded as yours. Tell the user instead of starting it again", am.Name)
@@ -317,6 +333,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		return "", fmt.Errorf("the start on %s failed: %w", am.Name, startErr)
 	}
 	started.Cwd = cmp.Or(started.Cwd, a.Cwd)
+	s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), started.SessionID, ct, now)
 	s.finishDispatchA2A(sctx, tracker, started, true, nil)
 	finished = true
 	title = s.nameStartedAgent(sctx, am.ID, started, title)
@@ -334,7 +351,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	}
 	if tracker != nil {
 		return fmt.Sprintf("Started on %s in %s: session %s.%s A2A task %s. Questions and results will be delivered to this session. Read details with dispatch_read or a2a_get.",
-			am.Name, a.Cwd, started.SessionID, note, tracker.task.ID), nil
+			am.Name, a.Cwd, started.SessionID, note, tracker.Task.ID), nil
 	}
 	return fmt.Sprintf("Started on %s in %s: session %s.%s It works on its own and the user can watch it in the apps. "+
 		"Read its state and final reply with dispatch_read (session_id %s, wait_seconds up to 50).",
@@ -482,7 +499,7 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 			online = append(online, m)
 		}
 	}
-	presets := s.presetsOn(ctx, online)
+	presets := s.models().PresetsOn(ctx, online)
 	for _, m := range targets {
 		state := "offline"
 		if m.Online || m.Reachable {
@@ -493,7 +510,7 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 			home = "home not reported"
 		}
 		fmt.Fprintf(&b, "- %s (id %s): %s, %s\n", m.Name, m.ID, state, home)
-		writePresets(&b, presets, m.ID)
+		models.WritePresets(&b, presets, m.ID)
 		n++
 	}
 	if n == 0 {
@@ -526,7 +543,7 @@ func (s *Service) superviseDispatched(ctx context.Context, am Device, c proto.Se
 	if chain, ok := s.custodyChain(ctx, callerMachine, callerSession); ok {
 		for _, l := range custodyadapt.Levels(chain) { // the nearest conversation, past the agents that started the caller
 			if l.Machine == "" && l.Session != "" {
-				if l.Session != main && (s.isLeader(ctx, l.Session) || s.liveSideSupervisor(ctx, l.Session)) {
+				if l.Session != main && (s.supervisionRoleOf(ctx, l.Session).IsLeader() || s.liveSideSupervisor(ctx, l.Session)) {
 					main = l.Session
 				}
 				break
@@ -561,7 +578,7 @@ func dispatchAllowAll(ctx context.Context, s *Service, am Device, launcher strin
 	}
 	probe := maps.Clone(params)
 	_, fit, err := s.models().FitLauncher(ctx, am, models.StartPick{Launcher: strings.TrimSpace(launcher)}, probe)
-	if err != nil || probe["launcher"] != params["launcher"] || !models.StartTakesModes(fit.Agent) || !fit.AllowAll() {
+	if err != nil || probe["launcher"] != params["launcher"] || !fit.AllowAll() || fit.StartMode(proto.ModeBypass) == "" {
 		return
 	}
 	params["permission_mode"] = "bypassPermissions"

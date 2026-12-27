@@ -51,7 +51,7 @@ func pinRequest(t *testing.T, r *overrideRig, sid string, body any) (int, proto.
 
 func switchSkipped(result assistantwire.ModelSwitchAllResult, id string, code assistantwire.ModelSwitchSkipCode) bool {
 	for _, s := range result.Skipped {
-		if s.Kind == assistantwire.ModelSwitchTargetKindConversation && s.ID == id && s.Code == code && s.Reason != "" {
+		if s.Kind == assistantwire.ModelSwitchTargetKindConversation && string(s.ID) == id && s.Code == code && s.Reason != "" {
 			return true
 		}
 	}
@@ -119,6 +119,25 @@ func TestConversationPinPostgres(t *testing.T) {
 	if len(preview.Conversations) != 1 || preview.Conversations[0].SessionID != "session-free" ||
 		!switchSkipped(preview, "session-pinned", assistantwire.ModelSwitchSkipCodePinnedConversation) {
 		t.Fatalf("pinned preview = %+v", preview)
+	}
+	// Picked again through another id of the same computer, it is still the pinned one; on another computer it is not.
+	moved := picks["session-pinned"]
+	moved.MachineID = "former-server"
+	if err := r.c.SetModelPick(t.Context(), "session-pinned", &moved); err != nil {
+		t.Fatal(err)
+	}
+	for _, former := range []string{"", "former-server"} {
+		r.h.formerID = former
+		preview = r.switchResult(r.switchAll(assistantwire.ModelSwitchAllRequest{Provider: "launcher.claude", Model: "claude-new",
+			FollowDefaults: true, DryRun: true, ExpectedRevision: r.catalog().OverridesRevision}))
+		if switchSkipped(preview, "session-pinned", assistantwire.ModelSwitchSkipCodePinnedConversation) != (former != "") {
+			t.Fatalf("pick on former-server, which is server's former id: %v; preview = %+v", former != "", preview)
+		}
+	}
+	r.h.formerID = ""
+	kept := picks["session-pinned"]
+	if err := r.c.SetModelPick(t.Context(), "session-pinned", &kept); err != nil {
+		t.Fatal(err)
 	}
 
 	before := r.catalog().OverridesRevision

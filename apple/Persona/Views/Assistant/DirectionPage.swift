@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import class TaskWorkspace.DirectionOKRStore
+#endif
 
 // The page of everything under one direction, first version (#11516, docs/design/DESIGN_SYSTEM.md 3.4 "A direction's
 // page"): its name, In Progress (the held tree's to-dos and their Agents, drawn as the sidebar draws them, live) and
@@ -240,6 +243,9 @@ struct DirectionPage: View {
     @State private var shownTodo: TodoDetailRoute?
     @State private var openTasks: Set<String> = []
     @State private var openAgents: Set<String> = []
+    #if os(iOS)
+    @State private var okrStore = DirectionOKRStore()
+    #endif
 
     init(id: String) {
         self.id = id
@@ -278,6 +284,9 @@ struct DirectionPage: View {
                                 .accessibilityIdentifier("direction-page-ended")
                         }
                     }
+                    #if os(iOS)
+                    DirectionOKRPageSection(store: okrStore)
+                    #endif
                     if !tasks.isEmpty {
                         Section {
                             ForEach(tasks) { task in
@@ -311,6 +320,9 @@ struct DirectionPage: View {
                 }
                 .themedPage()
                 .accessibilityIdentifier("direction-page")
+                #if os(iOS)
+                .modifier(DirectionOKRPageHost(directionID: id, store: okrStore))
+                #endif
             }
         }
         .pageTitle(DirectionPageTitle.of(id, read: page.read, in: model))
@@ -593,9 +605,9 @@ struct DirectionPageMenuItem: View {
     }
 }
 
-/// The Unpin confirmation's words (#6214's), and while the hub files sessions one more sentence of its own: what was
-/// added to the direction stays, and comes back if the same chat is pinned again (#11516,
-/// docs/assistant/unified-entry.md "The direction tree"). #11394's sentence about its open tasks is left as it is.
+/// The End Direction confirmation's words (#6214, #31269): expresses ending a direction (whether returning to Recent
+/// or converting to an ordinary pin). While the hub files sessions, adds one sentence saying what was filed under the
+/// direction stays.
 enum UnpinWords {
     @MainActor static func message(_ base: String, model: AppModel) -> String {
         guard DirectionFilings.shared.shows(model) else { return base }

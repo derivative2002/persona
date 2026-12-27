@@ -168,28 +168,27 @@ func TestNegativeTokenCacheBound(t *testing.T) {
 }
 
 func TestSecurityLogsAreMaskedAndLimited(t *testing.T) {
-	h := newTestHub(t)
-	var logs bytes.Buffer
-	h.logger = log.New(&logs, "", 0)
-	mux := h.routes()
-	for i := 0; i < 4; i++ {
-		requireCode(t, securityRequest(mux, "GET", "/api/v1/ws?token=secret", "jd_secret", "", "[2001:db8:3::abcd]:1", true), 401, "")
+	check := func(store Store, status int, code string, failures int) {
+		t.Helper()
+		var logs bytes.Buffer
+		h := newTestHub(t)
+		h.store, h.logger = store, log.New(&logs, "", 0)
+		mux := h.routes()
+		for range 4 {
+			requireCode(t, securityRequest(mux, "GET", "/api/v1/ws?token=secret", "jd_secret", "", "[2001:db8:3::abcd]:1", true), status, code)
+		}
+		// HTTP failures must not be logged a second time by logRequests.
+		requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", "jd_secret", "", "198.51.100.1:1", true), status, code)
+		requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", "bad", "", "198.51.100.1:1", true), 401, "")
+		got, want := logs.String(), fmt.Sprintf("source=2001:db8:3::/64 path=/api/v1/ws status=%d code=%s failures=%d ", status, code, failures)
+		if strings.Count(got, "\n") != 1 || strings.Count(got, "auth source=") != 1 || !strings.Contains(got, want) || strings.Contains(got, "secret") || strings.Contains(got, "abcd") {
+			t.Fatal(got)
+		}
 	}
-	if strings.Count(logs.String(), "auth source=") != 1 || !strings.Contains(logs.String(), "source=2001:db8:3::/64 path=/api/v1/ws") {
-		t.Fatal(logs.String())
-	}
-	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "abcd") {
-		t.Fatal("credential or host leaked")
-	}
-	// HTTP failures must not be logged a second time by logRequests.
-	requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", "bad", "", "198.51.100.1:1", true), 401, "")
-	if strings.Count(logs.String(), "\n") != 1 {
-		t.Fatal(logs.String())
-	}
-	r := httptest.NewRequest("GET", "/", nil)
-	r.RemoteAddr = "192.0.2.123:1"
-	if maskedSource(r) != "192.0.2.0/24" {
-		t.Fatal(maskedSource(r))
+	check(&tokenStore{rows: map[string]db.DeviceToken{}, rev: map[string]bool{}}, 401, "", 1)
+	check(nil, 503, codeTokenStoreUnavailable, 0)
+	if got := maskedSource(&http.Request{RemoteAddr: "192.0.2.123:1"}); got != "192.0.2.0/24" {
+		t.Fatal(got)
 	}
 }
 
@@ -222,5 +221,86 @@ func TestAuthLimiterFullTableMakesRoom(t *testing.T) {
 	}
 	if l.retry("2001:db8:b::/64", now, cfg) == 0 {
 		t.Fatal("blocked source evicted while an unblocked one existed")
+	}
+}
+
+func TestVouchedTokensRefreshAtCapAndExpiredNotStored(t *testing.T) {
+	var v vouchedTokens
+	base := time.Unix(1700000000, 0)
+	for i := 0; i < vouchedLimit; i++ {
+		v.add(fmt.Sprintf("tok-%d", i), base, base.Add(time.Hour))
+	}
+	if len(v.until) != vouchedLimit {
+		t.Fatalf("seeded vouched len = %d, want %d", len(v.until), vouchedLimit)
+	}
+	// Refreshing an existing token at capacity must not evict another live entry.
+	v.add("tok-0", base.Add(time.Second), base.Add(2*time.Hour))
+	if len(v.until) != vouchedLimit {
+		t.Fatalf("len after refresh at cap = %d, want %d", len(v.until), vouchedLimit)
+	}
+	for i := 0; i < vouchedLimit; i++ {
+		if !v.has(fmt.Sprintf("tok-%d", i), base.Add(time.Second)) {
+			t.Fatalf("live token tok-%d was spuriously evicted on existing-token refresh", i)
+		}
+	}
+
+	// Adding an already-expired token must not evict a live token or be stored,
+	// and must drop any previously vouched entry for that credential.
+	v.add("tok-expired", base.Add(2*time.Second), base.Add(time.Second))
+	if _, ok := v.until[hashToken("tok-expired")]; ok {
+		t.Fatal("already-expired token was stored in vouchedTokens")
+	}
+	if len(v.until) != vouchedLimit {
+		t.Fatalf("already-expired token evicted a live entry: len = %d, want %d", len(v.until), vouchedLimit)
+	}
+	v.add("tok-0", base.Add(2*time.Second), base.Add(time.Second))
+	if v.has("tok-0", base.Add(2*time.Second)) {
+		t.Fatal("re-adding tok-0 with past expiry left it vouched")
+	}
+}
+
+func TestAuthLimiterBackwardClockAndReducedCap(t *testing.T) {
+	cfg := SecurityConfig{AuthFailures: 2, AuthWindowSeconds: 10, AuthBlockSeconds: 20, AuthMaxSources: 4}
+	var l authLimiter
+	base := time.Unix(1700000000, 0)
+
+	// Block "a" for 20s starting at base, then step wall clock backward by 1 hour.
+	l.fail("a", base, cfg)
+	l.fail("a", base, cfg)
+	steppedBack := base.Add(-time.Hour)
+	if retry := l.retry("a", steppedBack, cfg); retry > 20*time.Second {
+		t.Fatalf("retry after 1h backward clock step = %v, want <= 20s", retry)
+	}
+	// After 20s from steppedBack, the clamped lockout must expire cleanly.
+	if retry := l.retry("a", steppedBack.Add(20*time.Second), cfg); retry != 0 {
+		t.Fatalf("block did not expire 20s after backward clock step: retry = %v", retry)
+	}
+
+	// An unblocked failure window must also stay bounded by window() after a backward clock step.
+	l.fail("b", base, cfg)
+	l.fail("b", steppedBack, cfg) // should clamp window to <=10s, triggering block if 2nd fail
+	// Reset and verify window expiration after 10s from steppedBack for single failure.
+	var l2 authLimiter
+	l2.fail("w", base, cfg)
+	// Next sweep was scheduled at base+1m; stepping back 1h must not stall sweep or stretch window.
+	l2.fail("stale", base, cfg)
+	l2.buckets["stale"] = authBucket{failures: 1, until: steppedBack.Add(-time.Second)}
+	if retry := l2.retry("other", steppedBack, cfg); retry != 0 {
+		t.Fatalf("unexpected retry: %v", retry)
+	}
+	if _, ok := l2.buckets["stale"]; ok {
+		t.Fatal("sweep stalled after backward clock step and left expired bucket")
+	}
+
+	// Lowering MaxSources below current bucket count must enforce the new cap on Fail.
+	var l3 authLimiter
+	for i := 0; i < 4; i++ {
+		l3.fail(fmt.Sprintf("k-%d", i), base, cfg)
+	}
+	small := cfg
+	small.AuthMaxSources = 2
+	l3.fail("k-new", base, small)
+	if len(l3.buckets) > 2 {
+		t.Fatalf("buckets after lowering AuthMaxSources = %d, want <= 2", len(l3.buckets))
 	}
 }

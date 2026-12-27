@@ -20,7 +20,14 @@ import (
 )
 
 // ownerWords is the queue of the owner's words (ownerwords) with this service as its host; it holds no state.
-func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(s) }
+func (s *Service) ownerWords() ownerwords.Words {
+	return ownerwords.New(s, ownerwords.WithNodeCaller(s))
+}
+
+// ownerWordsProgress is the owner's-words progress card's port (ownerwords/progress), whose form a view action may be.
+func (s *Service) ownerWordsProgress() modapi.OwnerWordsProgressPort {
+	return s.moduleRuntime.Current().Kernel().OwnerWordsProgress()
+}
 
 // noteOwnerAgentInput records an owner message that AgentInput says to keep, and queues its words and known session
 // metadata in a counted background write outside health-space sessions.
@@ -73,8 +80,8 @@ func (h ownerWordsHost) TellLeader(ctx context.Context, direction, key, detail s
 }
 
 // CreateTask is task_create's create path, with the triage's id for the task.
-func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, project string) error {
-	row := h.s.newTaskTodoRow(ctx, id, title, notes, "", "", project, "", "", "")
+func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, project, origin, directionID string) error {
+	row := h.s.newTaskTodoRow(ctx, id, title, notes, origin, "", project, "", "", directionID)
 	row.ItemType, row.OwnerRequested = db.ItemTypeTask, true
 	_, err := h.s.insertTodo(ctx, row)
 	return err
@@ -90,6 +97,14 @@ func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Tim
 		}
 	}
 	return out
+}
+
+// searchOwnerLines hands the owner's words among freshly indexed rows to the owner-words queue under the same deletion
+// fence the index holds.
+func (s *Service) searchOwnerLines(ctx context.Context, c proto.Session, rows []db.SearchItemRow, items []proto.Item) {
+	s.ownerWords().ConversationLines(ctx, c,
+		func() string { return conversationName(c, s.settings(ctx).Main) },
+		rows, items, time.Now().Add(-workKeep))
 }
 
 func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.Session {
@@ -171,16 +186,16 @@ func (h ownerWordsHost) DrawCard(ctx context.Context, machine, conversation, id 
 	return err
 }
 
-// TaskViews are ids' to-do views as a list read works them out, with the to-dos they read (ownerwords/progress, #23246).
-func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, error) {
+// TaskViews are ids' to-do views and the main chat tray's In progress entry (ownerwords/progress, #23246, #23240).
+func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, *assistantwire.ConversationTrayEntry, error) {
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	h.s.todos.mu.RLock()
 	around := h.s.todosAroundLocked(ids)
 	h.s.todos.mu.RUnlock()
 	p, err := h.s.todoViewsOf(ctx, around, h.s.todoViewNow())
-	return p.byID(), err
+	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {

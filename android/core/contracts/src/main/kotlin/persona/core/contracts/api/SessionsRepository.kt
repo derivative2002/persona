@@ -50,6 +50,8 @@ interface SessionsRepository {
     /** Capabilities of the hub owning this machine; merged lists must not borrow the selected hub's. */
     fun supportsFeature(machineId: String, feature: String): Boolean = false
     suspend fun refresh()
+    /** Ask for changes since the current session window, without resetting its filter or scroll position. */
+    fun requestSessionChanges() {}
     /** Refresh only the hub that owns this machine; merged repositories must not let another hub's success hide its failure. */
     suspend fun refreshMachine(machineId: String) = refresh()
     suspend fun setListFilter(filter: SessionListFilter) {}
@@ -59,6 +61,13 @@ interface SessionsRepository {
     suspend fun loadPrevious() {}
     /** Aggregate metadata for a visible group; never downloads its session rows. */
     suspend fun listCounts(filter: SessionListFilter): SessionListCounts = throw SessionListsUnsupported()
+
+    /** Ranked Agent search across hubs advertising [SESSIONS_SEARCH_FEATURE]; null when unsupported. */
+    suspend fun searchAgentSessions(
+        query: String,
+        limit: Int = 50,
+        includeArchived: Boolean = false,
+    ): AgentSearchResult? = null
 
     /**
      * A session the hub just created (an async start answers with it while the agent is still starting): listed at

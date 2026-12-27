@@ -4,340 +4,150 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"reflect"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agents"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/collab"
+	"github.com/nwverse/persona/server/internal/collabport"
 	"github.com/nwverse/persona/server/internal/collabwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The transports that reach a group's members (collab.Executor): a Persona conversation through the assistant's
-// conversation_send / conversation_read tools, a coding Agent through A2A (a2a_send, a2a_get, a2a_cancel), and a
-// personal Agent from an agent source through the Agents service. A personal Agent that has not negotiated structured
-// replies and non-impersonating sends never reaches its transport: the engine leaves a relay draft that the owner
-// forwards by hand (postCollabRelay).
-
-const defaultCollabPollInterval = time.Second
-
-func (h *Manager) newCollabTransport() collab.TurnTransport {
-	poll := h.collab.pollInterval
-	if poll <= 0 {
-		poll = defaultCollabPollInterval
-	}
-	return collab.NewEndpointMux(
-		&collabConversationTransport{h: h, poll: poll},
-		&collabA2ATransport{h: h, poll: poll, tasks: map[collabwire.GroupTurnID]string{},
-			sending: map[collabwire.GroupTurnID]bool{}, cancelPending: map[collabwire.GroupTurnID]bool{}},
-		&collabEnsembleTransport{h: h, poll: poll},
-	)
+type collabTransport struct {
+	h   *Manager
+	eng collabport.Engine
 }
 
-// collabToolCall runs one of the assistant's tools as the group's orchestrator.
-func (h *Manager) collabToolCall(ctx context.Context, name string, args any) (string, error) {
-	raw, err := json.Marshal(args)
-	if err != nil {
-		return "", err
-	}
-	var res proto.ToolResult
-	if err := h.callAssistant(ctx, assistantwire.MethodTool, assistantwire.ToolCall{Name: name, Arguments: raw}, &res); err != nil {
-		return "", err
-	}
-	text := toolResultText(res)
-	if res.IsError {
-		if text == "" {
-			text = name + " failed"
-		}
-		return "", errors.New(text)
-	}
-	return text, nil
+func (h *Manager) newCollabTransport() collabport.TurnTransport {
+	return collabTransport{h: h, eng: h.collab.engine}
 }
 
-// toolResultText is a tool result's text blocks, joined.
-func toolResultText(res proto.ToolResult) string {
-	var parts []string
-	for _, c := range res.Content {
-		if t := strings.TrimSpace(c.Text); t != "" {
-			parts = append(parts, t)
-		}
+// checkTurn reads the current seat and permit, including after the owner has
+// answered and again when a busy recipient becomes available. A group never
+// acts with the authority of one of its members. A turn the owner stopped answers ErrOwnerTookOver.
+func (t collabTransport) checkTurn(ctx context.Context, req collabwire.TurnDispatchRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return strings.Join(parts, "\n")
-}
-
-// ---- Persona conversations ----
-
-type collabConversationTransport struct {
-	h    *Manager
-	poll time.Duration
-}
-
-func (t *collabConversationTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (collabwire.TurnDispatchOutput, error) {
-	id := strings.TrimSpace(string(req.Member.Binding.ConversationID))
-	if id == "" {
-		return collabwire.TurnDispatchOutput{}, errors.New("this member has no conversation")
-	}
-	if _, err := t.h.collabToolCall(ctx, "conversation_send", map[string]any{"id": id, "text": req.Prompt}); err != nil {
-		return collabwire.TurnDispatchOutput{}, err
-	}
-	// The answer is what the conversation says after the prompt, which names the turn; it is taken once it has
-	// stopped changing between two reads.
-	marker := string(req.Permit.TurnID)
-	var last string
-	tick := time.NewTicker(t.poll)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return collabwire.TurnDispatchOutput{}, ctx.Err()
-		case <-tick.C:
-		}
-		transcript, err := t.h.collabToolCall(ctx, "conversation_read", map[string]any{"id": id, "turns": 2})
-		if err != nil {
-			continue
-		}
-		reply := agentReplyAfter(transcript, marker)
-		if reply != "" && reply == last {
-			return collabwire.TurnDispatchOutput{Text: reply}, nil
-		}
-		last = reply
-	}
-}
-
-// agentReplyAfter is the Agent's text in a conversation_read transcript after the paragraph that contains marker.
-func agentReplyAfter(transcript, marker string) string {
-	paras := strings.Split(transcript, "\n\n")
-	start := -1
-	for i, p := range paras {
-		if strings.Contains(p, marker) {
-			start = i
-		}
-	}
-	if start < 0 {
-		return ""
-	}
-	var out []string
-	for _, p := range paras[start+1:] {
-		p = strings.TrimSpace(p)
-		head, body, ok := strings.Cut(p, ": ")
-		if !ok || !strings.HasPrefix(head, "Agent") {
-			continue
-		}
-		if body = strings.TrimSpace(body); body != "" {
-			out = append(out, body)
-		}
-	}
-	return strings.Join(out, "\n\n")
-}
-
-// ---- coding Agents over A2A ----
-
-type collabA2ATransport struct {
-	h    *Manager
-	poll time.Duration
-
-	mu            sync.Mutex
-	tasks         map[collabwire.GroupTurnID]string // turn → A2A task
-	sending       map[collabwire.GroupTurnID]bool   // a2a_send is in flight and has no task ID yet
-	cancelPending map[collabwire.GroupTurnID]bool   // cancel arrived before a2a_send returned the task ID
-}
-
-// a2aTaskView is what a2a_send and a2a_get answer, as far as a turn needs it.
-type a2aTaskView struct {
-	TaskID string `json:"task_id"`
-	State  string `json:"state"`
-	Events []struct {
-		Kind string `json:"kind"`
-		Text string `json:"text"`
-	} `json:"events"`
-}
-
-func (t *collabA2ATransport) DispatchTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (collabwire.TurnDispatchOutput, error) {
-	ref := req.Member.Binding.AgentRef
-	if ref == nil || strings.TrimSpace(string(ref.Machine)) == "" || strings.TrimSpace(string(ref.Session)) == "" {
-		return collabwire.TurnDispatchOutput{}, errors.New("this member has no Agent session")
+	if on, err := t.h.collabOn(ctx); err != nil || !on || t.h.collab.stopping.Load() {
+		return errCollabOff
 	}
 	p := req.Permit
-	t.mu.Lock()
-	if t.sending == nil {
-		t.sending = map[collabwire.GroupTurnID]bool{}
+	g, err := t.eng.GetGroup(ctx, p.GroupID)
+	if err != nil {
+		return collabport.ErrStaleTurnPermit
 	}
-	t.sending[p.TurnID] = true
-	t.mu.Unlock()
-	defer func() {
-		t.mu.Lock()
-		delete(t.sending, p.TurnID)
-		delete(t.tasks, p.TurnID)
-		delete(t.cancelPending, p.TurnID)
-		t.mu.Unlock()
-	}()
-	text, err := t.h.collabToolCall(ctx, "a2a_send", map[string]any{
-		"machine_id": string(ref.Machine),
-		"session_id": string(ref.Session),
-		// One message per turn and epoch: a retry of the same turn is the same message.
-		"message_id": fmt.Sprintf("collab-%s-%d-%s", p.RunID, p.Epoch, p.TurnID),
-		"context_id": fmt.Sprintf("collab-%s-%s", p.GroupID, p.RunID),
-		"text":       req.Prompt,
-	})
+	run, err := t.eng.GetRun(ctx, p.RunID)
+	if err != nil || run.GroupID != g.ID {
+		return collabport.ErrStaleTurnPermit
+	}
+	tookOver := run.StopReason == collabwire.RunStopReasonOwnerTakeover && p.Epoch < run.Epoch
+	if !tookOver && (g.ActiveRunID != p.RunID || g.Epoch != p.Epoch) {
+		return collabport.ErrStaleTurnPermit
+	}
+	members, err := t.eng.ListMembers(ctx, p.GroupID)
+	if err != nil {
+		return err
+	}
+	for _, m := range members {
+		if m.ParticipantID != p.SpeakerID || m.Role == collabwire.GroupMemberRoleObserver ||
+			m.Kind == collabwire.ParticipantKindHuman || !reflect.DeepEqual(m, req.Member) {
+			continue
+		}
+		if tookOver {
+			return collabwire.ErrOwnerTookOver
+		}
+		if run.Epoch != p.Epoch || run.Status != collabwire.GroupRunStatusRunning ||
+			run.ActiveTurn == nil || !collabwire.PermitMatches(*run.ActiveTurn, p) {
+			break
+		}
+		if expires := run.ActiveTurn.ExpiresAt; !expires.IsZero() && !time.Now().Before(expires) {
+			return context.DeadlineExceeded
+		}
+		return ctx.Err()
+	}
+	return collabport.ErrStaleTurnPermit
+}
+
+// DispatchTurn asks the owner and, once approved, sends: nothing leaves without the approval.
+func (t collabTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (collabwire.TurnDispatchOutput, error) {
+	dispatch, err := t.ApproveTurn(ctx, req)
 	if err != nil {
 		return collabwire.TurnDispatchOutput{}, err
 	}
-	var task a2aTaskView
-	if json.Unmarshal([]byte(text), &task) != nil || task.TaskID == "" {
-		return collabwire.TurnDispatchOutput{}, fmt.Errorf("a2a_send answered something unexpected")
+	return dispatch(ctx)
+}
+
+// ApproveTurn waits for the owner's answer to this one send. The executor calls it on its own, so the owner's time
+// does not count against the turn (collab.TurnApprover); what it returns sends req and nothing else.
+func (t collabTransport) ApproveTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (func(context.Context) (collabwire.TurnDispatchOutput, error), error) {
+	if err := t.checkTurn(ctx, req); err != nil {
+		return nil, err
 	}
-	t.mu.Lock()
-	t.tasks[p.TurnID] = task.TaskID
-	cancelPending := t.cancelPending[p.TurnID]
-	delete(t.cancelPending, p.TurnID)
-	t.mu.Unlock()
-	if cancelPending {
-		// The owner paused while a2a_send was still in flight and no task ID existed yet. Cancel the task as soon as
-		// its ID is known instead of leaving it running remotely. The turn context is already canceled, so use a
-		// detached context for this last control call.
-		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if _, err := t.cancelTask(cancelCtx, task.TaskID); err != nil {
-			t.h.logf("collab: cancelling A2A task %s after send: %v", task.TaskID, err)
+	m := req.Member
+	send := t.h.opts.DispatchCollabTurn
+	target := string(m.Binding.ConversationID)
+	switch m.Binding.EndpointKind {
+	case collabwire.BindingEndpointKindPersonaConversation:
+		if m.Kind != collabwire.ParticipantKindPersonaAgent && m.Kind != collabwire.ParticipantKindLeaderAgent {
+			return nil, errCollabValue
 		}
-		cancel()
+	case collabwire.BindingEndpointKindCodingA2a:
+		a := m.Binding.AgentRef
+		if m.Kind != collabwire.ParticipantKindCodingAgent || a == nil || a.Machine == "" || a.Session == "" {
+			return nil, errCollabValue
+		}
+		target = string(a.Machine) + "/" + string(a.Session)
+	default:
+		return nil, collabport.ErrUnreachableMember
 	}
-	tick := time.NewTicker(t.poll)
-	defer tick.Stop()
-	for {
-		if reply, done, err := a2aTurnAnswer(task); done || err != nil {
-			return collabwire.TurnDispatchOutput{Text: reply}, err
-		}
-		select {
-		case <-ctx.Done():
-			// A last look: an answer already on its way is still filed (as a late reply after a takeover).
-			peek, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			defer cancel()
-			if text, err := t.h.collabToolCall(peek, "a2a_get", map[string]any{"task_id": task.TaskID}); err == nil {
-				var last a2aTaskView
-				if json.Unmarshal([]byte(text), &last) == nil {
-					if reply, _, _ := a2aTurnAnswer(last); reply != "" {
-						return collabwire.TurnDispatchOutput{Text: reply}, nil
-					}
-				}
+	if send == nil || strings.TrimSpace(target) == "" || !collabwire.PermitMatches(req.Context.Permit, req.Permit) {
+		return nil, collabport.ErrUnreachableMember
+	}
+	// The interaction is private: its preview contains the exact scoped prompt,
+	// and must not be mirrored to a channel or auto-approved by an Agent.
+	payload, err := json.Marshal(struct {
+		Permit collabwire.TurnPermit         `json:"permit"`
+		Target collabwire.ParticipantBinding `json:"target"`
+		Text   string                        `json:"text"`
+	}{req.Permit, m.Binding, req.Prompt})
+	if err != nil {
+		return nil, err
+	}
+	expires, ok := ctx.Deadline()
+	if !ok || !time.Now().Before(expires) {
+		return nil, context.DeadlineExceeded
+	}
+	summary := i18n.T(t.h.userLang(), "hub-collab.send", i18n.Args{
+		"group": req.Context.GroupName, "member": m.DisplayName, "target": target,
+	})
+	r, err := t.h.waitInteraction(ctx, proto.Interaction{
+		ID: "ix_" + randomHex(12), Kind: proto.IxPermission, ToolName: "collab_send",
+		SessionTitle: req.Context.GroupName, Summary: summary, ToolInput: payload,
+		MessagePreview: &proto.ApprovalMessagePreview{TargetName: m.DisplayName, TargetID: proto.ApprovalMessageTargetID(target), Body: req.Prompt},
+		Private:        true, DecisionClass: proto.DecisionInPerson, OutwardWrite: true,
+		CreatedAt: time.Now().UTC(), ExpiresAt: expires.UTC(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if r.UserDenied() && !r.Remembered {
+		return nil, collabport.ErrDispatchDenied
+	}
+	if !r.UserAllowed() || r.Remembered || r.Always || r.AlwaysAllow != nil || r.Reason != "" || r.EditedText != "" {
+		return nil, errCollabUnavailable
+	}
+	return func(ctx context.Context) (collabwire.TurnDispatchOutput, error) {
+		live := func(check context.Context) error {
+			if err := context.Cause(ctx); err != nil && !errors.Is(err, collabwire.ErrOwnerTookOver) {
+				return err
 			}
-			return collabwire.TurnDispatchOutput{}, ctx.Err()
-		case <-tick.C:
+			return t.checkTurn(check, req)
 		}
-		text, err := t.h.collabToolCall(ctx, "a2a_get", map[string]any{"task_id": task.TaskID})
-		if err != nil {
-			continue
+		if err := live(ctx); err != nil {
+			return collabwire.TurnDispatchOutput{}, err
 		}
-		var next a2aTaskView
-		if json.Unmarshal([]byte(text), &next) == nil && next.TaskID != "" {
-			task = next
-		}
-	}
-}
-
-func (t *collabA2ATransport) CancelTurn(ctx context.Context, _ collabwire.GroupMember, permit collabwire.TurnPermit) error {
-	t.mu.Lock()
-	id := t.tasks[permit.TurnID]
-	if id == "" && t.sending[permit.TurnID] {
-		if t.cancelPending == nil {
-			t.cancelPending = map[collabwire.GroupTurnID]bool{}
-		}
-		t.cancelPending[permit.TurnID] = true
-	}
-	t.mu.Unlock()
-	if id == "" {
-		return nil // DispatchTurn sends the cancel once a2a_send has returned the task ID.
-	}
-	_, err := t.cancelTask(ctx, id)
-	return err
-}
-
-func (t *collabA2ATransport) cancelTask(ctx context.Context, id string) (string, error) {
-	return t.h.collabToolCall(ctx, "a2a_cancel", map[string]any{"task_id": id})
-}
-
-// a2aTurnAnswer reads a task: the target's latest report (any event that is not the sender's own message) once the
-// task is done or waits for input. A task that failed or was cancelled with no report is an error.
-func a2aTurnAnswer(task a2aTaskView) (reply string, done bool, err error) {
-	for i := len(task.Events) - 1; i >= 0; i-- {
-		if ev := task.Events[i]; ev.Kind != "message" && strings.TrimSpace(ev.Text) != "" {
-			reply = strings.TrimSpace(ev.Text)
-			break
-		}
-	}
-	switch task.State {
-	case "completed", "input_required":
-		return reply, reply != "", nil
-	case "failed":
-		if reply == "" {
-			reply = "the Agent's task failed"
-		}
-		return "", false, errors.New(reply)
-	case "canceled":
-		if reply != "" {
-			return reply, true, nil
-		}
-		return "", false, context.Canceled
-	}
-	return "", false, nil
-}
-
-// ---- personal Agents with safe sends ----
-
-type collabEnsembleTransport struct {
-	h    *Manager
-	poll time.Duration
-}
-
-func (t *collabEnsembleTransport) DispatchTurn(ctx context.Context, req collabwire.TurnDispatchRequest) (collabwire.TurnDispatchOutput, error) {
-	if t.h.agents == nil {
-		return collabwire.TurnDispatchOutput{}, errors.New("no personal Agents are connected")
-	}
-	id := strings.TrimSpace(string(req.Member.Binding.ConversationID))
-	if id == "" {
-		return collabwire.TurnDispatchOutput{}, errors.New("this member has no Agent session")
-	}
-	var after int64
-	if page, err := t.h.agents.Messages(ctx, id, "", 10); err == nil && page != nil {
-		for _, m := range page.Messages {
-			after = max(after, m.Position)
-		}
-	}
-	if _, err := t.h.agents.Send(ctx, id, agents.NewClientID(), req.Prompt, "collab"); err != nil {
-		return collabwire.TurnDispatchOutput{}, err
-	}
-	tick := time.NewTicker(t.poll)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return collabwire.TurnDispatchOutput{}, ctx.Err()
-		case <-tick.C:
-		}
-		page, err := t.h.agents.Messages(ctx, id, "", 10)
-		if err != nil || page == nil {
-			continue
-		}
-		for i := len(page.Messages) - 1; i >= 0; i-- {
-			m := page.Messages[i]
-			if m.Position <= after || m.Role != "assistant" {
-				continue
-			}
-			if text := agentMessageText(m); text != "" {
-				return collabwire.TurnDispatchOutput{Text: text}, nil
-			}
-		}
-	}
-}
-
-func agentMessageText(m agents.Message) string {
-	var parts []string
-	for _, b := range m.Blocks {
-		if t := strings.TrimSpace(b.Text); t != "" && (b.Type == "" || b.Type == "text") {
-			parts = append(parts, t)
-		}
-	}
-	return strings.Join(parts, "\n")
+		return send(ctx, req, live)
+	}, nil
 }

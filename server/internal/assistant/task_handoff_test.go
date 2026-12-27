@@ -48,12 +48,13 @@ func taskHandoffTestFixture(t *testing.T, agent string) (*Service, *fakeHub, *ta
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	f.launcherList = []proto.Launcher{{Name: "test-runner", Agent: agent, Source: "zshrc"}}
-	h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{
+	h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{
 		"box": {OS: "linux", Executable: "/opt/task tools/persona-node"},
 	}}
 	s := newServiceOn(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
-	s.hub = h
+	s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.test-runner"})
 	return s, f, h
 }
@@ -69,6 +70,9 @@ func taskHandoffTestStart(t *testing.T, s *Service, f *fakeHub, tool string) str
 
 func taskHandoffTestCall(t *testing.T, s *Service, f *fakeHub, tool string, args json.RawMessage) string {
 	t.Helper()
+	if tool == "task_plan" {
+		seedVerifiedOwnerTurn(t, s, f, "server", "conv1", "Inspect the regression")
+	}
 	if _, err := s.runTool(context.Background(), "server", "conv1", tool, args); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +95,7 @@ func assertScopedHandoff(t *testing.T, prompt string) {
 // caller neither edits what it changes nor polls it (#12995).
 func assertHandoffContract(t *testing.T, prompt string) {
 	t.Helper()
+	assertScopedHandoff(t, prompt)
 	for _, want := range []string{"only to hand a separate part of this assignment", "never hand over all of it", "do the rest yourself",
 		"works in your directory with your permissions", "reports to your supervisor, not to you", "leave the files it changes alone",
 		"do not poll it, read its transcript or wait for it"} {
@@ -113,24 +118,25 @@ func assertTerminalOwnTools(t *testing.T, prompt string) {
 	}
 }
 
-func TestTaskHandoffCodexProductionEntrypoints(t *testing.T) {
-	for _, tool := range []string{"task_plan", "agent_start"} {
-		t.Run(tool, func(t *testing.T) {
-			s, f, h := taskHandoffTestFixture(t, "codex")
-			prompt := taskHandoffTestStart(t, s, f, tool)
-			// The MCP names and repository guidance are not Codex's, nor a bare personad on its PATH, nor a leader's
-			// task_plan / task_review for an Agent that does not lead its task.
+func TestTaskHandoffCLIProductionEntrypoints(t *testing.T) {
+	for _, tc := range []struct{ agent, engine, tool string }{
+		{"codex", "", "task_plan"}, {"codex", "", "agent_start"},
+		{"claude", proto.EngineT3Code, "task_plan"}, {"claude", proto.EngineT3Code, "agent_start"},
+	} {
+		t.Run(tc.agent+"/"+tc.tool, func(t *testing.T) {
+			s, f, h := taskHandoffTestFixture(t, tc.agent)
+			f.devices = []Device{{ID: "server", Online: true, Reachable: true}, {ID: "box", Online: true, Reachable: true, Engine: tc.engine}}
+			prompt := taskHandoffTestStart(t, s, f, tc.tool)
 			for _, unsupported := range []string{"use `task_spawn`", "todo_repositories_get", "todo_repository_links_add", "personad tool",
 				"`tool task_plan`", "`tool task_review`"} {
 				if strings.Contains(prompt, unsupported) {
-					t.Errorf("Codex was told to call %q: %s", unsupported, prompt)
+					t.Errorf("%s was told to call %q: %s", tc.agent, unsupported, prompt)
 				}
 			}
 			if !strings.Contains(prompt, h.info["box"].Executable) || !strings.Contains(prompt, "tool task_spawn") {
 				t.Errorf("assignment has no verified executable and scoped arguments: %s", prompt)
 			}
 			assertTerminalOwnTools(t, prompt)
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 		})
 	}
@@ -150,7 +156,6 @@ func TestTaskHandoffClaudeKeepsMCPWithoutMetadata(t *testing.T) {
 			if len(h.infoCalls) != 0 || taskHandoffTestExecutable(t, prompt) != "" || strings.Contains(prompt, "The same entry runs") {
 				t.Fatal("MCP handoff unnecessarily queried or advertised a terminal executable")
 			}
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 		})
 	}
@@ -166,7 +171,6 @@ func TestTaskHandoffOtherTerminalFamilies(t *testing.T) {
 				t.Fatalf("unsupported instructions for %s: %s", agent, prompt)
 			}
 			assertTerminalOwnTools(t, prompt)
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 		})
 	}
@@ -270,7 +274,6 @@ func TestTaskHandoffSlowNodeInfoKeepsExecutable(t *testing.T) {
 				t.Fatalf("executable = %q, want %q: %s", got, exe, prompt)
 			}
 			assertTerminalOwnTools(t, prompt)
-			assertScopedHandoff(t, prompt)
 			assertHandoffContract(t, prompt)
 			if asked := h.nodeInfoAsked(); len(asked) != 0 {
 				t.Fatalf("node.info was asked again of %v", asked)
@@ -283,19 +286,10 @@ func TestTaskHandoffSlowNodeInfoKeepsExecutable(t *testing.T) {
 // within the hint's second, only when the devices name no absolute path: a node that did not say, a machine this
 // manager does not hold.
 func TestTaskHandoffExecutableSources(t *testing.T) {
-	ctx := context.Background()
-	entries := []struct {
-		name  string
-		entry func(s *Service, machine string) prompts.TaskHandoff
-	}{
-		{"start", func(s *Service, machine string) prompts.TaskHandoff {
-			return s.taskEntry(ctx, machine, models.StartAgent{Agent: "codex", Source: "zshrc"})
-		}},
-		{"adopted", func(s *Service, machine string) prompts.TaskHandoff {
-			return s.adoptedTaskEntry(ctx, machine, proto.Session{Agent: "codex"})
-		}},
-	}
-	for _, e := range entries {
+	for _, e := range []struct{ name, agent, host string }{
+		{"start", "codex", ""}, {"adopted", "codex", ""},
+		{"start", "claude", proto.EngineT3Code}, {"adopted", "claude", proto.EngineT3Code},
+	} {
 		for _, c := range []struct {
 			name, held, machine, want string
 			asked                     bool
@@ -305,13 +299,18 @@ func TestTaskHandoffExecutableSources(t *testing.T) {
 			{name: "held relative", held: "personad", machine: "box", want: "/opt/task tools/persona-node", asked: true},
 			{name: "not held", held: "/opt/held tools/persona-node", machine: "far", want: "/opt/far/persona-node", asked: true},
 		} {
-			t.Run(e.name+"/"+c.name, func(t *testing.T) {
-				s, _, h := taskHandoffTestFixture(t, "codex")
+			t.Run(e.name+"/"+e.agent+"/"+c.name, func(t *testing.T) {
+				s, _, h := taskHandoffTestFixture(t, e.agent)
 				h.info["far"] = proto.NodeInfo{Executable: "/opt/far/persona-node"}
 				taskHandoffTestFleet(s, c.held)
-				got := e.entry(s, c.machine)
+				var got prompts.TaskHandoff
+				if e.name == "start" {
+					got = s.taskEntryWithHost(t.Context(), c.machine, models.StartAgent{Agent: e.agent, Source: "zshrc"}, e.host)
+				} else {
+					got = s.adoptedTaskEntry(t.Context(), c.machine, proto.Session{Agent: e.agent, Host: e.host})
+				}
 				var path string
-				if err := json.Unmarshal([]byte(got.Executable), &path); err != nil || path != c.want {
+				if err := json.Unmarshal([]byte(got.Executable), &path); err != nil || path != c.want || !got.Terminal() {
 					t.Fatalf("executable = %q (%v), want %q", got.Executable, err, c.want)
 				}
 				if asked := len(h.nodeInfoAsked()) != 0; asked != c.asked {
@@ -319,6 +318,10 @@ func TestTaskHandoffExecutableSources(t *testing.T) {
 				}
 			})
 		}
+	}
+	s, _, _ := taskHandoffTestFixture(t, "claude")
+	if e := s.taskEntryWithHost(t.Context(), "", models.StartAgent{Agent: "claude"}, proto.EngineT3Code); e.MCP || e.Terminal() {
+		t.Errorf("missing executable: %+v", e)
 	}
 }
 
@@ -333,10 +336,10 @@ func TestTaskHandoffUsesFinalDetourFamilyAndMachine(t *testing.T) {
 				"server": {{Name: "work", Agent: "codex"}},
 				"box":    {{Name: "work", Agent: "claude"}},
 			}
-			h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{
+			h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{
 				"l4": {Executable: "/wrong/personad"}, "server": {Executable: "/actual node/persona-node"},
 			}}
-			s.hub = h
+			s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 			s.models().HealthRound(context.Background(), true)
 			args := json.RawMessage(`{"machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
@@ -360,8 +363,8 @@ func TestTaskHandoffDefaultFallbackUsesFittedAlias(t *testing.T) {
 			s, f := launcherFitHub(t)
 			f.devices[1].ClaudeVersion = ""
 			f.zshrc["l4"] = []proto.Launcher{{Name: "code-alias", Agent: "codex", Source: "zshrc"}}
-			h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"l4": {Executable: "/fitted/node"}}}
-			s.hub = h
+			h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"l4": {Executable: "/fitted/node"}}}
+			s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 			args := json.RawMessage(`{"machine":"l4","cwd":"/home/me/code","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
 				args = json.RawMessage(`{"tasks":[{"title":"Inspect","machine":"l4","cwd":"/home/me/code","prompt":"Inspect the regression","role":"worker","user_requested":true}]}`)
@@ -384,8 +387,8 @@ func TestTaskHandoffDetourIncludesLegacyWorkMachine(t *testing.T) {
 		"server": {{Name: "work", Agent: "codex"}},
 		"box":    {{Name: "work", Agent: "claude"}},
 	}
-	h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"server": {Executable: "/work/persona-node"}}}
-	s.hub = h
+	h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"server": {Executable: "/work/persona-node"}}}
+	s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 	s.models().HealthRound(context.Background(), true)
 	delegationMachineTrust(t, s, "server", "work")
 	prompt := taskHandoffTestCall(t, s, f, "agent_start", json.RawMessage(`{"machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression"}`))
@@ -414,8 +417,8 @@ func TestTaskHandoffPaseoKeepsBridgedMCP(t *testing.T) {
 	for _, tool := range []string{"task_plan", "agent_start"} {
 		t.Run(tool, func(t *testing.T) {
 			s, f := paseoFitHub(t)
-			h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"pbox": {Executable: "/paseo/node"}}}
-			s.hub = h
+			h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"pbox": {Executable: "/paseo/node"}}}
+			s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 			args := json.RawMessage(`{"machine":"pbox","cwd":"/home/me/code","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
 				args = json.RawMessage(`{"tasks":[{"title":"Inspect","machine":"pbox","cwd":"/home/me/code","prompt":"Inspect the regression","role":"worker","user_requested":true}]}`)

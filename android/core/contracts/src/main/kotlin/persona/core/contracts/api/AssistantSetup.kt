@@ -8,6 +8,7 @@ package persona.core.contracts.api
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -49,6 +50,14 @@ data class AssistantConfig(
     val main: String? = null,
     /** Leader (direction) conversation ids; empty when none or omitted by an older hub. */
     val leaders: List<String> = emptyList(),
+    /** Whether the connected hub and selected manager support ordinary conversation pins (#31269). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_supported") val conversationPinsSupported: Boolean? = null,
+    /** Whether conversation pins and directions are orthogonal (`P ∩ {M, B} = ∅`, #32533). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_orthogonal") val conversationPinsOrthogonal: Boolean? = null,
+    /** Ordered pinned conversations (newest first, read-only projection, #31269, #32533). */
+    @SerialName("pinned_conversations") val conversationPins: List<ConversationPin> = emptyList(),
     /**
      * "Notify only in the main chat": tasks the main conversation sends out stay out of pushes and the badge (the main conversation
      * tells you instead); null from a hub without the setting.
@@ -63,6 +72,11 @@ data class AssistantConfig(
     @SerialName("recent_task_chats") val recentTaskChats: Boolean? = null,
     /** Exact ordered tag filters. [ConversationTagFilters.Unsupported] means the field was absent. */
     @SerialName("conversation_tag_filters") val conversationTagFilters: ConversationTagFilters = ConversationTagFilters.Unsupported,
+    /** Ordered sidebar conversation groups (#25940). [ConversationGroupsSetting.Unsupported] means the field was absent. */
+    @SerialName("conversation_groups") val conversationGroups: ConversationGroupsSetting = ConversationGroupsSetting.Unsupported,
+    /** Whether the selected manager supports atomic conditional conversation group writes (#29422, #30681). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_groups_conditional") val conversationGroupsConditional: Boolean? = null,
     /** Suggest the next message after a reply; null from a hub without the setting, never a local opt-in. */
     @SerialName("next_suggestions") val nextSuggestions: Boolean? = null,
     /**
@@ -84,6 +98,25 @@ data class AssistantConfig(
     val manager: String? = null,
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
     @SerialName("permission_defaults") val permissionDefaults: AssistantPermissionDefaults? = null,
+    /**
+     * Unified global permission tier (`permission_tier` on `GET` / `PUT /api/v1/assistant`, #41305 / #41534):
+     * [PermissionTier.Default], [PermissionTier.AcceptEdits], [PermissionTier.Auto], [PermissionTier.FullAccess],
+     * or [PermissionTier.Unknown] for unrecognized values from a newer manager. Null on older managers before unification.
+     */
+    @Serializable(with = StrictOptionalPermissionTierSerializer::class)
+    @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
+    /**
+     * Whether [permissionTier] is explicitly persisted on the server (`permission_tier_explicit`);
+     * null on older three-tier or pre-unification managers, or when omitted as false.
+     */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("permission_tier_explicit") val permissionTierExplicit: Boolean? = null,
+    /**
+     * Canonical permission tiers advertised by this manager (`permission_tiers`, #41590);
+     * null on older three-tier or pre-unification managers.
+     */
+    @Serializable(with = StrictOptionalPermissionTierListSerializer::class)
+    @SerialName("permission_tiers") val permissionTiers: List<PermissionTier>? = null,
     /** Exact one-shot owner replies and persistent proposals; null hides these controls on an older hub. */
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
     @SerialName("persistent_owner_action_cards") val persistentOwnerActionCards: Boolean? = null,
@@ -148,6 +181,8 @@ data class AssistantConfig(
     @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Supervisor scope for ordinary Agents' cards (`agent_card_supervision` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
+    /** Legacy boolean mirrored with `agent_card_supervision` (`true` == `"off"`). */
+    @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     /** Automatic learning of task lessons from accepted tasks (`task_lessons` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("task_lessons") val taskLessons: Boolean? = null,
     /** Opt-in idle direction autopull under autonomous (`autopull_idle_directions` on `GET` / `PUT /api/v1/assistant`). */
@@ -216,6 +251,7 @@ data class AssistantConfig(
     @SerialName("cache_keepalive_minutes") val cacheKeepaliveMinutes: Int? = null,
     @SerialName("cache_keepalive_max") val cacheKeepaliveMax: Int? = null,
     @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
+    @SerialName("agent_reply_wake_default") val agentReplyWakeDefault: String? = null,
     @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
     @SerialName("agent_tasks") val agentTasks: Boolean? = null,
     @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
@@ -225,7 +261,34 @@ data class AssistantConfig(
     @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
     /** Opt-in Agent-owned durable waits (`wait_until`); null on an older hub that omits it. */
     @SerialName("wait_until") val waitUntil: Boolean? = null,
+    /** Opt-in deterministic accept-landing guards (#30002, #30007): all off by default; null on an older hub that omits them. */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("accept_goal_landing_check") val acceptGoalLandingCheck: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("accept_unlanded_followup_required") val acceptUnlandedFollowupRequired: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("handoff_requires_structure") val handoffRequiresStructure: Boolean? = null,
+    // Auto-compaction and idle release settings (all nullable: omitted by older hubs; main_compact_window is omitted until set).
+    @SerialName("main_compact_window") val mainCompactWindow: Int? = null,
+    @SerialName("idle_auto_compact") val idleAutoCompact: Boolean? = null,
+    @SerialName("idle_auto_compact_minutes") val idleAutoCompactMinutes: Int? = null,
+    @SerialName("idle_auto_compact_tokens") val idleAutoCompactTokens: Int? = null,
+    @SerialName("agy_idle_auto_compact") val agyIdleAutoCompact: Boolean? = null,
+    @SerialName("agy_idle_auto_compact_minutes") val agyIdleAutoCompactMinutes: Int? = null,
+    @SerialName("agy_idle_auto_compact_tokens") val agyIdleAutoCompactTokens: Int? = null,
+    @SerialName("idle_release_minutes") val idleReleaseMinutes: Int? = null,
 ) {
+    /** True when the hub reports any auto-compaction or idle-release setting (all 8 are absent on older hubs). */
+    val hasAutoCompactSettings: Boolean
+        get() = mainCompactWindow != null ||
+            idleAutoCompact != null ||
+            idleAutoCompactMinutes != null ||
+            idleAutoCompactTokens != null ||
+            agyIdleAutoCompact != null ||
+            agyIdleAutoCompactMinutes != null ||
+            agyIdleAutoCompactTokens != null ||
+            idleReleaseMinutes != null
+
     /** Whether the main conversation folds its background rounds: on unless turned off, also on a hub that omits it. */
     val backgroundFolded: Boolean get() = mainBackgroundFolded ?: true
 
@@ -264,10 +327,78 @@ data class AssistantConfig(
     /** Whether Phase 1 borderless intelligent UI container is active; safely degrades to false when omitted. */
     val intelligentUiV1Enabled: Boolean get() = intelligentUiV1 == true
 
+    /** Whether the connected hub and selected manager advertise ordinary conversation pins (#31269). */
+    val supportsConversationPins: Boolean get() = conversationPinsSupported == true
+
+    /** Whether the connected hub and selected manager advertise orthogonal conversation pins and directions (#32533). */
+    val supportsOrthogonalConversationPins: Boolean get() = conversationPinsOrthogonal == true
+
+    /** Whether the connected hub and selected manager support atomic conversation group editing (#25940, #30681). */
+    val supportsConversationGroupEdits: Boolean get() = conversationGroupsConditional == true
+
     /** Effective visual answers density (`auto`, `compact`, `text_only`). */
     val effectiveVisualAnswersDensity: VisualAnswersDensity
         get() = VisualAnswersDensity.fromWire(visualAnswersDensity)
+
+    /** Whether this manager advertises the unified global permission tier (`permission_tier`). */
+    val supportsPermissionTier: Boolean
+        get() = permissionTier?.wire?.isNotBlank() == true
+
+    /**
+     * The unified global permission tier reported by this manager, preserving [PermissionTier.Unknown]
+     * from newer managers without coercing unknown values to [PermissionTier.Default]. Null on older managers.
+     */
+    val effectivePermissionTier: PermissionTier?
+        get() = permissionTier?.takeUnless { it.wire.isBlank() }
+
+    /** Selectable canonical tiers accepted by this manager (4 tiers on current/intermediate managers, 3 on older 3-tier managers). */
+    val selectablePermissionTiers: List<PermissionTier>
+        get() = PermissionTier.selectable(
+            advertised = permissionTiers,
+            currentTier = effectivePermissionTier,
+            hasExplicitField = permissionTierExplicit != null,
+        )
+
+    /** Whether goal-vs-delivery landing check is active; defaults to false when omitted by an older hub. */
+    val acceptGoalLandingCheckEnabled: Boolean get() = acceptGoalLandingCheck == true
+
+    /** Whether local-only deliveries require a linked follow-up to-do; defaults to false when omitted by an older hub. */
+    val acceptUnlandedFollowupRequiredEnabled: Boolean get() = acceptUnlandedFollowupRequired == true
+
+    /** Whether cross-conversation handoffs must be structured; defaults to false when omitted by an older hub. */
+    val handoffRequiresStructureEnabled: Boolean get() = handoffRequiresStructure == true
 }
+
+/** One ordinary pinned conversation reference from `GET /api/v1/assistant` (`pinned_conversations`, #31269). */
+@Serializable
+data class ConversationPin(
+    @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+) {
+    /** Trims identifiers and drops blank conversation ids; machine id is a routing hint and may be empty. */
+    fun normalized(): ConversationPin? {
+        val cid = conversationId.trim()
+        if (cid.isEmpty()) return null
+        return ConversationPin(conversationId = cid, machineId = machineId.trim())
+    }
+}
+
+/** Typed receipt returned by `POST` and `DELETE /api/v1/assistant/conversations/{id}/pin` (#31269). */
+@Serializable
+data class ConversationPinReceipt(
+    @SerialName("conversation_id") val conversationId: String = "",
+    val pinned: Boolean = false,
+    val changed: Boolean = false,
+)
+
+/** Typed receipt returned by `POST /api/v1/assistant/directions/{id}/end-and-pin` (#31269). */
+@Serializable
+data class EndAndPinReceipt(
+    @SerialName("conversation_id") val conversationId: String = "",
+    val pinned: Boolean = false,
+    val changed: Boolean = false,
+    val ended: Boolean = false,
+)
 
 /** Visual card presentation density in assistant replies (`visual_answers_density`). */
 enum class VisualAnswersDensity(val wire: String) {
@@ -300,7 +431,7 @@ object BackgroundSupervisor {
  * PUT /api/v1/assistant. Only the fields that are set go on the wire and change; the hub keeps the rest.
  * [notes] set to "" is sent (it clears what the user wrote, unlike leaving it null).
  */
-@Serializable
+@Serializable(with = AssistantConfigUpdateSerializer::class)
 data class AssistantConfigUpdate(
     @SerialName("machine_id") val machineId: String? = null,
     val launcher: String? = null,
@@ -315,10 +446,20 @@ data class AssistantConfigUpdate(
     @SerialName("recent_task_chats") val recentTaskChats: Boolean? = null,
     /** Null on this update object omits the field; a nonnull wrapper with null entries writes JSON null. */
     @SerialName("conversation_tag_filters") val conversationTagFilters: ConversationTagFilters? = null,
+    /** Null omits the field; a nonnull wrapper writes JSON null or an array (including `[]`). */
+    @SerialName("conversation_groups") val conversationGroups: ConversationGroupsSetting? = null,
     @SerialName("next_suggestions") val nextSuggestions: Boolean? = null,
     @SerialName("main_supervises_own_tasks") val mainSupervisesOwnTasks: Boolean? = null,
     @SerialName("close_ended_terminals") val closeEndedTerminals: Boolean? = null,
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    /**
+     * Unified global permission tier (`permission_tier` on `PUT /api/v1/assistant`, #41305 / #41534).
+     * Never mixed with legacy permission fields; escalating to [PermissionTier.FullAccess] pairs only with
+     * [confirmAutonomous] = `true`.
+     */
+    @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
+    @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
+    @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
     @SerialName("persistent_owner_action_cards") val persistentOwnerActionCards: Boolean? = null,
     @SerialName("owner_reply_approval_phrases") val ownerReplyApprovalPhrases: List<String>? = null,
@@ -400,6 +541,7 @@ data class AssistantConfigUpdate(
     @SerialName("cache_keepalive_minutes") val cacheKeepaliveMinutes: Int? = null,
     @SerialName("cache_keepalive_max") val cacheKeepaliveMax: Int? = null,
     @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
+    @SerialName("agent_reply_wake_default") val agentReplyWakeDefault: String? = null,
     @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
     @SerialName("agent_tasks") val agentTasks: Boolean? = null,
     @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
@@ -409,6 +551,19 @@ data class AssistantConfigUpdate(
     @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
     /** Opt-in Agent-owned durable waits (`wait_until` on `GET` / `PUT /api/v1/assistant`); null on an older hub. */
     @SerialName("wait_until") val waitUntil: Boolean? = null,
+    /** Opt-in deterministic accept-landing guards (#30002, #30007); null leaves each field unchanged. */
+    @SerialName("accept_goal_landing_check") val acceptGoalLandingCheck: Boolean? = null,
+    @SerialName("accept_unlanded_followup_required") val acceptUnlandedFollowupRequired: Boolean? = null,
+    @SerialName("handoff_requires_structure") val handoffRequiresStructure: Boolean? = null,
+    /** Auto-compaction and idle release sparse updates; null leaves each field unchanged, `main_compact_window = 0` follows the launcher. */
+    @SerialName("main_compact_window") val mainCompactWindow: Int? = null,
+    @SerialName("idle_auto_compact") val idleAutoCompact: Boolean? = null,
+    @SerialName("idle_auto_compact_minutes") val idleAutoCompactMinutes: Int? = null,
+    @SerialName("idle_auto_compact_tokens") val idleAutoCompactTokens: Int? = null,
+    @SerialName("agy_idle_auto_compact") val agyIdleAutoCompact: Boolean? = null,
+    @SerialName("agy_idle_auto_compact_minutes") val agyIdleAutoCompactMinutes: Int? = null,
+    @SerialName("agy_idle_auto_compact_tokens") val agyIdleAutoCompactTokens: Int? = null,
+    @SerialName("idle_release_minutes") val idleReleaseMinutes: Int? = null,
 ) {
     companion object {
         const val CLEAR_MAIN = "-"
@@ -444,6 +599,131 @@ private object StrictOptionalBooleanSerializer : KSerializer<Boolean?> {
 
     override fun serialize(encoder: Encoder, value: Boolean?) {
         if (value == null) encoder.encodeNull() else encoder.encodeBoolean(value)
+    }
+}
+
+/**
+ * Closed-set typed contract for Persona's unified global permission tier (`permission_tier` on
+ * `GET` / `PUT /api/v1/assistant` and `GET /api/v1/model-config`, #41305 / #41534 / #41590), aligned with
+ * `server/internal/assistant/dispatchcap/tier_policy.go` and `web/src/views/settings/UnifiedPermissionTierControl.tsx`.
+ * Preserves unrecognized values from newer managers as [Unknown] without coercing them to [Default].
+ */
+@Serializable(with = PermissionTierSerializer::class)
+sealed interface PermissionTier {
+    val wire: String
+
+    data object Default : PermissionTier { override val wire: String = "default" }
+    data object AcceptEdits : PermissionTier { override val wire: String = "acceptEdits" }
+    data object Auto : PermissionTier { override val wire: String = "auto" }
+    data object FullAccess : PermissionTier { override val wire: String = "bypassPermissions" }
+    data class Unknown(override val wire: String) : PermissionTier
+
+    companion object {
+        /** The four canonical tiers in ascending authority order. */
+        val ALL: List<PermissionTier> = listOf(Default, AcceptEdits, Auto, FullAccess)
+
+        /** The three tiers accepted by older 3-tier managers that predate `acceptEdits` in `permission_tier`. */
+        val LEGACY_THREE: List<PermissionTier> = listOf(Default, Auto, FullAccess)
+
+        /**
+         * Decodes a wire string into the exact canonical [PermissionTier], mapping known legacy aliases
+         * (`plan`/`guided`/`model_led` -> [Default], `bypass`/`danger`/`full`/`autonomous` -> [FullAccess])
+         * and preserving any unrecognized future value as [Unknown] rather than coercing it to [Default].
+         */
+        fun fromWire(raw: String): PermissionTier {
+            val trimmed = raw.trim()
+            return when (trimmed.lowercase()) {
+                "default", "plan", "guided", "model_led" -> Default
+                "acceptedits" -> AcceptEdits
+                "auto" -> Auto
+                "bypasspermissions", "bypass", "danger", "full", "autonomous" -> FullAccess
+                else -> Unknown(trimmed)
+            }
+        }
+
+        /**
+         * Filters selectable canonical tiers to those the answering manager supports:
+         * - Current managers advertise `permission_tiers` explicitly.
+         * - Intermediate 4-tier managers emit `permission_tier_explicit` without `permission_tiers`.
+         * - Older 3-tier managers emit neither, so they offer the 3 tiers they accept unless [currentTier] is [AcceptEdits].
+         */
+        fun selectable(
+            advertised: List<PermissionTier>?,
+            currentTier: PermissionTier? = null,
+            hasExplicitField: Boolean = false,
+        ): List<PermissionTier> {
+            if (!advertised.isNullOrEmpty()) {
+                val filtered = ALL.filter { it in advertised }
+                if (filtered.isNotEmpty()) return filtered
+            }
+            if (hasExplicitField || currentTier == AcceptEdits) {
+                return ALL
+            }
+            return LEGACY_THREE
+        }
+
+        /** Builds the sparse `PUT /api/v1/assistant` update for a canonical [tier] without mixing legacy permission fields. */
+        fun updateFor(tier: PermissionTier, confirmFullAccess: Boolean): AssistantConfigUpdate {
+            require(tier in ALL) { "Cannot write unknown permission tier: ${tier.wire}" }
+            return if (tier == FullAccess && confirmFullAccess) {
+                AssistantConfigUpdate(permissionTier = tier, confirmAutonomous = true)
+            } else {
+                AssistantConfigUpdate(permissionTier = tier)
+            }
+        }
+    }
+}
+
+object PermissionTierSerializer : KSerializer<PermissionTier> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("persona.core.contracts.api.PermissionTier", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): PermissionTier = PermissionTier.fromWire(decoder.decodeString())
+
+    override fun serialize(encoder: Encoder, value: PermissionTier) = encoder.encodeString(value.wire)
+}
+
+/**
+ * Decodes an optional [PermissionTier] from a strict non-blank JSON string primitive, degrading null,
+ * blank strings, or malformed non-string payloads to null so unexpected hub payloads never break reads.
+ */
+object StrictOptionalPermissionTierSerializer : KSerializer<PermissionTier?> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("persona.core.contracts.api.StrictOptionalPermissionTier", PrimitiveKind.STRING).nullable
+
+    override fun deserialize(decoder: Decoder): PermissionTier? {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: return if (decoder.decodeNotNullMark()) decoder.decodeString().trim().takeIf(String::isNotEmpty)?.let(PermissionTier::fromWire)
+            else decoder.decodeNull()
+        val raw = (jsonDecoder.decodeJsonElement() as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.trim()
+        return raw?.takeIf(String::isNotEmpty)?.let(PermissionTier::fromWire)
+    }
+
+    override fun serialize(encoder: Encoder, value: PermissionTier?) {
+        if (value == null) encoder.encodeNull() else encoder.encodeString(value.wire)
+    }
+}
+
+/**
+ * Decodes an optional JSON array of [PermissionTier] strings, filtering non-string/blank elements and degrading
+ * explicit null or malformed non-array payloads to null so unexpected hub payloads never break config reads.
+ */
+private object StrictOptionalPermissionTierListSerializer : KSerializer<List<PermissionTier>?> {
+    private val delegate = ListSerializer(PermissionTierSerializer)
+    override val descriptor: SerialDescriptor = delegate.descriptor.nullable
+
+    override fun deserialize(decoder: Decoder): List<PermissionTier>? {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: return if (decoder.decodeNotNullMark()) decoder.decodeSerializableValue(delegate) else decoder.decodeNull()
+        val array = jsonDecoder.decodeJsonElement() as? JsonArray ?: return null
+        return array.mapNotNull {
+            (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.trim()
+                ?.takeIf(String::isNotEmpty)?.let(PermissionTier::fromWire)
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: List<PermissionTier>?) {
+        if (value == null) encoder.encodeNull() else encoder.encodeSerializableValue(delegate, value)
     }
 }
 

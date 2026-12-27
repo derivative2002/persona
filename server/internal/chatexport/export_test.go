@@ -58,6 +58,10 @@ func newFixtureHub(t *testing.T, features []string, handler http.HandlerFunc) fi
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		// Without these the hub rewrites reports and pages for a reader that does not know them (transcripttext.Draws).
+		if got := r.Header.Get("X-Persona-Features"); got != "closeout.markdown.v1,visualizations" {
+			t.Errorf("features %q", got)
+		}
 		if r.URL.Path == "/mount/api/v1/ws" {
 			conn, err := websocket.Accept(w, r, nil)
 			if err != nil {
@@ -454,5 +458,91 @@ func TestWithdrawnMessageIsLabeledNotSent(t *testing.T) {
 		if i, j := strings.Index(out, c.word), strings.Index(out, "Use the other workflow"); i > j {
 			t.Fatalf("%s: the label is on the wrong message:\n%s", c.lang, out)
 		}
+	}
+}
+
+func TestToolResultImageAttributedToAgentInWorkExport(t *testing.T) {
+	ask := fixtureItem("u1", 1, 1, "user", "text", "Inspect the screenshot")
+	userImg := fixtureItem("u2", 1, 1, "user", "image", "")
+	ask.ClientMsgID, userImg.ClientMsgID = "m1", "m1"
+	tool := fixtureItem("c1", 2, 2, "assistant", "tool_use", "")
+	tool.ToolName, tool.ToolInput, tool.ToolUseID = "Read", json.RawMessage(`{"path":"screen.png"}`), "toolu_1"
+	toolImg := fixtureItem("tr1", 3, 3, "user", "image", "")
+	toolImg.ToolUseID = "toolu_1"
+	reply := fixtureItem("a1", 4, 4, "assistant", "text", "Looks good.")
+	raw := []proto.Item{ask, userImg, tool, toolImg, reply}
+
+	// Normal export (work=false) hides tool-result images while keeping user images.
+	normalItems := visibleItems(raw, false, true)
+	var normalDoc bytes.Buffer
+	if err := writeMarkdown(&normalDoc, i18n.En, conversation{stretches: []stretch{{agent: "claude", items: normalItems}}}, false, fixtureTime); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(normalDoc.String(), "_[Image attachment]_") != 1 || strings.Count(normalDoc.String(), "### You") != 1 {
+		t.Fatalf("normal export unexpected:\n%s", normalDoc.String())
+	}
+
+	// Work export (work=true) includes the tool-result image under the agent heading, never a bogus ### You heading.
+	workItems := visibleItems(raw, true, true)
+	var workDoc bytes.Buffer
+	if err := writeMarkdown(&workDoc, i18n.En, conversation{stretches: []stretch{{agent: "claude", items: workItems}}}, true, fixtureTime); err != nil {
+		t.Fatal(err)
+	}
+	out := workDoc.String()
+	if strings.Count(out, "_[Image attachment]_") != 2 {
+		t.Fatalf("work export missing tool-result image:\n%s", out)
+	}
+	if strings.Count(out, "### You") != 1 {
+		t.Fatalf("work export attributed tool-result image to You:\n%s", out)
+	}
+	if strings.Count(out, "### claude") != 1 {
+		t.Fatalf("work export split agent section across tool-result image:\n%s", out)
+	}
+}
+
+func TestFinalSnapshotValidationRunsBeforeChangedCheck(t *testing.T) {
+	cases := []struct {
+		name      string
+		finalBody map[string]any
+		wantKey   string
+	}{
+		{
+			name:      "non-strict final reread",
+			finalBody: map[string]any{"strict_read": false, "items": []any{}},
+			wantKey:   "chatexport.node_version",
+		},
+		{
+			name:      "malformed final reread",
+			finalBody: map[string]any{"strict_read": true, "items": []any{}},
+			wantKey:   "chatexport.incomplete",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var heads atomic.Int32
+			f := newFixtureHub(t, []string{"sessions_lookup"}, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/mount/api/v1/sessions":
+					respondRow(t, w, r, sessionRow{Machine: fixtureMachine, ID: fixtureCurrent, Assistant: true})
+				case r.URL.Query().Get("limit") == "1":
+					respondJSON(w, tc.finalBody)
+				default:
+					heads.Add(1)
+					respondPage(w, "hist-1", 1, false, fixtureItem("msg-1", 1, 1, "user", "text", "hello"))
+				}
+			})
+			report, err := f.run()
+			if err == nil {
+				t.Fatalf("expected export error, got success: %s", report)
+			}
+			if heads.Load() != 1 {
+				t.Fatalf("heads = %d, want 1 (must not spuriously retry as errChanged); report=%q", heads.Load(), report)
+			}
+			wantMsg := i18n.T(i18n.En, tc.wantKey)
+			if !strings.Contains(report, wantMsg) {
+				t.Fatalf("report = %q, want %q", report, wantMsg)
+			}
+			f.noFile()
+		})
 	}
 }

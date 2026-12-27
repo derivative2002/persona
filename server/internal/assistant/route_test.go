@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -158,7 +159,7 @@ func TestDirectionOffersWithoutAnActiveOffer(t *testing.T) {
 func TestDirectionEndpoints(t *testing.T) {
 	s, f := directionRouteEnv(t, "side1", "side2", "side3")
 	hub := &navigationHub{Hub: f}
-	setHub(s, hub)
+	setHub(s, &hubOver{Hub: f, broadcast: hub.broadcast})
 	// An upgraded manager loads the old manager's offers from its durable settings.
 	now := time.Now().UTC()
 	if err := s.store().PutSetting(context.Background(), routeOffersKey, map[string]*routeOffer{
@@ -262,19 +263,18 @@ func TestDirectionEndpoints(t *testing.T) {
 	}
 }
 
-// The 20-leader limit holds for the owner's taps too.
+// The 100-leader limit holds for the owner's taps too.
 func TestDirectionLimit(t *testing.T) {
-	var ids []string
-	for i := range leadersMost + 1 {
-		ids = append(ids, fmt.Sprintf("side%02d", i))
+	ids := make([]string, leadersMost+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("side%03d", i)
 	}
 	s, _ := directionRouteEnv(t, ids...)
 	setSettings(t, s, func(v *Settings) { v.Leaders = ids[:leadersMost] })
 	if code, out := doRoute(t, s, http.MethodPost, "/api/v1/assistant/directions/"+ids[leadersMost]+"/make", "", ""); code != http.StatusConflict ||
-		!strings.Contains(string(out["error"]), "at most 20") {
-		t.Fatalf("the 21st direction: %d %s", code, out["error"])
+		!strings.Contains(string(out["error"]), i18n.T(i18n.Default, "assistant-conversations.direction_limit", i18n.Args{"max": leadersMost})) {
+		t.Fatalf("the %dth direction: %d %s", leadersMost+1, code, out["error"])
 	}
-	// One already a leader is fine.
 	if code, _ := doRoute(t, s, http.MethodPost, "/api/v1/assistant/directions/"+ids[0]+"/make", "", ""); code != 200 {
 		t.Fatalf("an existing leader again: %d", code)
 	}

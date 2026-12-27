@@ -1,5 +1,5 @@
 // Full-screen viewer for a conversation's images (iOS ImageViewer.swift): ← / → (or a swipe) through all of them,
-// n / m on top; the wheel, a trackpad pinch or two fingers zoom 1–6× at the pointer, a drag moves a zoomed picture,
+// n / m on top; a trackpad pinch, ⌘ / Ctrl + wheel or two fingers zoom 1–6× at the pointer, a drag or a scroll moves a zoomed picture,
 // a double click / tap zooms in there and back, + / - / 0 from the keyboard; "Edit" (box + pen, then into the composer
 // for the next message), "Copy" where the browser allows it, "Download", "Open in new tab". Esc or a click beside the picture
 // closes it (not while zoomed).
@@ -12,7 +12,6 @@ import { addQuote, getQuotes, sendDraft, type DraftImage } from "../../lib/draft
 import { safeWebURL } from "../../lib/format";
 import { isSameOriginBlobURL, MEDIA_CTRL_CHARS, safeApiPath } from "../../lib/safe-media-url";
 import type { EditedImage } from "../../lib/image-edit";
-import { clampView, doubleTapView, fingers, fitRect, IDENTITY, isZoomed, panView, wheelFactor, zoomAt, type Point, type Rect, type Size, type View } from "../../lib/image-zoom";
 import type { Item } from "../../lib/types";
 import { cx, EASE, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
@@ -22,11 +21,14 @@ import { lazyPage } from "../../lib/lazy-page";
 import type { QuoteComment } from "../../lib/comments";
 import type { CommentBarAnchor } from "./CommentBar";
 import { CommentBarOverlay } from "./CommentBarOverlay";
+import { clampView, doubleTapView, fingers, fitRect, IDENTITY, isZoomed, panView, zoomAt, type Point, type Rect, type Size, type View } from "../../lib/image-zoom";
+import { listenZoomGestures } from "../../lib/zoom-gestures";
 import { useChatActions } from "./chat-actions";
 import { t } from "../../i18n";
 
-// Drawn only while an image is edited: its own chunk, fetched by the idle preload or the first edit (lib/lazy-page.ts).
-const ImageEditor = lazyPage(() => import("./ImageEditor").then((m) => m.ImageEditor), { idle: true });
+// Drawn only while an image is edited. Opening a viewer that offers Edit starts the fetch, so the editor is normally
+// ready without putting it on every cold app's idle tier. A failed preload is retried by the editor's first render.
+const ImageEditor = lazyPage(() => import("./ImageEditor").then((m) => m.ImageEditor));
 
 export interface ViewerImage {
   id: string;
@@ -117,6 +119,9 @@ export function ImageViewer({
   const [index, setIndex] = useState(() => Math.min(Math.max(start, 0), images.length - 1));
   const [view, setView] = useState<View>(IDENTITY);
   const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (attach) void ImageEditor.preload().catch(() => {});
+  }, [attach]);
   const [loadIssue, setLoadIssue] = useState<Record<string, "fallback" | "failed">>({});
   const chat = useChatActions();
   const [note, setNote] = useState<{ image: NonNullable<ViewerImage["image"]>; draftKey: string; number: number; anchor: CommentBarAnchor } | null>(null);
@@ -216,20 +221,26 @@ export function ImageViewer({
   const zoomTarget = (target: EventTarget, current: EventTarget) =>
     !(target instanceof Element && target.closest("button")) && (target !== current || isZoomed(viewRef.current));
 
-  // the wheel and a trackpad pinch (ctrl + wheel) zoom at the pointer; React's wheel listener is passive, so it can
-  // not keep the page itself from zooming
+  // a scroll moves a zoomed picture (at 1× it does nothing), a pinch or ⌘ / Ctrl + wheel zooms at the pointer; React's
+  // wheel listener is passive, so it can not keep the page itself from scrolling or zooming
   useEffect(() => {
-    const el = area.current;
-    if (!el) return;
-    const wheel = (e: WheelEvent) => {
-      if (!geo.current.fit) return;
-      e.preventDefault();
-      const p = local(e),
-        factor = wheelFactor(e);
-      update((v, fit, whole) => zoomAt(v, factor, p, fit, whole));
+    const el = area.current,
+      viewer = box.current;
+    if (!el || !viewer) return;
+    // over the bars a pinch zooms nothing, not the page, and a sideways scroll does not go back; one down is theirs (a
+    // note being written)
+    const stopPage = listenZoomGestures(viewer, { pan: (dx, dy) => Math.abs(dx) > Math.abs(dy), zoom: () => {} });
+    const stop = listenZoomGestures(el, {
+      pan: (dx, dy) => update((v, fit, whole) => panView(v, dx, dy, fit, whole)),
+      zoom: (factor, at) => {
+        const p = local(at);
+        update((v, fit, whole) => zoomAt(v, factor, p, fit, whole));
+      },
+    });
+    return () => {
+      stopPage();
+      stop();
     };
-    el.addEventListener("wheel", wheel, { passive: false });
-    return () => el.removeEventListener("wheel", wheel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -492,7 +503,7 @@ export function ImageViewer({
             style={{
               ...(natural ? { animation: `pop-in 220ms ${EASE} both` } : { visibility: "hidden" }),
               ...(fit
-                ? { left: fit.x, top: fit.y, width: fit.width, height: fit.height, transformOrigin: "0 0", translate: `${shown.x}px ${shown.y}px`, scale: `${shown.scale}` }
+                ? { left: fit.x, top: fit.y, width: fit.width, height: fit.height, transformOrigin: "0 0", transition: "none", translate: `${shown.x}px ${shown.y}px`, scale: `${shown.scale}` }
                 : {}),
             }}
           />
@@ -544,7 +555,14 @@ export function ImageViewer({
         />
       )}
       {editing && attach && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <div role="status" data-editor-loading className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+              <Spinner size={20} />
+              <span className="sr-only">{t("common.loading")}</span>
+            </div>
+          }
+        >
           <ImageEditor
             src={cur.src}
             doneTitle={t("chat-imageviewer.add_to_composer")}

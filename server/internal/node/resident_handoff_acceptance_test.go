@@ -32,7 +32,7 @@ func TestResidentReloadPrepareDoesNotWaitForBusyAssistant(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	stdin := &handoffTrackingWriteCloser{}
 	p := &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{}), stdin: stdin, cmd: &exec.Cmd{}}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 	liveAssistants.Store(p, struct{}{})
 	t.Cleanup(func() { liveAssistants.Delete(p) })
 
@@ -52,8 +52,8 @@ func TestResidentReloadPrepareDoesNotWaitForBusyAssistant(t *testing.T) {
 		t.Error("the non-hosted busy process was not reaped by Prepare")
 	}
 	var coded *rpc.Error
-	if _, err := r.enter(); !errors.As(err, &coded) || coded.Code != nodeproto.CodeRestarting {
-		t.Fatalf("new RPC after Prepare = %v, want %s", err, nodeproto.CodeRestarting)
+	if _, err := r.enter(); !errors.As(err, &coded) || coded.Code != nodeproto.CodeRestarting || string(coded.Data) != `{"delivered":"none"}` {
+		t.Fatalf("new RPC after Prepare = %v, want %s with delivered:none", err, nodeproto.CodeRestarting)
 	}
 }
 
@@ -108,7 +108,7 @@ func TestSessionsListUpdateHandoffControlsHeadlessAdmission(t *testing.T) {
 		t.Fatal("headless handoff admitted a new turn")
 	} else {
 		var coded *rpc.Error
-		if !errors.As(err, &coded) || coded.Code != nodeproto.CodeRestarting {
+		if !errors.As(err, &coded) || coded.Code != nodeproto.CodeRestarting || string(coded.Data) != `{"delivered":"none"}` {
 			t.Fatalf("wrong headless refusal: %v", err)
 		}
 	}

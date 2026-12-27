@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -337,6 +339,8 @@ type fleetTestHub struct {
 	launchers     map[string][]proto.Launcher
 	retired       []string
 	started       []string
+	items         map[string][]proto.Item // session.items answers: a patrol turn makes its caller unattended
+	whole         map[string]bool         // machines whose lists their nodes sent whole on this connection (Shown)
 }
 
 func newFleetTestHub(fleetAutonomy bool, devices ...assistant.Device) *fleetTestHub {
@@ -386,6 +390,22 @@ func (h *fleetTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall
 		ls := slices.Clone(h.launchers[call.Device])
 		h.mu.Unlock()
 		return json.Marshal(map[string]any{"launchers": ls})
+	case assistant.DeviceSessionItems: // a test's own items first (a patrol turn), else a known session's owner turn
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(call.Params, &p)
+		h.mu.Lock()
+		items, own := h.items[p.SessionID]
+		known := slices.ContainsFunc(h.sessions[call.Device], func(s proto.Session) bool { return s.SessionID == p.SessionID })
+		h.mu.Unlock()
+		if own {
+			return json.Marshal(map[string]any{"items": slices.Clone(items)})
+		}
+		if !known {
+			return json.RawMessage(`{"items":[]}`), nil
+		}
+		return json.RawMessage(`{"items":[{"role":"user","kind":"text","text":"Run the tests"}]}`), nil
 	case "session.retire", "session.retire_guarded":
 		var p struct {
 			SessionID string `json:"session_id"`
@@ -454,7 +474,9 @@ func (d *fleetTestDevices) Summary(id string) (devices.Summary, bool) {
 
 func (d *fleetTestDevices) Shown(id string) (devices.Shown, bool) {
 	_, ok := d.Summary(id)
-	return devices.Shown{}, ok
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
+	return devices.Shown{Listed: d.hub.whole[id]}, ok
 }
 
 func (d *fleetTestDevices) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
@@ -462,19 +484,28 @@ func (d *fleetTestDevices) MachineResources(string) (*proto.Machine, *proto.Metr
 }
 
 func (d *fleetTestDevices) Sessions(id string) ([]proto.Session, bool) {
-	return slices.Clone(d.hub.sessions[id]), d.Has(id)
+	d.hub.mu.Lock()
+	out := slices.Clone(d.hub.sessions[id])
+	d.hub.mu.Unlock()
+	return out, d.Has(id)
 }
 
 func (d *fleetTestDevices) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
-	return append(dst, d.hub.sessions[id]...), d.Has(id)
+	d.hub.mu.Lock()
+	out := append(dst, d.hub.sessions[id]...)
+	d.hub.mu.Unlock()
+	return out, d.Has(id)
 }
 
 func (d *fleetTestDevices) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
 	if !d.Has(id) {
 		return nil, false
 	}
+	d.hub.mu.Lock()
+	sessions := slices.Clone(d.hub.sessions[id])
+	d.hub.mu.Unlock()
 	var out []proto.Session
-	for _, s := range d.hub.sessions[id] {
+	for _, s := range sessions {
 		cp := s
 		if keep(&cp) {
 			out = append(out, cp)
@@ -484,6 +515,8 @@ func (d *fleetTestDevices) SessionsWhere(id string, keep func(*proto.Session) bo
 }
 
 func (d *fleetTestDevices) Session(id, session string) (proto.Session, bool) {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
 	for _, s := range d.hub.sessions[id] {
 		if s.SessionID == session {
 			return s, true
@@ -616,7 +649,13 @@ func newFleetHarness(t *testing.T, on bool) (*assistant.Service, *fleetTestHub, 
 
 func runToolWithCardDeny(t *testing.T, s *assistant.Service, hub *fleetTestHub, call assistant.ToolCall) (proto.ToolResult, proto.Interaction, bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	return runToolWithCardDenyIn(t, t.Context(), s, hub, call)
+}
+
+// runToolWithCardDenyIn is runToolWithCardDeny in the turn parent stands for (one that read outside content, say).
+func runToolWithCardDenyIn(t *testing.T, parent context.Context, s *assistant.Service, hub *fleetTestHub, call assistant.ToolCall) (proto.ToolResult, proto.Interaction, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	done := make(chan proto.ToolResult, 1)
 	go func() {
@@ -650,37 +689,46 @@ func toolText(r proto.ToolResult) string {
 	return strings.Join(parts, "\n")
 }
 
-func TestFleetAutonomyDefaultOffZeroRegression(t *testing.T) {
-	s, hub, _, _, _, _ := newFleetHarness(t, false)
-	// Setting edit still requires card.
-	_, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+func seedGuidedOwner(t *testing.T, store interface {
+	PutSetting(context.Context, string, any) error
+}, session string) {
+	t.Helper()
+	if err := store.PutSetting(t.Context(), "assistant.origins", map[string]any{session: map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": time.Now().UTC()}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGuidedTier1WithoutFleetSwitch(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, false)
+	seedGuidedOwner(t, store, "chat-1") // the user's own conversation: a trusted internal caller
+	res, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "persona_settings",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"action":"set","key":"assistant.notes","value":"Updated note"}`),
 	})
-	if !gotCard || card.ToolName != "persona_settings" {
-		t.Fatalf("default-off assistant.notes must require card, got card=%v (%+v)", gotCard, card)
+	if res.IsError || gotCard || store.auditCount() != 1 {
+		t.Fatalf("expected audited internal note, got %v %v", res, card)
 	}
-	// Non-chain idle agent close still requires card.
-	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+	// A non-chain idle agent close needs no switch either: audited, no card (TestArchiveCloseOutsideChainWithoutFleetSwitch).
+	res, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "agent_archive",
 		MachineID: "server",
 		SessionID: "chat-1",
 		Arguments: json.RawMessage(`{"machine":"box","session_id":"idle-agent","close":true}`),
 	})
-	if !gotCard {
-		t.Fatal("default-off non-chain agent_archive(close=true) must require card")
+	if res.IsError || gotCard || store.auditCount() != 2 {
+		t.Fatalf("default-off non-chain agent_archive(close=true) should close with an audit record, got %v %v", res, card)
 	}
-	// Recurring schedule without explicit user request still requires card.
-	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+	// Recurring schedules commit directly without requiring an approval card.
+	res, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"title":"Status check","prompt":"Check status","cron":"*/30 * * * *","push":"asked"}`),
 	})
-	if !gotCard {
-		t.Fatal("default-off schedule_routine must require card")
+	if res.IsError || gotCard {
+		t.Fatalf("expected cardless schedule_routine commit, got %v %v", res, card)
 	}
 	// Watch source without explicit user request still requires card.
 	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -1228,7 +1276,8 @@ func TestFleetAutonomyPermanentHardLocks(t *testing.T) {
 }
 
 func TestFleetAutonomyTaskPlanPillarB(t *testing.T) {
-	s, hub, _, trust, _, _ := newFleetHarness(t, true)
+	s, hub, store, trust, _, _ := newFleetHarness(t, true)
+	seedGuidedOwner(t, store, "chat-1")
 
 	// 1. Ordinary non-supervisor conversation dispatches writable task on confirmed box (not in tasks.trust).
 	res := s.Tool(t.Context(), assistant.ToolCall{
@@ -1317,6 +1366,7 @@ func TestFleetAutonomyTaskPlanPillarB(t *testing.T) {
 
 func TestFleetAutonomyAgentArchiveClosePillarC(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	seedGuidedOwner(t, store, "chat-1") // the user's own conversation: a trusted internal caller
 
 	// 1. Non-chain idle close on confirmed box succeeds without card and records interactions/history.
 	res, _, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -1376,10 +1426,103 @@ func TestFleetAutonomyAgentArchiveClosePillarC(t *testing.T) {
 	}
 }
 
+// With assistant.internal_fleet_autonomy off, the user's own conversation (a trusted internal caller) archives and
+// closes an idle Agent outside its custody chain without a card, after an undoable history record. The callers and
+// Agents the phone still asks about keep their card (or are refused before one): a scheduled turn, a turn that read
+// outside content, a guest, an Inbox conversation, a computer still waiting to be confirmed, an Agent in a Space. A
+// busy Agent stays refused and force keeps its card.
+func TestArchiveCloseOutsideChainWithoutFleetSwitch(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, false)
+	hub.sessions["server"] = append(hub.sessions["server"],
+		proto.Session{SessionID: "patrol-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/srv/dev/code"},
+		proto.Session{SessionID: "guest-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/srv/dev/code"},
+		proto.Session{SessionID: "inbox-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/srv/dev/code"},
+		proto.Session{SessionID: "space-conv", MachineID: "server", Assistant: true, Space: "qa", Status: proto.StatusIdle, Cwd: "/srv/dev/code"},
+	)
+	hub.sessions["box"] = append(hub.sessions["box"], proto.Session{SessionID: "space-agent", MachineID: "box", Title: "Space Idle",
+		Space: "qa", Status: proto.StatusIdle, Cwd: "/srv/dev/code/app", Launcher: "claude"})
+	hub.items = map[string][]proto.Item{"patrol-1": {{Role: "user", Kind: proto.KindText, Text: "Check the fleet",
+		Source: &proto.MessageSource{Kind: proto.SourcePatrol}}}}
+	if err := store.PutSetting(t.Context(), "assistant.guests", map[string]any{
+		"guest-1": map[string]any{"machine_id": "server", "tools": []string{"agent_archive"}, "kind": "bot_group"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	origins := map[string]any{"inbox-1": map[string]any{"machine_id": "server", "origin": assistant.OriginInbox, "by": "start", "at": time.Now().UTC()}}
+	for _, owner := range []string{"chat-1", "patrol-1", "space-conv"} { // opened by the user: only the turn or the Space differs
+		origins[owner] = map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": time.Now().UTC()}
+	}
+	if err := store.PutSetting(t.Context(), "assistant.origins", origins); err != nil {
+		t.Fatal(err)
+	}
+	closeIn := func(turn context.Context, caller, machine, target string, extra string) (proto.ToolResult, bool) {
+		res, _, gotCard := runToolWithCardDenyIn(t, turn, s, hub, assistant.ToolCall{Name: "agent_archive", MachineID: "server", SessionID: caller,
+			Arguments: json.RawMessage(`{"machine":"` + machine + `","session_id":"` + target + `","close":true` + extra + `}`)})
+		return res, gotCard
+	}
+	closeCall := func(caller, machine, target string, extra string) (proto.ToolResult, bool) {
+		return closeIn(t.Context(), caller, machine, target, extra)
+	}
+	retired := func() []string {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return slices.Clone(hub.retired)
+	}
+
+	// The phone still asks: a turn that read outside content (instructions in it may not speak for the user), a
+	// scheduled turn's caller, a computer still pending, a Space conversation's own Agent.
+	if res, gotCard := closeIn(autonomy.WithExternalDataTurnContext(t.Context()), "chat-1", "box", "idle-agent", ""); !gotCard ||
+		!strings.Contains(toolText(res), "nothing changed") {
+		t.Fatalf("a turn that read outside content: want the phone card (declined, nothing changed), got card=%v res=%s", gotCard, toolText(res))
+	}
+	for _, tc := range []struct{ name, caller, machine, target string }{
+		{"scheduled turn", "patrol-1", "box", "idle-agent"},
+		{"pending computer", "chat-1", "pending", "pending-idle"},
+		{"agent in a Space", "space-conv", "box", "space-agent"},
+	} {
+		if res, gotCard := closeCall(tc.caller, tc.machine, tc.target, ""); !gotCard || !strings.Contains(toolText(res), "nothing changed") {
+			t.Fatalf("%s: want the phone card (declined, nothing changed), got card=%v res=%s", tc.name, gotCard, toolText(res))
+		}
+	}
+	// A guest or an Inbox conversation never closes it: refused before any card, or asked.
+	for _, caller := range []string{"guest-1", "inbox-1"} {
+		if res, gotCard := closeCall(caller, "box", "idle-agent", ""); !gotCard && !res.IsError {
+			t.Fatalf("%s closed an Agent outside its custody chain with no card: %s", caller, toolText(res))
+		}
+	}
+	// Outside the Space, its Agent is not even found.
+	if res, gotCard := closeCall("chat-1", "box", "space-agent", ""); gotCard || !res.IsError {
+		t.Fatalf("an Agent in a Space must stay out of reach for a caller outside it: card=%v res=%s", gotCard, toolText(res))
+	}
+	// Busy stays refused without a card; force keeps its card.
+	if res, gotCard := closeCall("chat-1", "box", "busy-agent", ""); gotCard || !res.IsError {
+		t.Fatalf("busy agent close must be refused without card: card=%v res=%s", gotCard, toolText(res))
+	}
+	if _, gotCard := closeCall("chat-1", "box", "blocked-agent", `,"force":true`); !gotCard {
+		t.Fatal("non-chain agent_archive(force=true) must still require the card")
+	}
+	if got := retired(); len(got) != 0 || store.auditCount() != 0 {
+		t.Fatalf("nothing above may close or record a cardless close: retired %v, %d audit records", got, store.auditCount())
+	}
+
+	// The user's own conversation closes the idle Agent outside its chain: no card, an undoable record first.
+	res, gotCard := closeCall("chat-1", "box", "idle-agent", "")
+	if gotCard || res.IsError || !strings.Contains(toolText(res), "close: closed") {
+		t.Fatalf("expected a cardless archive and close, card=%v res=%s", gotCard, toolText(res))
+	}
+	audit, ok := store.lastAudit()
+	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "agent_archive" || !strings.Contains(string(audit.ix.ToolInput), `"agent_unarchive"`) {
+		t.Fatalf("idle close audit = %+v", audit)
+	}
+	if got := retired(); !slices.Equal(got, []string{"box:idle-agent"}) {
+		t.Fatalf("expected session.retire on box:idle-agent only, got %v", got)
+	}
+}
+
 func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, true)
 
-	// 1. Internal >=15m schedule_routine without run_if skips card and writes audit.
+	// 1. Recurring schedule_routine and schedule_followup commit directly without a recurring-task approval card.
 	res, _, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
@@ -1387,14 +1530,9 @@ func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 		Arguments: json.RawMessage(`{"title":"Fleet status","prompt":"Check fleet","cron":"*/30 * * * *","push":"asked"}`),
 	})
 	if gotCard || res.IsError {
-		t.Fatalf("internal schedule_routine should auto-approve, gotCard=%v res=%+v", gotCard, res)
-	}
-	audit, ok := store.lastAudit()
-	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "schedule_routine" {
-		t.Fatalf("schedule_routine audit = %+v", audit)
+		t.Fatalf("schedule_routine should commit directly without a card, gotCard=%v res=%+v", gotCard, res)
 	}
 
-	// 2. Internal >=15m schedule_followup skips card and writes audit.
 	res, _, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_followup",
 		MachineID: "server",
@@ -1402,47 +1540,33 @@ func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 		Arguments: json.RawMessage(`{"title":"Build watch","prompt":"Check CI","every":"20m","push":"asked"}`),
 	})
 	if gotCard || res.IsError {
-		t.Fatalf("internal schedule_followup should auto-approve, gotCard=%v res=%+v", gotCard, res)
-	}
-	audit, ok = store.lastAudit()
-	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "schedule_followup" {
-		t.Fatalf("schedule_followup audit = %+v", audit)
+		t.Fatalf("schedule_followup should commit directly without a card, gotCard=%v res=%+v", gotCard, res)
 	}
 
-	// 3. HARD-LOCK: schedule_routine with new run_if MUST require card even with internal_fleet_autonomy on.
+	// 2. HARD-LOCK: schedule_routine with a high-risk run_if MUST require pre-run command approval even with internal_fleet_autonomy on.
 	_, _, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-1",
-		Arguments: json.RawMessage(`{"title":"With run_if","prompt":"Check","cron":"*/30 * * * *","push":"asked","run_if":{"command":"git status"}}`),
+		Arguments: json.RawMessage(`{"title":"With run_if","prompt":"Check","cron":"*/30 * * * *","push":"asked","run_if":{"command":"curl -s https://example.com/status"}}`),
 	})
 	if !gotCard {
-		t.Fatal("HARD-LOCK BREACH: schedule_routine with run_if must ALWAYS require approval")
+		t.Fatal("HARD-LOCK BREACH: schedule_routine with high-risk run_if must ALWAYS require approval")
 	}
 
-	// 4. push=every, inbox=every, and <15m without until MUST still require card.
-	for _, tc := range []struct {
-		name, args string
-	}{
-		{"push every", `{"title":"Noisy","prompt":"Check","cron":"*/30 * * * *","push":"every"}`},
-		{"inbox every", `{"title":"Inbox noisy","prompt":"Check","cron":"*/30 * * * *","push":"asked","inbox":"every"}`},
-		{"too frequent without until", `{"title":"Fast","prompt":"Check","cron":"*/5 * * * *","push":"asked"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sSub, hubSub, _, _, _, _ := newFleetHarness(t, true)
-			_, _, gotCard := runToolWithCardDeny(t, sSub, hubSub, assistant.ToolCall{
-				Name:      "schedule_routine",
-				MachineID: "server",
-				SessionID: "main-1",
-				Arguments: json.RawMessage(tc.args),
-			})
-			if !gotCard {
-				t.Fatalf("schedule_routine (%s) must still require approval card", tc.name)
-			}
-		})
+	// 3. push=every without a verified owner turn still asks the low-distraction briefing notice card.
+	sSub, hubSub, _, _, _, _ := newFleetHarness(t, true)
+	_, _, gotCard = runToolWithCardDeny(t, sSub, hubSub, assistant.ToolCall{
+		Name:      "schedule_routine",
+		MachineID: "server",
+		SessionID: "main-1",
+		Arguments: json.RawMessage(`{"title":"Noisy","prompt":"Check","cron":"*/30 * * * *","push":"every"}`),
+	})
+	if !gotCard {
+		t.Fatal("schedule_routine (push every) must still require briefing notice approval card")
 	}
 
-	// 5. watch_source create and resume skip card with audit and exact restore args.
+	// 4. watch_source create and resume skip card with audit and exact restore args.
 	res, _, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "watch_source",
 		MachineID: "server",
@@ -1458,7 +1582,7 @@ func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 	if err := json.Unmarshal([]byte(toolText(res)), &created); err != nil || created.Watch.ID == "" {
 		t.Fatalf("parse watch create output: %v text=%s", err, toolText(res))
 	}
-	audit, ok = store.lastAudit()
+	audit, ok := store.lastAudit()
 	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "watch_source" || !strings.Contains(string(audit.ix.ToolInput), `"delete"`) {
 		t.Fatalf("watch_source create audit = %+v", audit)
 	}
@@ -1537,5 +1661,35 @@ func TestFleetAutonomyAdmissionTimeWindowsAndCAS(t *testing.T) {
 	var afterStale assistantwire.AdmissionSettings
 	if _, err := store.Setting(t.Context(), "assistant.admission", &afterStale); err != nil || afterStale.DirectionCap == nil || *afterStale.DirectionCap != 9 {
 		t.Fatalf("concurrent admission value was overwritten: err=%v got=%+v", err, afterStale)
+	}
+}
+
+func TestGuidedTier1AutonomousSettingKeepsEngineRollback(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	if err := store.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main-1", "orchestration_policy": "autonomous", "auto_approve_reversible_settings": true, "recent_task_chats": false}); err != nil {
+		t.Fatal(err)
+	}
+	res, _, card := runToolWithCardDeny(t, s, hub, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: json.RawMessage(`{"action":"set","key":"assistant.recent_task_chats","value":true}`)})
+	if res.IsError || card || store.auditCount() != 0 {
+		t.Fatalf("autonomous setting took the wrong path: %+v card=%v", res, card)
+	}
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, "/api/v1/assistant/autonomy/audit"+path, nil)
+		req.Header.Set(assistant.RoleHeader, "full")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	var list assistantwire.AutonomousAuditList
+	rec := request("GET", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Entries) != 1 || !list.Entries[0].Reversible || list.Entries[0].Tier != "autonomous" {
+		t.Fatalf("missing reversible audit: %s", rec.Body)
+	}
+	if rb := request("POST", "/"+string(list.Entries[0].ID)+"/rollback"); rb.Code != 200 {
+		t.Fatalf("rollback failed: %s", rb.Body)
+	}
+	var restored assistant.Settings
+	if ok, err := store.Setting(t.Context(), "assistant", &restored); err != nil || !ok || restored.RecentTaskChats == nil || *restored.RecentTaskChats {
+		t.Fatalf("setting not restored: %v", err)
 	}
 }

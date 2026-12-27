@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDataType
@@ -838,6 +839,7 @@ object JChipTokens {
     val iconSize = 15.dp
     val iconGap = 5.dp
     val countGap = 5.dp
+    const val secondaryAlpha = 0.8f
 }
 
 /**
@@ -877,6 +879,14 @@ fun JChip(
     countTone: Status? = null,
     /** Gives a standalone chip an opaque surface using its usual style colors. */
     opaque: Boolean = false,
+    /** Secondary inline detail beside [text] (e.g. a pluralized hidden count); stays single-line while [text] ellipsizes first. */
+    secondaryText: String? = null,
+    /** Whether the trailing × button accepts taps; false disables clicks while an action is in flight. */
+    removeEnabled: Boolean = true,
+    /** Replaces the trailing × with a compact spinner while the removal action is saving. */
+    removeBusy: Boolean = false,
+    /** Optional test tag for the trailing × button. */
+    removeTestTag: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val style = PersonaTheme.style
@@ -927,15 +937,42 @@ fun JChip(
             Spacer(Modifier.width(JChipTokens.countGap))
             Text("$it", style = PersonaTheme.type.micro, color = if (selected && style != AppStyle.Board) ink else palette.ink3, maxLines = 1, softWrap = false)
         }
+        secondaryText?.let { detail ->
+            Spacer(Modifier.width(JChipTokens.countGap))
+            Text(
+                detail,
+                style = PersonaTheme.type.micro,
+                color = if (selected && style != AppStyle.Board) ink else ink.copy(alpha = JChipTokens.secondaryAlpha),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
         trailingIcon?.let {
             Spacer(Modifier.width(JChipTokens.iconGap))
             JIcon(it, null, size = JChipTokens.iconSize, tint = ink)
         }
         onRemove?.let { remove ->
             Spacer(Modifier.width(Tokens.Space.xs))
-            Box(Modifier.minimumInteractiveComponentSize().clip(CircleShape).clickable(role = Role.Button, onClick = remove)
-                .semantics { removeLabel?.let { contentDescription = it } }, contentAlignment = Alignment.Center) {
-                JIcon(persona.core.designsystem.icons.PersonaIcons.close, null, size = JChipTokens.iconSize, tint = ink)
+            val removeInteractive = removeEnabled && !removeBusy
+            Box(
+                Modifier
+                    .then(if (removeTestTag != null) Modifier.testTag(removeTestTag) else Modifier)
+                    .sizeIn(minWidth = Tokens.MinTouch.android, minHeight = Tokens.MinTouch.android)
+                    .clip(CircleShape)
+                    .clickable(enabled = removeInteractive, role = Role.Button, onClick = remove)
+                    .semantics { removeLabel?.let { contentDescription = it } },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (removeBusy) {
+                    JSpinner(Modifier.size(JChipTokens.iconSize), color = ink, stroke = SpinnerTokens.compactStroke)
+                } else {
+                    JIcon(
+                        persona.core.designsystem.icons.PersonaIcons.close,
+                        null,
+                        size = JChipTokens.iconSize,
+                        tint = if (removeEnabled) ink else palette.ink3,
+                    )
+                }
             }
         }
     }
@@ -963,10 +1000,10 @@ fun JBadge(count: Int, modifier: Modifier = Modifier, text: String? = null) {
     ) { Text(label, style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.Bold, fontSize = androidx.compose.ui.unit.TextUnit(11f, androidx.compose.ui.unit.TextUnitType.Sp), lineHeight = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.needsYou.onDot, maxLines = 1) }
 }
 
-/** A small static label such as "Draft", "Demo", "Read-only". */
+/** A small static label such as "Draft", "Demo", "Read-only", optionally led by a decorative [icon]. */
 @Composable
-fun JTag(text: String, modifier: Modifier = Modifier, status: Status? = null) =
-    JTagColored(text, modifier, status?.let { PersonaTheme.palette.status(it) })
+fun JTag(text: String, modifier: Modifier = Modifier, status: Status? = null, icon: PhIcon? = null) =
+    JTagColored(text, modifier, status?.let { PersonaTheme.palette.status(it) }, icon = icon)
 
 /**
  * A small label in a role colour ([Tone]): an extension's badge ("Valid", "Expiring soon"). [animated]: drawn again with another tone
@@ -982,7 +1019,13 @@ fun JTag(text: String, hue: JHue, modifier: Modifier = Modifier, animated: Boole
     JTagColored(text, modifier, PersonaTheme.palette.hue(hue), animated)
 
 @Composable
-internal fun JTagColored(text: String, modifier: Modifier, tone: StatusColors?, animated: Boolean = false) {
+internal fun JTagColored(
+    text: String,
+    modifier: Modifier,
+    tone: StatusColors?,
+    animated: Boolean = false,
+    icon: PhIcon? = null,
+) {
     val palette = PersonaTheme.palette
     val shape = RoundedCornerShape(if (PersonaTheme.style == AppStyle.Board) 4.dp else 6.dp.corner)
     val style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold)
@@ -992,7 +1035,23 @@ internal fun JTagColored(text: String, modifier: Modifier, tone: StatusColors?, 
         val spec: AnimationSpec<Color> = if (PersonaTheme.reduceMotion) snap() else tween(PersonaTheme.motion.standard)
         ink = animateColorAsState(ink, spec, label = "tag ink").value
         fill = animateColorAsState(fill, spec, label = "tag fill").value
-        Box(modifier.clip(shape).drawBehind { drawRect(fill) }.padding(TagPadding)) { JChangingText(text, style = style, color = ink) }
+        Row(
+            modifier.clip(shape).drawBehind { drawRect(fill) }.padding(TagPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+        ) {
+            icon?.let { JIcon(it, null, size = Tokens.Size.markXS, tint = ink, decorative = true) }
+            JChangingText(text, style = style, color = ink)
+        }
+    } else if (icon != null) {
+        Row(
+            modifier.clip(shape).background(fill).padding(TagPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+        ) {
+            JIcon(icon, null, size = Tokens.Size.markXS, tint = ink, decorative = true)
+            Text(text, style = style, color = ink, maxLines = 1, softWrap = false)
+        }
     } else Text(text, style = style, color = ink, maxLines = 1, modifier = modifier.clip(shape).background(fill).padding(TagPadding))
 }
 

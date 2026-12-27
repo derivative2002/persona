@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,7 +32,7 @@ read line
 printf '%s\n' '{"type":"system","subtype":"init"}'
 sleep 30
 `)
-			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, claudeModelVars...) {
+			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 				t.Setenv(k, "")
 			}
 			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
@@ -60,7 +63,7 @@ sleep 30
 			defer n.stopAssistant(id)
 
 			n.mu.Lock()
-			p := n.procs[id]
+			p := n.processes.Session(id)
 			n.mu.Unlock()
 			if p == nil {
 				t.Fatal("expected running claude process")
@@ -127,7 +130,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 				t.Fatal("claude process was spawned despite unresolvable tier")
 			}
 			n.mu.Lock()
-			procCount := len(n.procs)
+			procCount := n.processes.Count()
 			n.mu.Unlock()
 			if procCount != 0 {
 				t.Fatalf("expected 0 tracked procs, got %d", procCount)

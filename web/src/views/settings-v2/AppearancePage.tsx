@@ -17,12 +17,17 @@ import {
   AgentIconStyleRows,
   ChatWidthRows,
   ConversationTopicsBarRow,
+  MessageReactionsRow,
+  DirectionsCountRow,
+  DirectionsOrderRow,
   FontRows,
   NavRailSideRow,
   PhoneNavRow,
   RecentChatsRow,
+  ReplyHighlightRow,
   SidebarConversationTreeRow,
   SidebarIconsRow,
+  SidebarTimeSortRow,
   SidebarUsageRow,
   SurfaceStyleRow,
   TextSizeRow,
@@ -35,6 +40,8 @@ import { ConversationPreview } from "../settings/AppearanceVisualPreviews";
 import { CompactRowHints, Group, Row, Switch } from "../settings/SettingsParts";
 import { SidebarNavVisibilityGroup } from "../settings/SidebarNavVisibility";
 import { SidebarPagesGroup } from "../settings/SidebarPages";
+import { SettledFeatureSetting } from "../settings/SettledFeatureSetting";
+import { PreferenceScopeControls } from "../settings/PreferenceScopeControls";
 import { UsageSettingsRow } from "../settings/UsageSettingsRow";
 import { WebShellPicker } from "../settings/WebShellPicker";
 import { AppearanceCustomizationSection } from "./AppearanceCustomization";
@@ -51,7 +58,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
   return (
     <>
       <Group title={t("settings.appearance")} anchor="appearance">
-        <div className="flex gap-2 p-3" data-settings-row="theme">
+        <div className="flex flex-wrap gap-2 p-3" data-settings-row="theme">
           {themes.map((th) => (
             <button
               key={th.k}
@@ -67,6 +74,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         </div>
         <ToneRow />
         <ThemeColorPicker />
+        <ReplyHighlightRow />
         <ExtensionThemePicker />
         <SurfaceStyleRow />
         <WebShellPicker />
@@ -96,17 +104,22 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
       <SidebarPagesGroup />
       <SidebarNavVisibilityGroup />
 
-      <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
+      <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav" collapsible>
         <AgentIconStyleRows />
         <SidebarIconsRow />
+        <DirectionsCountRow />
+        <DirectionsOrderRow />
         <RecentChatsRow />
+        <SidebarTimeSortRow />
         <SidebarConversationTreeRow />
+        <SettledFeatureSetting target="appearance.sidebar-keep-place" />
         <SidebarUsageRow />
         <UsageSettingsRow />
         <PhoneNavRow />
         <div>
           <CompactRowHints.Provider value={false}>
             <ConversationTopicsBarRow />
+            <MessageReactionsRow />
             <NavRailSideRow />
           </CompactRowHints.Provider>
           <ConversationPreview />
@@ -125,9 +138,11 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         </Row>
       </Group>
 
-      <Group title={t("ui-look.turn_loading")} anchor="turn-loading">
+      <Group title={t("ui-look.turn_loading")} anchor="turn-loading" collapsible>
         <TurnLoadingStyleRows />
       </Group>
+
+      <PreferenceScopeControls />
 
       <AppearanceCustomizationSection />
     </>

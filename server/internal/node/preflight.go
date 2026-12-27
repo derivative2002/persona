@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -520,23 +521,13 @@ func fullDiskAccessForEnv(env preflightEnv, lang i18n.Lang) string {
 }
 
 // protectedFolderTop is the protected folder's stable directory name (Desktop, Documents, Downloads), "" when none.
-// The display name is chosen only at the report boundary.
 func protectedFolderTop(path, home string) string {
-	rel, err := filepath.Rel(home, path)
-	if home == "" || err != nil || strings.HasPrefix(rel, "..") {
-		return ""
-	}
-	top, _, _ := strings.Cut(rel, string(filepath.Separator))
-	if _, ok := protectedDirs[top]; !ok {
-		return ""
-	}
-	return top
+	return machinefile.ProtectedFolderTop(path, home)
 }
 
 // protectedFolderOf names the protected folder (Desktop, Documents, Downloads) path is in, "" when none.
-// Its legacy Chinese result also serves explainDenied in files.go, so that shared behavior stays unchanged.
 func protectedFolderOf(path, home string) string {
-	return protectedDirs[protectedFolderTop(path, home)]
+	return machinefile.ProtectedFolderLabel(machinefile.ProtectedFolderTop(path, home))
 }
 
 // preflightEnv is how the preflight runs and what its words depend on.

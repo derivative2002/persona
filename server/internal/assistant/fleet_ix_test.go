@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -106,8 +107,7 @@ func TestWaitInteractionResolved(t *testing.T) {
 	if !ft.hubCards()[ix.ID] || len(ft.toldOf(assistantwire.EventFleetResolved)) != 0 {
 		t.Fatalf("expected the Hub to hold %s before answering, told %s", ix.ID, ft.toldText())
 	}
-	allow := true
-	if err := s.resolve("ix_1", proto.Resolution{Allow: &allow}); err != nil {
+	if err := s.resolve("ix_1", proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	select {
@@ -389,42 +389,31 @@ func TestWorkCardBypassesUnroutedInternalAgentHold(t *testing.T) {
 
 // ---- resumable cards ----
 
-type overlappingAdmissionStore struct {
-	*fleetMem
-	mu         sync.Mutex
-	reads      int
-	firstRead  chan struct{}
-	secondRead chan struct{}
-	unblock    chan struct{}
-}
-
-func (s *overlappingAdmissionStore) InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error) {
-	s.mu.Lock()
-	s.reads++
-	n := s.reads
-	if n == 1 {
-		close(s.firstRead)
-	} else if n == 2 {
-		close(s.secondRead)
-	}
-	s.mu.Unlock()
-	if n == 1 {
-		select {
-		case <-s.unblock:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return s.fleetMem.InteractionRecord(ctx, id)
-}
-
 func TestConcurrentFirstCreatesShareOneAdmission(t *testing.T) {
-	store := &overlappingAdmissionStore{
-		fleetMem: newFleetMem(), firstRead: make(chan struct{}),
-		secondRead: make(chan struct{}), unblock: make(chan struct{}),
-	}
+	m, firstRead, secondRead, unblock := newFleetMem(), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	reads := 0
+	store := &fleetOver{fleetMem: m, interactionRecord: func(ctx context.Context, id string) (*db.InteractionRecord, error) {
+		mu.Lock()
+		reads++
+		n := reads
+		if n == 1 {
+			close(firstRead)
+		} else if n == 2 {
+			close(secondRead)
+		}
+		mu.Unlock()
+		if n == 1 {
+			select {
+			case <-unblock:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return m.InteractionRecord(ctx, id)
+	}}
 	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(store.unblock) }) }
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
 	defer release()
 	ft := newFleetTestOn(t, store)
 	ix := resumable("ix_concurrent_first_create")
@@ -439,7 +428,7 @@ func TestConcurrentFirstCreatesShareOneAdmission(t *testing.T) {
 		results <- result{r, err}
 	}()
 	select {
-	case <-store.firstRead:
+	case <-firstRead:
 	case <-time.After(time.Second):
 		t.Fatal("the first create did not reach its occurrence-history read")
 	}
@@ -448,15 +437,14 @@ func TestConcurrentFirstCreatesShareOneAdmission(t *testing.T) {
 		results <- result{r, err}
 	}()
 	select {
-	case <-store.secondRead:
+	case <-secondRead:
 		release()
 		t.Fatal("a concurrent first create passed the history check before the first create registered")
 	case <-time.After(75 * time.Millisecond):
 	}
 	release()
 	ft.waitPending(1)
-	allow := true
-	if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+	if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -487,8 +475,7 @@ func TestResumableSurvivesNodeRestart(t *testing.T) {
 	go func() { r, _ := s.waitInteraction(context.Background(), resumable("ix_r")); second <- r }()
 	time.Sleep(20 * time.Millisecond)
 	ft.waitPending(1) // the same card, not a second one
-	yes := true
-	if err := s.resolve("ix_r", proto.Resolution{Allow: &yes}); err != nil {
+	if err := s.resolve("ix_r", proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -505,24 +492,34 @@ func TestResumableSurvivesNodeRestart(t *testing.T) {
 	}
 }
 
-// Answered while no node was there: the hook that comes back reads the answer.
+// Answered while no node was there: the hook that comes back reads the answer. A second card of the same tool call has
+// the same creation time: under the same id it is given that answer too, under its own it waits for its own.
 func TestResumableAnsweredDuringGap(t *testing.T) {
-	ft := newFleetTest(t)
-	s := ft.s
+	ft, ix := newFleetTest(t), resumable("ix_g")
+	ix.CreatedAt = time.Now().UTC()
 	ctx, nodeGone := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { _, _ = s.waitInteraction(ctx, resumable("ix_g")); close(done) }()
+	go func() { _, _ = ft.s.waitInteraction(ctx, ix); close(done) }()
 	ft.waitPending(1)
 	nodeGone()
 	<-done
-	no := false
-	if err := s.resolve("ix_g", proto.Resolution{Allow: &no, Message: "不行"}); err != nil {
+	if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: proto.Bool(true), Message: "可以"}); err != nil {
 		t.Fatal(err)
 	}
 	ft.waitPending(0)
-	r, err := s.waitInteraction(context.Background(), resumable("ix_g"))
-	if err != nil || r.Allow == nil || *r.Allow || r.Message != "不行" {
+	ix.Summary = "another question about the same call"
+	if r, err := ft.s.waitInteraction(context.Background(), ix); err != nil || r.Allow == nil || !*r.Allow || r.Message != "可以" {
 		t.Fatalf("got %+v %v", r, err)
+	}
+	ix.ID = "ix_g_second"
+	own := make(chan proto.Resolution, 1)
+	go func() { r, _ := ft.s.waitInteraction(context.Background(), ix); own <- r }()
+	ft.waitPending(1)
+	if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: proto.Bool(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-own; r.Allow == nil || *r.Allow {
+		t.Fatalf("the second card got %+v, want its own refusal", r)
 	}
 }
 
@@ -549,8 +546,7 @@ func TestResumableReusedIDDoesNotInheritAnotherOccurrence(t *testing.T) {
 				ft.s.record(old)
 			case "resolved":
 				ft.s.record(old)
-				allow := true
-				if err := ft.st.FinishInteraction(context.Background(), old.ID, "resolved", &proto.Resolution{Allow: &allow}); err != nil {
+				if err := ft.st.FinishInteraction(context.Background(), old.ID, "resolved", &proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -608,8 +604,7 @@ func TestNodeLifecycleEventRejectsDifferentOccurrence(t *testing.T) {
 				t.Fatalf("the original waiter ended on another occurrence's %s: %+v", event, got)
 			default:
 			}
-			deny := false
-			if err := ft.s.resolve(original.ID, proto.Resolution{Allow: &deny}); err != nil {
+			if err := ft.s.resolve(original.ID, proto.Resolution{Allow: proto.Bool(false)}); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -688,8 +683,7 @@ func TestOldLocalCompletionCannotFinalizeReplacement(t *testing.T) {
 	ft.s.fleet.mu.Lock()
 	ft.s.ixMapLocked()[original.ID] = p
 	ft.s.fleet.mu.Unlock()
-	allow := true
-	if err := ft.s.resolve(original.ID, proto.Resolution{Allow: &allow}); err != nil {
+	if err := ft.s.resolve(original.ID, proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatal(err)
 	}
 	rec, err := ft.st.InteractionRecord(context.Background(), replacement.ID)
@@ -852,8 +846,7 @@ func TestResumableSurvivesAManagerRestart(t *testing.T) {
 	second := make(chan proto.Resolution, 1)
 	go func() { r, _ := s2.waitInteraction(context.Background(), resumable("ix_m")); second <- r }()
 	time.Sleep(50 * time.Millisecond)
-	yes := true
-	if err := s2.resolve("ix_m", proto.Resolution{Allow: &yes}); err != nil {
+	if err := s2.resolve("ix_m", proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatal(err)
 	}
 	if r := <-second; r.Allow == nil || !*r.Allow {
@@ -904,12 +897,12 @@ func TestFinishPreparedCannotFinishReplacement(t *testing.T) {
 	first.CreatedAt = time.Now().UTC()
 	second := first
 	second.CreatedAt = first.CreatedAt.Add(time.Second)
-	old := &pending{ix: first, done: make(chan proto.Resolution, 1), prepared: &preparedApproval{
-		result: proto.Resolution{Dismiss: true},
+	old := &pending{ix: first, done: make(chan proto.Resolution, 1), prepared: &approvaldurable.Prepared{
+		Result: proto.Resolution{Dismiss: true},
 	}}
 	replacement := &pending{ix: second, done: make(chan proto.Resolution, 1)}
 	putPending(ft.s, replacement)
-	if err := ft.s.finishPrepared(old, "expired"); err != nil {
+	if err := resolveFlow.FinishPrepared(resolvePortFor(ft.s), old, "expired"); err != nil {
 		t.Fatal(err)
 	}
 	ft.s.fleet.mu.Lock()
@@ -996,8 +989,7 @@ func TestNodeRequestResumes(t *testing.T) {
 	ft.waitPending(1)
 	second := ask(context.Background())
 	time.Sleep(20 * time.Millisecond)
-	yes := true
-	if err := ft.s.resolve("ix_b", proto.Resolution{Allow: &yes}); err != nil {
+	if err := ft.s.resolve("ix_b", proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -1049,8 +1041,7 @@ func TestResumableReclaimedAsTheGraceEnds(t *testing.T) {
 	}
 	back := make(chan proto.Resolution, 1)
 	go func() { r, _ := s.waitInteraction(context.Background(), resumable("ix_e")); back <- r }()
-	yes := true
-	if err := s.resolve("ix_e", proto.Resolution{Allow: &yes}); !errors.Is(err, errNotPending) {
+	if err := s.resolve("ix_e", proto.Resolution{Allow: proto.Bool(true)}); !errors.Is(err, errNotPending) {
 		t.Fatalf("an answer while the grace end is written: %v", err)
 	}
 	time.Sleep(50 * time.Millisecond) // the hook is back before the write returns
@@ -1140,27 +1131,27 @@ func TestCardCancelledWhileToldLeavesNoCardOnTheHub(t *testing.T) {
 	waitFor(t, "the hub to hold no card", func() bool { return len(ft.hubCards()) == 0 })
 }
 
-// hookedHub is a fake hub that runs hook (when set) before it takes each tell, so a test can have something happen
-// right before the hub gets a card or its end.
+// hookedHub is the fake hub's tell, through a hubOver: it runs hook (when set) before the fake hub takes each tell, so a
+// test can have something happen right before the hub gets a card or its end.
 type hookedHub struct {
-	*fakeHub
-	hook func(event string, params any)
+	fakeHub *fakeHub
+	hook    func(event string, params any)
 }
 
-func (h *hookedHub) Tell(event string, params any) error {
+func (h *hookedHub) tell(event string, params any) error {
 	if h.hook != nil {
 		h.hook(event, params)
 	}
 	return h.fakeHub.Tell(event, params)
 }
 
-// newHookedFleet is newFleetTestNoStore on a hookedHub.
+// newHookedFleet is newFleetTestNoStore on a fake hub whose tells go through a hookedHub.
 func newHookedFleet(t *testing.T) (*fleetTest, *hookedHub) {
 	t.Helper()
 	h := &hookedHub{fakeHub: newFakeHub()}
 	d := newFleetDevs()
 	d.add("mac", "Mac")
-	s := New(Options{Hub: h, Logf: testLogf(t), Devices: d})
+	s := New(Options{Hub: &hubOver{Hub: h.fakeHub, tell: h.tell}, Logf: testLogf(t), Devices: d})
 	return &fleetTest{t: t, s: s, d: d, f: h.fakeHub}, h
 }
 
@@ -1325,8 +1316,7 @@ func TestCommandInputCardInTheOwnersLanguage(t *testing.T) {
 func TestCommandInputAnswerGoesToTheNode(t *testing.T) {
 	ft, n := newCardFleet(t, false)
 	listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
-	yes := true
-	if err := ft.s.resolve("ci_0123456789abcdef", proto.Resolution{Allow: &yes,
+	if err := ft.s.resolve("ci_0123456789abcdef", proto.Resolution{Allow: proto.Bool(true),
 		Values: map[string]string{proto.CommandInputField: "test-code-123"}}); err != nil {
 		t.Fatal(err)
 	}

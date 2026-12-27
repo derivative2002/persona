@@ -6,6 +6,9 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // AuthErrorWords are the words of a model service that refused a request because of sign-in, the key, billing, the
@@ -58,9 +61,6 @@ func containsAny(s string, words []string) bool {
 // case: matched against lower-cased text.
 var toolSearchWords = []string{"toolsearch is not supported", "defer_loading", "tool_reference", "tool_search", "tool search"}
 
-// badRequest is an HTTP 400 in an error's words. Compiled on first use (see usageLimitLine).
-var badRequest = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\b400\b`) })
-
 // ToolSearchRefused: text, the words of a turn that failed, is an endpoint refusing Claude Code's tool search (#10365):
 // a 400, or a gateway's "not representable", that names it, as "API Error: 400 request is not representable on this
 // edge: ToolSearch is not supported on this endpoint (defer_loading:true, tool_search_*, tool_reference)" or "400
@@ -68,7 +68,7 @@ var badRequest = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompil
 // The node resends such a turn once with every tool loaded; the hub gives what is left its own code.
 func ToolSearchRefused(text string) bool {
 	t := strings.ToLower(text)
-	if !strings.Contains(t, "not representable") && !badRequest().MatchString(t) {
+	if !strings.Contains(t, "not representable") && !httpstatus.Has(t, "400") {
 		return false
 	}
 	return containsAny(t, toolSearchWords)
@@ -88,6 +88,75 @@ var ImageLimitErrorWords = []string{
 // ImageLimitErrorText reports whether a failed turn's error text describes an image-limit failure (#13045).
 func ImageLimitErrorText(text string) bool {
 	return containsAny(strings.ToLower(text), ImageLimitErrorWords)
+}
+
+// inlineMediaBudgetRe matches Antigravity's pre-request inline media budget errors (#32515), where accumulated mixed
+// video/image/media history exceeds the 24 MiB (25,165,824 B) inline media limit and blocks both ordinary sends and
+// in-place /compact context summarization. Case-insensitive so callers like modelretry stay zero-allocation.
+var inlineMediaBudgetRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)mediaresolve:[^\n]*(?:inline media budget exceeded|request media exceeds limit)|request inline media budget exceeded|request media exceeds limit\s+\d+`)
+})
+
+// inlineMediaBudgetCanonicalLineRe matches an unprefixed runtime error line emitted directly as a turn's sole text,
+// without matching ordinary prose that merely quotes or discusses the error.
+var inlineMediaBudgetCanonicalLineRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)^(?:(?:pre-invocation hook:[^\n]*:\s*)?(?:resolving message\[\d+\]\s+media:\s*)?mediaresolve:|request inline media budget exceeded\b)[^\n]*(?:inline media budget exceeded|request media exceeds limit)[^\n]*$`)
+})
+
+// InlineMediaBudgetErrorText reports whether a failed turn's error text describes an inline media budget failure (#32515).
+func InlineMediaBudgetErrorText(text string) bool {
+	t := strings.TrimSpace(text)
+	// Every alternative holds "media" (whose letters fold only within ASCII), so most texts never reach the matcher.
+	return hasFoldASCII(t, "media") && inlineMediaBudgetRe().MatchString(t)
+}
+
+// hasFoldASCII reports whether text holds the lowercase ASCII word, in either case, without lowering a copy of text.
+func hasFoldASCII(text, lower string) bool {
+	for i := 0; i+len(lower) <= len(text); i++ {
+		if text[i]|0x20 == lower[0] && strings.EqualFold(text[i:i+len(lower)], lower) {
+			return true
+		}
+	}
+	return false
+}
+
+// startsFoldASCII reports whether text starts with one of the lowercase ASCII letters, in either case.
+func startsFoldASCII(text, letters string) bool {
+	return text != "" && strings.IndexByte(letters, text[0]|0x20) >= 0
+}
+
+// InlineMediaBudgetCanonicalLine reports whether text is a bare (or API Error:-prefixed) inline media budget error line rather than prose.
+func InlineMediaBudgetCanonicalLine(text string) bool {
+	t := strings.TrimSpace(text)
+	if rest, ok := strings.CutPrefix(t, "API Error:"); ok {
+		t = strings.TrimSpace(rest)
+	} else if rest, ok := strings.CutPrefix(t, "API 错误："); ok { // i18n-ignore: hub notice prefix
+		t = strings.TrimSpace(rest)
+	}
+	// A match starts with "pre-invocation hook:", "resolving message[", "mediaresolve:" or "request inline media".
+	return startsFoldASCII(t, "prm") && inlineMediaBudgetCanonicalLineRe().MatchString(t)
+}
+
+// UserTurnErrorText reports whether text describes a user-actionable non-transient turn error
+// (authentication, inline media budget, image limit, or context overflow).
+func UserTurnErrorText(text string) bool {
+	return AuthErrorText(text) || InlineMediaBudgetErrorText(text) || ImageLimitErrorText(text) || ContextTooLongErrorText(text)
+}
+
+// ClassifyUserTurnErrorCode maps a user-actionable turn error's text to its proto turn_error_code, or "".
+func ClassifyUserTurnErrorCode(text string) string {
+	switch {
+	case AuthErrorText(text):
+		return proto.TurnErrorAuthFailed
+	case InlineMediaBudgetErrorText(text):
+		return proto.TurnErrorMediaBudgetExceeded
+	case ContextTooLongErrorText(text):
+		return proto.TurnErrorContextTooLong
+	case ImageLimitErrorText(text):
+		return proto.TurnErrorImagesTooLarge
+	default:
+		return ""
+	}
 }
 
 // contextTooLongPhraseRe matches the established wordings of an input context overflow: Claude Code's own
@@ -206,7 +275,8 @@ var contextTooLongCanonicalLineRe = sync.OnceValue(func() *regexp.Regexp {
 // APIErrorMarkers prefix entry this is anchored and case-insensitive, so an ordinary explanation sentence that
 // starts with the same words is not an error line.
 func ContextTooLongCanonicalLine(text string) bool {
-	return contextTooLongCanonicalLineRe().MatchString(strings.TrimSpace(text))
+	t := strings.TrimSpace(text)
+	return startsFoldASCII(t, "p") && contextTooLongCanonicalLineRe().MatchString(t)
 }
 
 // ContextTooLongErrorText reports whether a failed turn's error text says the conversation's INPUT exceeds the

@@ -1,11 +1,16 @@
 package taskapp
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -128,12 +133,12 @@ func TestFindingsTakeoverPolicy(t *testing.T) {
 		if decided, allowed, _, _, _, _ := ResolveLogicalTakeoverTarget(switching, nil, "box", "dir1"); !decided || allowed {
 			t.Fatalf("in-flight switch = (%v, %v), want (true, false)", decided, allowed)
 		}
-		var activeSeg conversationlog.Segment
+		var activeSeg logwire.Segment
 		activeSeg.ID, activeSeg.Ordinal, activeSeg.MachineID, activeSeg.SessionID, activeSeg.State = "s2", 2, "remote", "agy-seg-2", "active"
 		switched := &db.LogicalConversation{
 			MachineID: "box", SessionID: "dir1",
 			Switch:   &db.ConversationSwitch{Phase: "active"},
-			Segments: []conversationlog.Segment{activeSeg},
+			Segments: []logwire.Segment{activeSeg},
 			Routes:   map[string]db.SegmentRoute{"s2": {Runtime: "agy"}},
 		}
 		if decided, allowed, check, m, id, rt := ResolveLogicalTakeoverTarget(switched, nil, "box", "dir1"); decided || allowed || !check || m != "remote" || id != "agy-seg-2" || rt != "agy" {
@@ -209,6 +214,17 @@ func TestFindingHelpers(t *testing.T) {
 	if !FindingCriteriaSupervisorMet(met) || !FindingActionMet(met, next) {
 		t.Fatal("supervisor-verified met criterion was rejected")
 	}
+	oldAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	cycleAt := oldAt.Add(time.Minute)
+	dated := []db.TodoCriterion{{Criterion: next, State: "met", Evidence: "checked", At: &oldAt, By: "supervisor:conv1"}}
+	if FindingActionMetSince(dated, next, &cycleAt, nil) || FindingActionMetSince(dated, next, nil, &cycleAt) ||
+		FindingCriteriaSupervisorMetSince(dated, &cycleAt, nil) || FindingActionMetSince(met, next, &cycleAt, nil) {
+		t.Fatal("stale or undated criterion passed reopened/resumed cycle check")
+	}
+	fresh := []db.TodoCriterion{{Criterion: next, State: "met", Evidence: "rechecked", At: &cycleAt, By: "supervisor:conv1"}}
+	if !FindingActionMetSince(fresh, next, &cycleAt, &cycleAt) || !FindingCriteriaSupervisorMetSince(fresh, &cycleAt, &cycleAt) {
+		t.Fatal("fresh reopened/resumed criterion was rejected")
+	}
 	if FindingCriteriaSupervisorMet(nil) || FindingActionMet([]db.TodoCriterion{{Criterion: next, State: "met", Evidence: "checked", By: "agent"}}, next) {
 		t.Fatal("non-supervisor or empty criteria unexpectedly passed")
 	}
@@ -242,5 +258,267 @@ func TestFindingHelpers(t *testing.T) {
 	}
 	if _, _, _, _, err := CleanInvestigationFinding("bad id", "Sum", "Do next", "report#2", seen); err == nil {
 		t.Fatal("invalid finding id should fail")
+	}
+}
+
+func TestFindingDropIDs(t *testing.T) {
+	for question, want := range map[string][]string{
+		"Drop investigation finding logs?":                 {"logs"},
+		" Drop investigation findings logs, rollout, f3? ": {"logs", "rollout", "f3"},
+		"Drop investigation findings logs?":                {"logs"},
+		"Drop investigation findings logs,rollout?":        {"logs", "rollout"},
+	} {
+		if ids, ok := FindingDropIDs(question); !ok || !slices.Equal(ids, want) {
+			t.Errorf("FindingDropIDs(%q) = (%v, %v), want %v", question, ids, ok, want)
+		}
+	}
+	tooMany := make([]string, maxFindingDropIDs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("f%d", i)
+	}
+	if ids, _ := FindingDropIDs("Drop investigation findings all?"); !slices.Equal(ids, []string{"all"}) {
+		t.Errorf(`"all" is not a wildcard, only a finding of that ID: %v`, ids)
+	}
+	for _, question := range []string{
+		"Drop investigation findings *?",
+		"Drop investigation findings logs, logs?",
+		"Drop investigation findings logs, , rollout?",
+		"Drop investigation findings logs rollout?",
+		"Drop investigation findings logs, rollout",
+		"Drop investigation findings ?",
+		"Drop investigation finding logs, rollout?",
+		"Drop the investigation findings logs, rollout?",
+		"Drop investigation findings " + strings.Join(tooMany, ", ") + "?",
+	} {
+		if ids, ok := FindingDropIDs(question); ok {
+			t.Errorf("FindingDropIDs(%q) accepted %v", question, ids)
+		}
+	}
+	if names, ok := FindingDropNames("Drop investigation findings logs, rollout?"); !ok || names != "logs, rollout" {
+		t.Fatalf("FindingDropNames = (%q, %v)", names, ok)
+	}
+}
+
+func TestOwnerFindingDrop(t *testing.T) {
+	reported := time.Date(2026, 1, 2, 3, 4, 5, 6789, time.UTC)
+	owner := func(question string) db.TodoDecisionRow {
+		return db.TodoDecisionRow{ID: "dec_1", Question: question, Choice: "Drop", Reason: "No longer needed.",
+			Source: db.DecisionManual, SourceMessage: FindingOwnerDecisionPrefix + "dec_1", CreatedAt: reported.Add(time.Minute)}
+	}
+	bulk := owner("Drop investigation findings logs, rollout?")
+	for _, finding := range []string{"logs", "rollout"} {
+		if !OwnerFindingDrop(bulk, "dec_1", finding, reported) {
+			t.Errorf("one owner answer on a list did not drop %q", finding)
+		}
+	}
+	if OwnerFindingDrop(bulk, "dec_1", "metrics", reported) {
+		t.Error("a list dropped a finding it does not name")
+	}
+	if !OwnerFindingDrop(owner("Drop investigation finding logs?"), "dec_1", "logs", reported) {
+		t.Error("the single-finding question no longer drops its finding")
+	}
+	for name, edit := range map[string]func(*db.TodoDecisionRow){
+		"another decision":      func(d *db.TodoDecisionRow) { d.ID = "dec_2" },
+		"agent source":          func(d *db.TodoDecisionRow) { d.Source = db.DecisionAgent },
+		"no owner provenance":   func(d *db.TodoDecisionRow) { d.SourceMessage = "" },
+		"copied provenance":     func(d *db.TodoDecisionRow) { d.SourceMessage = FindingOwnerDecisionPrefix + "dec_2" },
+		"relayed by a session":  func(d *db.TodoDecisionRow) { d.SourceMachine, d.SourceSession = "box", "conv1" },
+		"kept":                  func(d *db.TodoDecisionRow) { d.Choice = "Keep" },
+		"no reason":             func(d *db.TodoDecisionRow) { d.Reason = "  " },
+		"before the report":     func(d *db.TodoDecisionRow) { d.CreatedAt = reported.Add(-time.Second) },
+		"superseded":            func(d *db.TodoDecisionRow) { d.SupersededBy = "dec_3" },
+		"not a drop question":   func(d *db.TodoDecisionRow) { d.Question = "Drop logs and rollout?" },
+		"implicit all findings": func(d *db.TodoDecisionRow) { d.Question = "Drop investigation findings all?" },
+	} {
+		d := bulk
+		edit(&d)
+		if OwnerFindingDrop(d, "dec_1", "logs", reported) {
+			t.Errorf("%s: decision dropped the finding", name)
+		}
+	}
+	if !OwnerFindingDrop(bulk, "dec_1", "logs", bulk.CreatedAt) {
+		t.Error("a decision written in the report's microsecond was refused")
+	}
+}
+
+func TestReportFindingNextAliases(t *testing.T) {
+	for _, name := range []string{"next", "next_step", "next_action"} {
+		raw := json.RawMessage(`{"id":"logs","summary":"Missing log","source":"test","` + name + `":"Inspect logs"}`)
+		_, _, next, _, err := DecodeReportedFinding(raw, map[string]bool{})
+		if err != nil || next != "Inspect logs" {
+			t.Fatalf("%s: %q %v", name, next, err)
+		}
+	}
+	if _, _, _, _, err := DecodeReportedFinding(json.RawMessage(`{"next":"Inspect logs","next_step":"Other"}`), map[string]bool{}); err == nil || !strings.Contains(err.Error(), "findings[].next") {
+		t.Fatalf("conflict: %v", err)
+	}
+}
+
+func TestOwnerFindingDropStoredScopeWins(t *testing.T) {
+	at := time.Now()
+	d := db.TodoDecisionRow{ID: "dec_scope", Question: "Drop investigation finding other?", Choice: "确认放弃", Reason: "No longer needed",
+		Source: db.DecisionManual, SourceMessage: FindingOwnerDecisionPrefix + "dec_scope", CreatedAt: at, DropsFindings: []string{"logs", "metrics"}}
+	if !OwnerFindingDrop(d, d.ID, "logs", at) || !OwnerFindingDrop(d, d.ID, "metrics", at) || OwnerFindingDrop(d, d.ID, "other", at) {
+		t.Fatal("only selected IDs should be authorized")
+	}
+	d.Choice = "Drop"
+	if OwnerFindingDrop(d, d.ID, "other", at) || OwnerFindingDrop(d, d.ID, "logs", at.Add(time.Second)) {
+		t.Fatal("legacy text widened the scope or authorized a later report")
+	}
+	for _, ids := range [][]string{{}, {"logs", "logs"}, {"logs", "*"}, {"logs", " logs"}} {
+		d.DropsFindings = ids
+		if OwnerFindingDrop(d, d.ID, "logs", at) || OwnerFindingDrop(d, d.ID, "other", at) {
+			t.Fatalf("accepted malformed stored scope %q", ids)
+		}
+	}
+}
+
+func TestOwnerCancellationAndDeletedAbandonmentHelpers(t *testing.T) {
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	const askPrefix = "todo:decision@"
+	const layout = time.RFC3339Nano
+	receipt := askPrefix + base.UTC().Format(layout)
+
+	agentCard := db.TodoDecisionRow{ID: "d1", TodoID: "child", Choice: "Stop work", Source: db.DecisionCard, SourceMessage: "m1", SourceMachine: "box", SourceSession: "s1", CreatedAt: base}
+	agentlessCard := db.TodoDecisionRow{ID: "d2", TodoID: "child", Choice: "Stop work", Source: db.DecisionCard, SourceMessage: receipt, AskID: receipt, CreatedAt: base}
+	badCard := db.TodoDecisionRow{ID: "d3", TodoID: "child", Choice: "Stop work", Source: db.DecisionCard, SourceMessage: receipt, AskID: "wrong", CreatedAt: base}
+	offset := base.In(time.FixedZone("synthetic-offset", 8*60*60))
+	offsetReceipt := askPrefix + offset.Format(layout)
+	offsetCard := db.TodoDecisionRow{ID: "d4", TodoID: "child", Choice: "Stop work", Source: db.DecisionCard, SourceMessage: offsetReceipt, AskID: offsetReceipt, CreatedAt: base}
+	fractionalReceipt := askPrefix + "2026-12-24T18:00:00.120+08:00"
+	fractionalCard := offsetCard
+	fractionalCard.ID = "d5"
+	fractionalCard.CreatedAt = base.Add(120 * time.Millisecond)
+	fractionalCard.SourceMessage = fractionalReceipt
+	fractionalCard.AskID = fractionalReceipt
+	mixedCard := offsetCard
+	mixedCard.ID = "d7"
+	mixedCard.AskID = askPrefix + offset.UTC().Format(layout)
+	mixedRoundMismatch := offsetCard
+	mixedRoundMismatch.ID = "d8"
+	mixedRoundMismatch.AskID = askPrefix + base.Add(time.Second).UTC().Format(layout)
+	missingPrefix := agentlessCard
+	missingPrefix.ID = "d6"
+	missingPrefix.AskID = base.Format(layout)
+	if !OwnerCancellationCard(agentCard, askPrefix, layout) || !OwnerCancellationCard(agentlessCard, askPrefix, layout) ||
+		!OwnerCancellationCard(offsetCard, askPrefix, layout) || !OwnerCancellationCard(fractionalCard, askPrefix, layout) ||
+		!OwnerCancellationCard(mixedCard, askPrefix, layout) || OwnerCancellationCard(badCard, askPrefix, layout) ||
+		OwnerCancellationCard(mixedRoundMismatch, askPrefix, layout) || OwnerCancellationCard(missingPrefix, askPrefix, layout) {
+		t.Fatal("OwnerCancellationCard mismatch")
+	}
+
+	chat := db.TodoDecisionRow{ID: "d_chat", TodoID: "child", Choice: "Stop work", Source: db.DecisionManual, SourceMachine: "srv", SourceSession: "conv1", CreatedAt: base}
+	agentNote := db.TodoDecisionRow{ID: "d_note", TodoID: "child", Choice: "Note", Source: db.DecisionAgent, CreatedAt: base.Add(time.Second)}
+	newerManual := db.TodoDecisionRow{ID: "d_new", TodoID: "child", Choice: "Continue", Source: db.DecisionManual, CreatedAt: base.Add(2 * time.Second)}
+	if got := LatestOwnerDecisionID([]db.TodoDecisionRow{chat, agentNote}); got != chat.ID {
+		t.Fatalf("LatestOwnerDecisionID ignoring agent note = %q, want %q", got, chat.ID)
+	}
+	if !OwnerAbandonedDecisionActive(chat, []db.TodoDecisionRow{chat, agentNote}, base, nil) {
+		t.Fatal("active chat abandonment should match")
+	}
+	if OwnerAbandonedDecisionActive(chat, []db.TodoDecisionRow{chat, newerManual}, base, nil) {
+		t.Fatal("newer owner decision must invalidate chat abandonment")
+	}
+	reopened := base.Add(time.Second)
+	if OwnerAbandonedDecisionActive(agentCard, []db.TodoDecisionRow{agentCard}, base, &reopened) {
+		t.Fatal("reopened task must invalidate prior abandonment")
+	}
+	superseded := agentCard
+	superseded.SupersededBy = "d_next"
+	if OwnerAbandonedDecisionActive(agentCard, []db.TodoDecisionRow{superseded}, base, nil) {
+		t.Fatal("superseded decision must invalidate abandonment")
+	}
+
+	if !DeletedOwnerAbandonmentValid(agentCard, agentCard.ID, base) {
+		t.Fatal("valid archived deleted abandonment rejected")
+	}
+	for name, bad := range map[string]struct {
+		d          db.TodoDecisionRow
+		deletedID  string
+		reportedAt time.Time
+	}{
+		"empty_marker":     {agentCard, "", base},
+		"mismatched_id":    {agentCard, "other", base},
+		"superseded":       {superseded, superseded.ID, base},
+		"blank_choice":     {db.TodoDecisionRow{ID: "d1", Choice: "   ", CreatedAt: base}, "d1", base},
+		"before_reported":  {agentCard, agentCard.ID, base.Add(time.Second)},
+		"missing_snapshot": {db.TodoDecisionRow{}, "d1", base},
+	} {
+		if DeletedOwnerAbandonmentValid(bad.d, bad.deletedID, bad.reportedAt) {
+			t.Fatalf("DeletedOwnerAbandonmentValid(%s) unexpectedly true", name)
+		}
+	}
+
+	if got, ok := FindOwnerCancellationDecision([]db.TodoDecisionRow{agentlessCard}, "child", agentlessCard.ID, askPrefix, layout, base, nil, nil, nil); !ok || got.ID != agentlessCard.ID {
+		t.Fatalf("FindOwnerCancellationDecision failed: %+v %v", got, ok)
+	}
+	if got, ok := FindOwnerCancellationDecision([]db.TodoDecisionRow{offsetCard}, "child", offsetCard.ID, askPrefix, layout, base, nil, nil, nil); !ok || got.ID != offsetCard.ID {
+		t.Fatalf("FindOwnerCancellationDecision rejected an offset receipt: %+v %v", got, ok)
+	}
+	if got, ok := FindOwnerCancellationDecision([]db.TodoDecisionRow{mixedCard}, "child", mixedCard.ID, askPrefix, layout, base, nil, nil, nil); !ok || got.ID != mixedCard.ID {
+		t.Fatalf("FindOwnerCancellationDecision rejected equivalent ask and message receipts: %+v %v", got, ok)
+	}
+	if got := FormatCloseoutBoundCriteria([]string{"  ", "Check logs", "Verify fix"}); got != "(2) Check logs; Verify fix" {
+		t.Fatalf("FormatCloseoutBoundCriteria = %q", got)
+	}
+}
+
+func TestUpdateDeletedOwnerAbandonment(t *testing.T) {
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	active := db.TodoDecisionRow{
+		ID: "d1", TodoID: "child", Choice: "Stop work",
+		Source: db.DecisionCard, SourceMessage: "m1", SourceMachine: "box", SourceSession: "s1",
+		CreatedAt: base,
+	}
+	superseded := active
+	superseded.SupersededBy = "d2"
+	readErr := fmt.Errorf("transient decision read error")
+
+	// Covered finding without abandonment skips cleanly without reading decisions.
+	var deleted map[string]string
+	reads := 0
+	loadOK := func() ([]db.TodoDecisionRow, error) {
+		reads++
+		return []db.TodoDecisionRow{active}, nil
+	}
+	changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, db.TodoDecisionRow{}, base, nil, true, loadOK)
+	if err != nil || changed || reads != 0 || len(deleted) != 0 {
+		t.Fatalf("covered without abandonment = (%v, %v, reads=%d, deleted=%v), want (false, nil, 0, empty)", changed, err, reads, deleted)
+	}
+
+	// Uncovered finding without abandonment fails closed.
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, db.TodoDecisionRow{}, base, nil, false, loadOK); err == nil || changed {
+		t.Fatalf("uncovered without abandonment = (%v, %v), want error", changed, err)
+	}
+
+	// Transient read failure propagates error and does not mutate deleted map.
+	loadFail := func() ([]db.TodoDecisionRow, error) { return nil, readErr }
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadFail); err != readErr || changed || len(deleted) != 0 {
+		t.Fatalf("transient read failure = (%v, %v, deleted=%v), want (false, readErr, empty)", changed, err, deleted)
+	}
+
+	// Inactive abandonment fails closed when uncovered, but skips cleanly when covered.
+	loadSuperseded := func() ([]db.TodoDecisionRow, error) { return []db.TodoDecisionRow{superseded}, nil }
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadSuperseded); err == nil || changed {
+		t.Fatalf("inactive uncovered = (%v, %v), want error", changed, err)
+	}
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, true, loadSuperseded); err != nil || changed {
+		t.Fatalf("inactive covered = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// Active abandonment writes marker once and is idempotent on repeat.
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadOK); err != nil || !changed || deleted["child"] != active.ID {
+		t.Fatalf("active archive = (%v, %v, deleted=%v), want (true, nil, d1)", changed, err, deleted)
+	}
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", true, active, base, nil, false, loadOK); err != nil || changed {
+		t.Fatalf("repeat archive = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// Rollback (mark=false) removes marker without touching loadDecisions.
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", false, active, base, nil, false, loadFail); err != nil || !changed || len(deleted) != 0 {
+		t.Fatalf("rollback = (%v, %v, deleted=%v), want (true, nil, empty)", changed, err, deleted)
+	}
+	if changed, err := UpdateDeletedOwnerAbandonment(&deleted, "child", false, active, base, nil, false, loadFail); err != nil || changed {
+		t.Fatalf("repeat rollback = (%v, %v), want (false, nil)", changed, err)
 	}
 }

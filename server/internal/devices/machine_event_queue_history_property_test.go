@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -61,26 +62,26 @@ func generateQueueHistory(master, history uint64) (int, []queueHistoryOp) {
 	ops[len(ops)-1] = historyFlush
 
 	switch history {
-	case 0: // The capacity-one counterexample.
+	case 0: // Capacity-one state.put + sessions.revs + metrics + usage.
 		capacity = 1
-		copy(ops, []queueHistoryOp{historyPut, historyMetrics, historyFlush})
-	case 1: // Puts eventually evict older puts when nothing else can be discarded.
+		copy(ops, []queueHistoryOp{historyPut, historyRevs, historyMetrics, historyUsage, historyFlush})
+	case 1: // Puts backpressure the producer when nothing can be discarded.
 		capacity = 2
 		for i := range ops[:len(ops)-1] {
 			ops[i] = historyPut
 		}
-	case 2: // Evict a list that already carries a gap, then deliver two consecutive patches.
+	case 2: // Evict a list and deliver two consecutive patches.
 		capacity = 2
 		copy(ops, []queueHistoryOp{
 			historyList, historyPatch, historyPatch, historyOrdinary,
 			historyConsume, historyConsume, historyPatch, historyFlush,
 		})
-	case 3: // The final arrival is discarded but flush can still finish.
+	case 3: // The final revision gives way to the state write while usage survives and flush completes.
 		capacity = 1
-		copy(ops[len(ops)-4:], []queueHistoryOp{historyFlush, historyPut, historyUsage, historyFlush})
-	case 4: // Old telemetry wins the tie with incoming telemetry.
-		capacity = 3
-		copy(ops, []queueHistoryOp{historyOrdinary, historyMetrics, historyUsage, historyRevs, historyFlush})
+		copy(ops[len(ops)-5:], []queueHistoryOp{historyFlush, historyPut, historyUsage, historyRevs, historyFlush})
+	case 4: // Multiple metrics coalesce to the latest while usage stays ordered and sessions advance.
+		capacity = 2
+		copy(ops, []queueHistoryOp{historyOrdinary, historyMetrics, historyMetrics, historyUsage, historyUsage, historyRevs, historyFlush})
 	}
 	return capacity, ops
 }
@@ -93,45 +94,76 @@ type queueHistoryEntry struct {
 
 type queueHistoryModel struct {
 	capacity     int
+	hasMetrics   bool
+	metrics      queueHistoryEntry
+	usage        []queueHistoryEntry
 	waiting      []queueHistoryEntry
+	nextLane     uint8
 	dropped      int64
 	lastSentList string
 	lastReadList string
 }
 
-func (m *queueHistoryModel) send(op queueHistoryOp, token string) {
+func (m *queueHistoryModel) pending() int {
+	n := len(m.usage) + len(m.waiting)
+	if m.hasMetrics {
+		n++
+	}
+	return n
+}
+
+func (m *queueHistoryModel) send(op queueHistoryOp, token string) bool {
 	entry := queueHistoryEntry{op: op, token: token}
+	switch op {
+	case historyMetrics:
+		m.metrics = entry
+		m.hasMetrics = true
+		return true
+	case historyUsage:
+		m.usage = append(m.usage, entry)
+		return true
+	}
+	if len(m.waiting) == m.capacity {
+		oldest := slices.IndexFunc(m.waiting, func(e queueHistoryEntry) bool { return e.op == historyRevs })
+		if oldest >= 0 || op == historyRevs {
+			m.dropped++
+		}
+		if oldest >= 0 {
+			m.waiting = slices.Delete(m.waiting, oldest, oldest+1)
+		} else if op == historyRevs {
+			return true
+		}
+	}
+	if len(m.waiting) == m.capacity {
+		// Only a list whose next list event is a patch can be evicted.
+		victim := -1
+		for i, e := range m.waiting {
+			if e.op != historyList {
+				continue
+			}
+			next := op
+			for _, later := range m.waiting[i+1:] {
+				if later.op.isList() {
+					next = later.op
+					break
+				}
+			}
+			if next == historyPatch {
+				victim = i
+				break
+			}
+		}
+		if victim < 0 {
+			return false
+		}
+		m.waiting = slices.Delete(m.waiting, victim, victim+1)
+		m.dropped++
+	}
 	if op.isList() {
 		entry.previousList, m.lastSentList = m.lastSentList, token
 	}
 	m.waiting = append(m.waiting, entry)
-	if len(m.waiting) <= m.capacity {
-		return
-	}
-
-	// Rank all candidates, including the new arrival. Their order breaks ties.
-	victim := 0
-	for i := 1; i < len(m.waiting); i++ {
-		if m.priority(i) < m.priority(victim) {
-			victim = i
-		}
-	}
-	m.waiting = slices.Delete(m.waiting, victim, victim+1)
-	m.dropped++
-}
-
-func (m *queueHistoryModel) priority(i int) int {
-	switch m.waiting[i].op {
-	case historyMetrics, historyUsage, historyRevs:
-		return 0
-	}
-	if i == len(m.waiting)-1 {
-		return 3
-	}
-	if m.waiting[i].op == historyPut {
-		return 2
-	}
-	return 1
+	return true
 }
 
 func (op queueHistoryOp) isList() bool {
@@ -139,18 +171,44 @@ func (op queueHistoryOp) isList() bool {
 }
 
 func (m *queueHistoryModel) read() []string {
-	entry := m.waiting[0]
-	m.waiting = m.waiting[1:]
-	trace := make([]string, 0, 2)
-	if entry.op.isList() {
-		// The wire predecessor is independent of queue survivors. If it was missed,
-		// this event needs a gap marker before it can establish the next baseline.
-		if entry.previousList != m.lastReadList {
-			trace = append(trace, "list gap")
+	var entry queueHistoryEntry
+	for i := uint8(0); i < eventLaneCount; i++ {
+		lane := (m.nextLane + i) % eventLaneCount
+		switch lane {
+		case eventLaneMetrics:
+			if m.hasMetrics {
+				entry = m.metrics
+				m.metrics = queueHistoryEntry{}
+				m.hasMetrics = false
+				m.nextLane = eventLaneUsage
+				return []string{string(entry.op) + " " + entry.token}
+			}
+		case eventLaneUsage:
+			if len(m.usage) > 0 {
+				entry = m.usage[0]
+				m.usage = m.usage[1:]
+				m.nextLane = eventLaneSession
+				return []string{string(entry.op) + " " + entry.token}
+			}
+		case eventLaneSession:
+			if len(m.waiting) > 0 {
+				entry = m.waiting[0]
+				m.waiting = m.waiting[1:]
+				m.nextLane = eventLaneMetrics
+				trace := make([]string, 0, 2)
+				if entry.op.isList() {
+					// The wire predecessor is independent of queue survivors. If it was missed,
+					// this event needs a gap marker before it can establish the next baseline.
+					if entry.previousList != m.lastReadList {
+						trace = append(trace, "list gap")
+					}
+					m.lastReadList = entry.token
+				}
+				return append(trace, string(entry.op)+" "+entry.token)
+			}
 		}
-		m.lastReadList = entry.token
 	}
-	return append(trace, string(entry.op)+" "+entry.token)
+	return nil
 }
 
 type queueHistoryRun struct {
@@ -173,7 +231,11 @@ func replayQueueHistory(ctx context.Context, capacity int, ops []queueHistoryOp)
 		r.trace = append(r.trace, event+" "+string(params))
 	}
 	r.queue.onListGap = func() { r.trace = append(r.trace, "list gap") }
-	r.queue.logf = func(string, ...any) { r.dropLogs++ }
+	r.queue.logf = func(format string, _ ...any) {
+		if strings.Contains(format, "dropped") {
+			r.dropLogs++
+		}
+	}
 	for i, op := range ops {
 		switch op {
 		case historyConsume:
@@ -182,9 +244,14 @@ func replayQueueHistory(ctx context.Context, capacity int, ops []queueHistoryOp)
 			err = r.flush(ctx)
 		default:
 			token := strconv.Itoa(i + 1)
-			r.model.send(op, token)
-			if !r.queue.enqueue(nil, string(op), json.RawMessage(token)) {
-				err = fmt.Errorf("enqueue(%s) requested synchronous fallback", op)
+			if op == historyList {
+				token = fmt.Sprintf(`{"sessions":[{"session_id":%q}]}`, token)
+			}
+			accepted := r.queue.enqueue(nil, string(op), json.RawMessage(token))
+			if want := r.model.send(op, token); accepted != want {
+				err = fmt.Errorf("enqueue(%s) accepted=%t, want %t", op, accepted, want)
+			} else if !accepted {
+				err = r.push(op, token)
 			}
 		}
 		if err == nil {
@@ -197,9 +264,49 @@ func replayQueueHistory(ctx context.Context, capacity int, ops []queueHistoryOp)
 	return len(ops), nil
 }
 
+// push sends an event the full queue refused, as the read loop does, and completes queued events one at a time. The
+// push must return exactly when the model has room for it.
+func (r *queueHistoryRun) push(op queueHistoryOp, token string) error {
+	pushed := make(chan error, 1)
+	go func() { pushed <- r.queue.push(nil, 0, string(op), json.RawMessage(token)) }()
+	synctest.Wait()
+	for admitted := false; !admitted; admitted = r.model.send(op, token) {
+		select {
+		case err := <-pushed:
+			return fmt.Errorf("push(%s) returned %v while the queue was full", op, err)
+		default:
+		}
+		if err := r.consume(nil); err != nil {
+			return err
+		}
+		synctest.Wait()
+	}
+	select {
+	case err := <-pushed:
+		return err
+	default:
+		return fmt.Errorf("push(%s) still waits with room in the queue", op)
+	}
+}
+
 func (r *queueHistoryRun) checkQueue() error {
 	r.queue.mu.Lock()
 	defer r.queue.mu.Unlock()
+	if r.queue.hasMetrics != r.model.hasMetrics {
+		return fmt.Errorf("hasMetrics=%t, want %t", r.queue.hasMetrics, r.model.hasMetrics)
+	}
+	if r.queue.hasMetrics && (r.queue.pendingMetrics.event != string(r.model.metrics.op) || string(r.queue.pendingMetrics.params) != r.model.metrics.token) {
+		return fmt.Errorf("metrics=%s %s, want %s %s", r.queue.pendingMetrics.event, r.queue.pendingMetrics.params, r.model.metrics.op, r.model.metrics.token)
+	}
+	if len(r.queue.usageItems) != len(r.model.usage) {
+		return fmt.Errorf("usage depth=%d, want %d", len(r.queue.usageItems), len(r.model.usage))
+	}
+	for i, queued := range r.queue.usageItems {
+		want := r.model.usage[i]
+		if queued.event != string(want.op) || string(queued.params) != want.token {
+			return fmt.Errorf("usage[%d]=%s %s, want %s %s", i, queued.event, queued.params, want.op, want.token)
+		}
+	}
 	if depth := len(r.queue.items); depth > r.model.capacity || depth != len(r.model.waiting) {
 		return fmt.Errorf("depth=%d, want %d (capacity=%d)", depth, len(r.model.waiting), r.model.capacity)
 	}
@@ -209,11 +316,22 @@ func (r *queueHistoryRun) checkQueue() error {
 			return fmt.Errorf("queue[%d]=%s %s, want %s %s", i, queued.event, queued.params, want.op, want.token)
 		}
 	}
+	for _, lane := range []struct {
+		items []queuedMachineEvent
+		load  laneLoad
+	}{{r.queue.items, r.queue.load}, {r.queue.usageItems, r.queue.usageLoad}} {
+		size := 0
+		for _, ev := range lane.items {
+			size += len(ev.params)
+		}
+		if size != lane.load.bytes || lane.load.oversized {
+			return fmt.Errorf("lane load=%+v, want %d bytes", lane.load, size)
+		}
+	}
 	if dropped := r.queue.dropped.Load(); dropped != r.model.dropped {
 		return fmt.Errorf("dropped=%d, want %d", dropped, r.model.dropped)
 	}
-	// The virtual clock is stationary throughout the history, so both kinds
-	// of drops share the same logging window.
+	// The virtual clock is stationary throughout the history, so all drops share one logging window.
 	if wantLogs := min(r.model.dropped, 1); r.dropLogs != wantLogs {
 		return fmt.Errorf("drop logs=%d, want %d", r.dropLogs, wantLogs)
 	}
@@ -224,8 +342,8 @@ func (r *queueHistoryRun) consume(flushed <-chan bool) error {
 	r.queue.mu.Lock()
 	event, ok := r.queue.popLocked()
 	r.queue.mu.Unlock()
-	if ok != (len(r.model.waiting) > 0) {
-		return fmt.Errorf("consume returned event=%t with %d expected survivors", ok, len(r.model.waiting))
+	if ok != (r.model.pending() > 0) {
+		return fmt.Errorf("consume returned event=%t with %d expected survivors", ok, r.model.pending())
 	}
 	if !ok {
 		return nil
@@ -265,10 +383,10 @@ func (r *queueHistoryRun) flush(ctx context.Context) error {
 	flushed := make(chan bool, 1)
 	go func() { flushed <- r.queue.flush(ctx) }()
 	synctest.Wait()
-	for len(r.model.waiting) > 0 {
+	for r.model.pending() > 0 {
 		select {
 		case done := <-flushed:
-			return fmt.Errorf("flush returned %t with %d events left", done, len(r.model.waiting))
+			return fmt.Errorf("flush returned %t with %d events left", done, r.model.pending())
 		default:
 		}
 		if err := r.consume(flushed); err != nil {

@@ -10,12 +10,23 @@ import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import persona.core.contracts.HubScope
+import persona.platform.phonetools.control.PhoneControlAccessibilityRecovery
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
 
 /** One instance per active HubScope; cancel the supplied scope when unpairing. */
-class PhoneToolSettings(context: Context, scope: HubScope, coroutineScope: CoroutineScope) {
+class PhoneToolSettings(
+    context: Context,
+    val scope: HubScope,
+    coroutineScope: CoroutineScope,
+    /**
+     * Identity of the live [PhoneToolsRuntime] instance for this storage scope. Closing and reopening the same scope
+     * (home hub replacement) gives the new instance a fresh token; late writes from the closed instance are rejected.
+     */
+    val recoveryRuntimeToken: Any? = null,
+) {
+    private val appContext = context.applicationContext
     private val store = PreferenceDataStoreFactory.create(scope = coroutineScope) {
         File(context.filesDir, "hub-data/${scope.path}/phone-tools.preferences_pb")
     }
@@ -44,7 +55,21 @@ class PhoneToolSettings(context: Context, scope: HubScope, coroutineScope: Corou
 
     suspend fun setRemoteControlEnabled(enabled: Boolean) {
         store.edit { it[KEY_REMOTE_CONTROL] = enabled }
+        // Mirror the switch for the accessibility recovery path, which can run from the update receiver before this
+        // DataStore's first emission. Turning it off must also stop recovery/reminders immediately.
+        PhoneControlAccessibilityRecovery.setMasterSwitch(
+            appContext,
+            enabled,
+            owner = scope,
+            runtimeToken = recoveryRuntimeToken,
+        )
     }
+
+    /**
+     * Reads the stored master switch for recovery and legacy migration. The [remoteControlEnabled] StateFlow starts
+     * with a false placeholder, so its first value can race the disk read.
+     */
+    suspend fun readStoredRemoteControlEnabled(): Boolean = store.data.first()[KEY_REMOTE_CONTROL] == true
 
     suspend fun setAllowNotificationOtpAutoLogin(allowed: Boolean) {
         store.edit { it[KEY_ALLOW_OTP] = allowed }
@@ -91,6 +116,8 @@ class PhonePermissions(private val context: Context) {
             (permissions(source).all(::granted) && context.getSystemService(NotificationManager::class.java).areNotificationsEnabled() &&
                 context.getSystemService(NotificationManager::class.java).getNotificationChannel(PhoneNotifications.CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE)
         PhoneSource.Health -> true
+        // Opening a Spotify / YouTube search needs nothing; seeing other apps' media sessions needs notification access.
+        PhoneSource.Media -> name == "phone_media_open" || MediaAccess.granted(context)
         else -> permissions(source).all(::granted)
     }
     /** The permission state of [source], as a string resource; [PhoneAccess.Partial] offers to choose again. */
@@ -107,6 +134,7 @@ class PhonePermissions(private val context: Context) {
         source == PhoneSource.Location && granted(ACCESS_COARSE_LOCATION) && !granted(ACCESS_FINE_LOCATION) -> PhoneAccess.Approximate
         source == PhoneSource.Calendar && granted(READ_CALENDAR) && !granted(WRITE_CALENDAR) -> PhoneAccess.ReadOnly
         source == PhoneSource.Contacts && granted(READ_CONTACTS) && !granted(WRITE_CONTACTS) -> PhoneAccess.ReadOnly
+        source == PhoneSource.Media -> if (MediaAccess.granted(context)) PhoneAccess.Granted else PhoneAccess.Denied
         permissions(source).isEmpty() && source != PhoneSource.Notifications -> PhoneAccess.NotNeeded
         allowed(if (source == PhoneSource.Calendar) "phone_calendar_create_event" else
             if (source == PhoneSource.Contacts) "phone_contacts_create" else "", source) -> PhoneAccess.Granted

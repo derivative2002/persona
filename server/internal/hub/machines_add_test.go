@@ -213,13 +213,9 @@ func TestComputerCodeCallers(t *testing.T) {
 	}
 	h.cfg.PublicURL = "https://hub.example.com"
 
-	h.mesh.mu.Lock()
-	h.mesh.running, h.mesh.group = true, meshGroup{Center: "another-hub", Term: 1}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "another-hub", Term: 1})
 	askCode(t, h, tok, body, 409, "mesh_member")
-	h.mesh.mu.Lock()
-	h.mesh.running = false
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunning(false)
 	if h.cfgEntry("onb-a") != nil {
 		t.Fatal("added on a member")
 	}
@@ -430,7 +426,7 @@ func TestAdminAddUsesTheSameFunction(t *testing.T) {
 // adminMachinesRequest calls the admin page's computer routes as a signed-in admin (admin_test.go tests the sign-in).
 func adminMachinesRequest(h *Hub, method, path, body string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
-	h.adminMachineRoutes(mux)
+	h.adminCore().RegisterMachineRoutes(mux, h.machineRevokeDeps)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return w
@@ -559,21 +555,6 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	}
 	if _, ok := h.authenticate(ctx, own); !ok {
 		t.Fatal("a computer there is lost its credential")
-	}
-}
-
-func TestMachineSlug(t *testing.T) {
-	for _, tc := range []struct{ name, os, want string }{
-		{"小林的 MacBook", "mac", "macbook"},
-		{"MacBook Pro (2024)", "", "macbook-pro-2024"},
-		{"书房", "windows", "windows"},
-		{"书房", "", "computer"},
-		{"--x__y--", "", "x-y"},
-		{strings.Repeat("a", 80), "", strings.Repeat("a", 40)},
-	} {
-		if got := machineSlug(tc.name, tc.os); got != tc.want || !adminMachineID.MatchString(got) {
-			t.Fatalf("%q: %q, want %q", tc.name, got, tc.want)
-		}
 	}
 }
 

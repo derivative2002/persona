@@ -34,6 +34,7 @@ import persona.core.domain.sort.NeedsYouRow
 import persona.core.domain.sort.displayTabName
 import persona.core.domain.sort.displayTitle
 import persona.feature.chat.AnswerDeliveryLine
+import persona.feature.chat.CardToReadNote
 import persona.feature.chat.SupervisorHeldNote
 import java.time.Instant
 
@@ -82,22 +83,28 @@ internal fun glassRequestIcon(request: Interaction): PhIcon = when (request.kind
     else -> request.decisionKind.icon
 }
 
-/** Concise 1-3 line ask summary matching iOS `InteractionPreviewCard.summary`. */
+private val GlassAskWhitespace = Regex("\\s+")
+
+/** Concise 1-3 line ask summary matching iOS `InteractionPreviewCard.summary` and web `interactionAskLine` (#27823). */
 internal fun glassRequestAskLine(request: Interaction, res: Resources, permissionText: String = ""): String? = when (request.kind) {
     "permission" -> {
         if (request.isSecretRun || request.isSecretHandoff) {
-            markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
+            request.cardSummary(res).lineSequence().map(String::trim).firstOrNull(String::isNotEmpty)
         } else {
             val input = request.toolInput as? JsonObject
             val command = (input?.get("command") as? JsonPrimitive)?.takeIf { it.isString }?.content
             val tool = request.toolName?.takeIf { it.isNotBlank() }
             if (tool == "Bash" && !command.isNullOrBlank()) {
-                "$tool: $command"
+                "$tool: ${command.replace(GlassAskWhitespace, " ").trim()}"
             } else {
-                permissionText.takeIf { it.isNotBlank() }
+                permissionText.replace(GlassAskWhitespace, " ").trim().takeIf { it.isNotBlank() }
             }
         }
     }
+    "screen" -> (request.dialog?.question?.takeIf(String::isNotBlank)
+        ?: request.summary?.takeIf(String::isNotBlank)
+        ?: request.screen.orEmpty())
+        .replace(GlassAskWhitespace, " ").trim().takeIf(String::isNotEmpty)
     "question" -> request.quickQuestion()?.question?.takeIf { it.isNotBlank() }
         ?: markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
     else -> markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
@@ -122,13 +129,15 @@ internal fun GlassNeedsYouCardRow(
     onAnswer: AnswerRequest,
     approvable: Boolean = true,
     readOnly: Boolean = false,
+    onInterrupt: ((Interaction) -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     val res = agentResources()
     val expired = request.expired(now)
     val supervisorHeld = request.isSupervisorHeld
-    val effectiveReadOnly = readOnly || supervisorHeld
+    val terminalOnly = request.isTerminalOnly
+    val effectiveReadOnly = readOnly || supervisorHeld || terminalOnly
     val enabled = online && !effectiveReadOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     val question = request.quickQuestion()
     val place = if (showsPlace) glassPlaceLine(request.sessionTitle, machine) else ""
@@ -210,6 +219,8 @@ internal fun GlassNeedsYouCardRow(
 
         if (supervisorHeld && !readOnly) {
             SupervisorHeldNote(compact = true)
+        } else if (terminalOnly && !readOnly) {
+            CardToReadNote(request)
         } else if (!effectiveReadOnly) {
             when (request.kind) {
                 "permission" -> {
@@ -260,7 +271,12 @@ internal fun GlassNeedsYouCardRow(
                 }
             }
         }
-        AnswerDeliveryLine(request)
+        val canInterrupt = online && !effectiveReadOnly && approvable && !expired && request.canInterruptQueuedAnswer
+        AnswerDeliveryLine(
+            request,
+            onInterrupt = if (canInterrupt && onInterrupt != null) ({ onInterrupt(request) }) else null,
+            interrupting = RequestDeliveries.locks(delivery),
+        )
     }
 }
 

@@ -57,13 +57,28 @@ def api(root, path, method='GET', body=None):
     cfg = json.loads((root / 'hub.json').read_text())
     address = cfg.get('listen', ':18660')
     port = address.rsplit(':', 1)[1]
+    headers = {'Authorization': 'Bearer ' + cfg['token'], 'Content-Type': 'application/json'}
+    if path != 'health':
+        headers.update({'X-Persona-Client': 'hub-release/1', 'X-Persona-Client-Protocol': '3',
+                        'X-Persona-Min-Hub-Protocol': '1'})
     req = urllib.request.Request(f'http://127.0.0.1:{port}/api/v1/{path}',
                                  method=method, data=(json.dumps(body).encode() if body is not None
                                                       else b'{}' if method == 'POST' else None),
-                                 headers={'Authorization': 'Bearer ' + cfg['token'],
-                                          'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=30) as response:
+                                 headers=headers)
+    # The check can stage a large candidate before the compatibility command runs.
+    timeout = 12 * 60 if path == 'hub/update/check' else 30
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
+
+
+def require_unblocked_update(status):
+    upgrade = status.get('upgrade') or {}
+    attempt = upgrade.get('attempt') or {}
+    if attempt.get('phase') == 'recovery_blocked':
+        raise RuntimeError('The Hub needs local recovery before it can update')
+    if not attempt and upgrade.get('risk') == 'hard_block':
+        reason = status.get('why_not') or status.get('error') or 'Review the compatibility checks in update settings.'
+        raise RuntimeError(f'Hub update blocked: {reason}')
 
 
 def nodes(root, identities=False):
@@ -81,16 +96,27 @@ def nodes(root, identities=False):
     return result
 
 
+def offline_nodes(before, after):
+    """Nodes that were online before the update and are not online now."""
+    return sorted(key for key, machine in before.items()
+                  if machine['online'] and key in after and not after[key]['online'])
+
+
 def check_node_inventory(before, after, automatic):
     if set(before) != set(after):
         raise RuntimeError('Node inventory changed during publication')
+    if not automatic:
+        offline = offline_nodes(before, after)
+        if offline:
+            raise RuntimeError('Node inventory changed during Hub-only update: did not reconnect: ' + ', '.join(offline))
     for key, previous in before.items():
         current = after[key]
         if automatic:
             if (current['manager'], current['uid']) != (previous['manager'], previous['uid']):
                 raise RuntimeError('Node ownership or identity changed during publication')
-        elif (current['version'] != previous['version'] or current['deploying']
-              or (previous['online'] and not current['online'])):
+        # The new slot does not know the version of a node that was already offline.
+        elif ((current['version'] != previous['version'] and (previous['online'] or current['version']))
+              or current['deploying']):
             raise RuntimeError('Node inventory changed during Hub-only update')
 
 
@@ -113,6 +139,7 @@ def promote(payload):
         if not managed_nodes(root):
             raise RuntimeError('Unmanaged node packages must remain isolated')
         state = api(root, 'hub/update')
+        require_unblocked_update(state)
         if not state['auto'] or not state['can_update']:
             raise RuntimeError('Bootstrap self-update source and enable automatic updates first')
         automatic = state.get('auto_update_nodes', cfg.get('auto_update_nodes', False))
@@ -169,9 +196,11 @@ def promote(payload):
         print(json.dumps({'phase': 'published', 'commit': manifest['commit'],
                           'build': manifest['build'], 'binary_sha256': artifact['binary_sha256']}), flush=True)
         checked = api(root, 'hub/update/check', 'POST')
+        require_unblocked_update(checked)
         if (checked.get('latest') or {}).get('bad'):
             raise RuntimeError('This Hub build already rolled back; publish a corrected commit')
         deadline = time.monotonic() + payload.get('timeout', 1200)
+        reconnect_until = None
         while time.monotonic() < deadline:
             try:
                 health = api(root, 'health')
@@ -180,11 +209,24 @@ def promote(payload):
                 print('Waiting for slot:', type(error).__name__, flush=True)
                 time.sleep(5)
                 continue
+            require_unblocked_update(status)
             if status['state'] in {'failed', 'rolled_back'}:
                 raise RuntimeError(f'Update {status["state"]}: {status.get("error", "")}')
             if (health.get('ok') and health.get('build') == manifest['build']
                     and health.get('version') == manifest['version'] and status['confirmed']):
-                after = nodes(root, identities=automatic)
+                try:
+                    after = nodes(root, identities=automatic)
+                except (OSError, ValueError, http.client.HTTPException) as error:
+                    print('Waiting for node inventory:', type(error).__name__, flush=True)
+                    time.sleep(5)
+                    continue
+                # The new slot is confirmed before remote nodes finish reconnecting to it.
+                # Automatic policy already allows them to be offline here.
+                if reconnect_until is None:
+                    reconnect_until = min(deadline, time.monotonic() + 120)
+                if not automatic and time.monotonic() + 5 < reconnect_until and offline_nodes(before, after):
+                    time.sleep(5)
+                    continue
                 check_node_inventory(before, after, automatic)
                 if digest(root / 'bin/personad') != artifact['binary_sha256']:
                     raise RuntimeError('Installed binary checksum mismatch')

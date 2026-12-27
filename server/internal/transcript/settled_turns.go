@@ -1,24 +1,80 @@
 package transcript
 
-import "github.com/nwverse/persona/server/internal/proto"
+import (
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type settledInputGroup struct {
+	active bool
+	seq    int
+	prefix string
+	ids    []string
+}
+
+func settledInputPrefix(id string) string {
+	if i := strings.LastIndexByte(id, '#'); i > 0 {
+		return id[:i]
+	}
+	return ""
+}
+
+// observe updates the active turn-starting user input group and reports whether it continues
+// the immediately preceding multi-item user prompt (e.g. text + image items from one record).
+func (g *settledInputGroup) observe(it proto.Item) bool {
+	prefix := settledInputPrefix(it.ID)
+	sameRecord := g.active && (it.Seq > 0 && it.Seq == g.seq ||
+		it.Seq == 0 && g.seq == 0 && prefix != "" && prefix == g.prefix && !slices.Contains(g.ids, it.ID))
+	if sameRecord {
+		if it.ID != "" && !slices.Contains(g.ids, it.ID) {
+			g.ids = append(g.ids, it.ID)
+		}
+		return true
+	}
+	g.active = true
+	g.seq = it.Seq
+	g.prefix = prefix
+	if it.ID != "" {
+		g.ids = append(g.ids[:0], it.ID)
+	} else {
+		g.ids = g.ids[:0]
+	}
+	return false
+}
+
+func (g *settledInputGroup) observeQueued(it proto.Item) {
+	if it.Queued && it.Role == "user" && it.ToolUseID == "" && it.Task == nil && it.ID != "" && !slices.Contains(g.ids, it.ID) {
+		g.ids = append(g.ids, it.ID)
+	}
+}
+
+func (g *settledInputGroup) matches(userItemID string) bool {
+	return userItemID != "" && slices.Contains(g.ids, userItemID)
+}
 
 // isSettledTurnInput reports whether it starts a new turn, closing any preceding turn replies.
 // Tool results, mid-turn queued interjections (Queued==true), and mid-turn non-wake background
 // task notices remain inside the open turn and do not settle prior assistant output.
 func isSettledTurnInput(it proto.Item) bool {
-	if it.Role != "user" || it.Queued || it.ToolUseID != "" {
+	if it.Queued {
 		return false
 	}
-	if it.Task != nil && !it.Wake {
+	if it.Wake {
+		return true
+	}
+	if it.Role != "user" || it.ToolUseID != "" || it.Task != nil {
 		return false
 	}
-	return it.Kind == proto.KindText || it.Kind == proto.KindImage || it.Wake
+	return it.Kind == proto.KindText || it.Kind == proto.KindImage
 }
 
 // isSettledTurnClose reports whether it explicitly closes the turn ending at or before it.
-// A turn_duration bound to an earlier UserItemID than the latest turn input is ignored so a
+// A turn_duration bound to an earlier UserItemID than the latest turn input group is ignored so a
 // late closing record from turn N cannot falsely close an active turn N+1.
-func isSettledTurnClose(it proto.Item, lastInputID string) bool {
+func isSettledTurnClose(it proto.Item, input *settledInputGroup) bool {
 	if it.Compact != nil {
 		return true
 	}
@@ -29,9 +85,62 @@ func isSettledTurnClose(it proto.Item, lastInputID string) bool {
 		if it.TurnDuration == nil || it.TurnDuration.UserItemID == "" {
 			return true
 		}
-		return lastInputID != "" && it.TurnDuration.UserItemID == lastInputID
+		return input != nil && input.matches(it.TurnDuration.UserItemID)
 	}
 	return false
+}
+
+// WithoutEarlierTurnEnds is items (one page, in order) without the turn_duration records that close an earlier turn
+// than the one they are written in: the previous prompt's end can arrive after the next prompt, and names its own
+// (isSettledTurnClose). A message taken in mid-turn (Queued) belongs to the turn it came into, so an end may name it.
+// An end that names no input counts where it stands, and so does one on a page that shows no turn input: a turn longer
+// than a page (File.PageTurns' maxItems) comes without the prompt that opened it.
+func WithoutEarlierTurnEnds(items []proto.Item) []proto.Item {
+	out := make([]proto.Item, 0, len(items))
+	var input settledInputGroup
+	opened := false
+	for _, it := range items {
+		switch {
+		case isSettledTurnInput(it):
+			input.observe(it)
+			opened = true
+		case it.Kind == "turn_duration" && opened && !isSettledTurnClose(it, &input):
+			continue
+		default:
+			input.active = false
+			input.observeQueued(it)
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+// TurnsBegunBy is items (one page, in order) without the turns begun after at, and whether there were any. A page of a
+// session's last turn can hold more than that: it starts at the user's last message (pagePrompt), and a turn may begin
+// without one, by a notice that woke the agent, or by the agent going on by itself. So a turn begins with its input
+// (isSettledTurnInput), or, once one has ended, with whatever comes next.
+func TurnsBegunBy(items []proto.Item, at time.Time) (begun []proto.Item, later bool) {
+	var input settledInputGroup
+	ended := false
+	for i, it := range items {
+		starts := isSettledTurnInput(it)
+		if (starts || ended && isActiveTurnContent(it)) && it.TS.After(at) {
+			return items[:i], true
+		}
+		switch {
+		case starts:
+			input.observe(it)
+			ended = false
+			continue
+		case it.Compact == nil && isSettledTurnClose(it, &input):
+			ended = true
+		case isActiveTurnContent(it):
+			ended = false
+		}
+		input.active = false
+		input.observeQueued(it)
+	}
+	return items, false
 }
 
 // isActiveTurnContent reports whether an item appearing after a closing marker indicates a
@@ -60,19 +169,20 @@ func SettledTurnMask(items []proto.Item) []bool {
 	maxStrictIdx, maxStrictSeq := -1, 0
 	maxCloseIdx, maxCloseSeq := -1, 0
 	maxZeroIdx := -1
-	lastInputID := ""
+	var input settledInputGroup
 	for i, it := range items {
 		switch {
 		case isSettledTurnInput(it):
-			lastInputID = it.ID
+			continued := input.observe(it)
 			if it.Seq > 0 {
-				if it.Seq >= maxStrictSeq {
+				if it.Seq > maxStrictSeq || (!continued && it.Seq == maxStrictSeq) {
 					maxStrictSeq, maxStrictIdx = it.Seq, i
 				}
-			} else {
+			} else if !continued {
 				maxZeroIdx = i
 			}
-		case isSettledTurnClose(it, lastInputID):
+		case isSettledTurnClose(it, &input):
+			input.active = false
 			if it.Seq > 0 {
 				if it.Seq >= maxCloseSeq {
 					maxCloseSeq, maxCloseIdx = it.Seq, i
@@ -80,6 +190,9 @@ func SettledTurnMask(items []proto.Item) []bool {
 			} else {
 				maxZeroIdx = i
 			}
+		default:
+			input.active = false
+			input.observeQueued(it)
 		}
 	}
 	for i, it := range items {
@@ -120,25 +233,30 @@ func SettledTurnItems(items []proto.Item) []proto.Item {
 //     (every item with 0 < Seq < beforeSeq belongs to an earlier settled turn).
 //   - Otherwise returns ok=false so callers fail closed.
 func ActiveTurnStartSeq(items []proto.Item) (beforeSeq int, throughSeq int, ok bool) {
-	lastInputID := ""
+	var input settledInputGroup
 	lastInputSeq := 0
 	closedTrailing := false
 	closedSeq := 0
 	for _, it := range items {
 		switch {
 		case isSettledTurnInput(it):
-			lastInputID = it.ID
+			input.observe(it)
 			if it.Seq > 0 {
 				lastInputSeq = it.Seq
 			}
 			closedTrailing = false
-		case isSettledTurnClose(it, lastInputID):
+		case isSettledTurnClose(it, &input):
+			input.active = false
 			if it.Seq > 0 {
 				closedTrailing = true
 				closedSeq = it.Seq
 			}
 		case isActiveTurnContent(it):
+			input.active = false
+			input.observeQueued(it)
 			closedTrailing = false
+		default:
+			input.active = false
 		}
 	}
 	if closedTrailing && closedSeq > 0 {

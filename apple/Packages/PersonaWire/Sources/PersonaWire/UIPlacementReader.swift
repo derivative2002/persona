@@ -5,6 +5,10 @@ import Observation
 public struct UIPlacementHello: Decodable, Sendable {
     public static let feature = "ui_placements_v1"
     public static let entryPresentationFeature = "ui_placements_entry_presentation_v1"
+    public static let resolvedFeature = "ui_placements_resolved_v1"
+    public static let timelineV1Feature = "ui_placements_timeline_v1"
+    public static let timelineV2Feature = "ui_placements_timeline_v2"
+    public static let assistantTimelineFeature = "assistant_timeline_v1"
     public static let invalidationType = "ui_placements_changed"
     public static let path = "/api/v1/navigation/placements"
 
@@ -20,6 +24,11 @@ public struct UIPlacementHello: Decodable, Sendable {
     public let owner: UIPlacementOwnerRef?
     public let advertisesPlacements: Bool
     public let publicView: String?
+    /// True only when both `ui_placements_entry_presentation_v1` and `ui_placements_resolved_v1` are advertised
+    /// (`?resolved=<host>` may only be sent alongside `?view=ui_placements_entry_presentation_v1`).
+    public let advertisesResolved: Bool
+    public let advertisesTimeline: Bool
+    public let advertisesTimelineV2: Bool
     public var canRead: Bool { owner != nil && advertisesPlacements }
 
     public init(features: [String], owner: UIPlacementOwnerRef?) {
@@ -28,6 +37,9 @@ public struct UIPlacementHello: Decodable, Sendable {
         }
         advertisesPlacements = features.contains(Self.feature)
         publicView = advertisesPlacements && features.contains(Self.entryPresentationFeature) ? Self.entryPresentationFeature : nil
+        advertisesResolved = publicView != nil && features.contains(Self.resolvedFeature)
+        advertisesTimelineV2 = advertisesPlacements && features.contains(Self.timelineV2Feature)
+        advertisesTimeline = advertisesPlacements && (advertisesTimelineV2 || features.contains(Self.timelineV1Feature))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -73,6 +85,266 @@ public final class UIPlacementReader {
         public let hasVariantOverride: Bool
         public let canRetry: Bool
         public let feedback: Feedback?
+
+        public init(status: Status, visibility: UIPlacementVisibility?, hasOverride: Bool,
+                    visibilities: [UIPlacementVisibility], variants: [UIPlacementEntryVariantID],
+                    hasVariantOverride: Bool, canRetry: Bool = false, feedback: Feedback? = nil) {
+            self.status = status
+            self.visibility = visibility
+            self.hasOverride = hasOverride
+            self.visibilities = visibilities
+            self.variants = variants
+            self.hasVariantOverride = hasVariantOverride
+            self.canRetry = canRetry
+            self.feedback = feedback
+        }
+    }
+
+    /// The outcome of `applyPreset(_:)`.
+    public enum PresetApplyOutcome: Equatable, Sendable {
+        /// The single tagged batch committed and the receipt was installed.
+        case applied
+        /// Every preset leaf already matched; no PATCH was sent.
+        case noChange
+        /// No ready snapshot, the Hub omitted the preset catalog or ID, or the state is not editable.
+        case unavailable
+        /// The layout cannot be written on this pairing.
+        case readOnly
+        /// A 409 or revision/recommendation conflict refreshed the snapshot; nothing was replayed.
+        case conflict
+        /// The write failed without a conflict.
+        case failed
+    }
+
+    /// The outcome of `applyRecommendationUpdate(selecting:)`.
+    public enum RecommendationUpdateOutcome: Equatable, Sendable {
+        /// The single atomic adoption batch committed and the receipt was installed.
+        case applied
+        /// The current layout already matches the recommendation; no PATCH was sent.
+        case noChange
+        /// No ready snapshot, the plan is unavailable, or the selection cannot form a valid batch.
+        case unavailable
+        /// The layout cannot be written on this pairing.
+        case readOnly
+        /// A 409 or revision/recommendation conflict refreshed the snapshot; nothing was replayed.
+        case conflict
+        /// The write failed without a conflict.
+        case failed
+    }
+
+    /// The outcome of `undoProtectedChange()`.
+    public enum ProtectedUndoOutcome: Equatable, Sendable {
+        /// The single-slot protected undo restored the pre-image and was consumed.
+        case restored
+        /// No protected undo is bound to the current revision or the state is not editable.
+        case unavailable
+        /// The layout cannot be written on this pairing.
+        case readOnly
+        /// A conflict rejected the undo and refreshed the snapshot; nothing was replayed.
+        case conflict
+        /// The write failed without a conflict.
+        case failed
+    }
+
+    /// One configurable timeline class row exposed to native timeline settings.
+    public struct TimelineEntryState: Equatable, Hashable, Identifiable, Sendable {
+        public var id: String { classId.rawValue }
+        public let classId: UIPlacementTimelineClassID
+        public let position: UIPlacementTimelinePosition
+        public let defaultPosition: UIPlacementTimelinePosition
+        public let hasOverride: Bool
+    }
+
+    /// One previously written but inactive timeline override present before first takeover (`!adopted`).
+    public struct TimelineInactiveChoice: Equatable, Hashable, Identifiable, Sendable {
+        public enum Kind: Equatable, Hashable, Sendable {
+            case position(UIPlacementTimelineClassID, UIPlacementTimelinePosition)
+            case initialDisclosure(UIPlacementTimelineDisclosure)
+            case grouping(UIPlacementTimelineGrouping)
+            case style(UIPlacementTimelineStyle)
+        }
+
+        public var id: String {
+            switch kind {
+            case .position(let classId, _): "\(scope.rawValue):position:\(classId.rawValue)"
+            case .initialDisclosure: "\(scope.rawValue):initial_disclosure"
+            case .grouping: "\(scope.rawValue):grouping"
+            case .style: "\(scope.rawValue):style"
+            }
+        }
+        public let scope: UIPlacementScope
+        public let kind: Kind
+
+        public init(scope: UIPlacementScope, kind: Kind) {
+            self.scope = scope
+            self.kind = kind
+        }
+    }
+
+    /// Native timeline editing state derived from `ui_placements_timeline_v2`, `layout.timeline`,
+    /// `recommendation.timeline`, and `effective_timeline`.
+    public struct TimelineEditorState: Equatable, Sendable {
+        public let available: Bool
+        public let adopted: Bool
+        public let scope: UIPlacementScope
+        public let revision: UIPlacementRevision?
+        public let recommendationDigest: String?
+        public let status: Status
+        public let feedback: Feedback?
+        public let canEdit: Bool
+        public let canRetry: Bool
+        public let entries: [TimelineEntryState]
+        public let disclosure: UIPlacementTimelineDisclosure
+        public let grouping: UIPlacementTimelineGrouping
+        public let disclosures: [UIPlacementTimelineDisclosure]
+        public let groupings: [UIPlacementTimelineGrouping]
+        public let hasAnyOverride: Bool
+        public let inactiveChoices: [TimelineInactiveChoice]
+        public let unknownInactiveChoiceCount: Int
+        public var hasInactiveChoices: Bool { !inactiveChoices.isEmpty || unknownInactiveChoiceCount > 0 }
+
+        public static let unavailable = TimelineEditorState(
+            available: false, adopted: false, scope: UIPlacementScope("global"),
+            revision: nil, recommendationDigest: nil,
+            status: .loading, feedback: nil,
+            canEdit: false, canRetry: false, entries: [],
+            disclosure: .collapsed, grouping: .single,
+            disclosures: [], groupings: [],
+            hasAnyOverride: false, inactiveChoices: [], unknownInactiveChoiceCount: 0
+        )
+    }
+
+    /// Pending first-edit timeline takeover confirmation bound to the scope, revision, and recommendation digest
+    /// captured when the confirmation opened.
+    public struct TimelineTakeoverSession: Equatable, Sendable {
+        /// Default choice for keeping historical inactive overrides on takeover (matches Web, Android, and Harmony).
+        public static let defaultKeepInactiveChoices = false
+
+        public enum Notice: String, Equatable, Sendable {
+            case loading
+            case saving
+            case legacyHub
+            case unavailable
+            case readOnly
+            case conflict
+            case saveFailed
+        }
+
+        public enum Resolution: Equatable, Sendable {
+            case close
+            case keepOpen(Notice?)
+        }
+
+        public let scope: UIPlacementScope
+        public let revision: UIPlacementRevision
+        public let recommendationDigest: String
+        public let edits: [TimelineEdit]
+
+        public init(scope: UIPlacementScope, revision: UIPlacementRevision,
+                    recommendationDigest: String, edits: [TimelineEdit]) {
+            self.scope = scope
+            self.revision = revision
+            self.recommendationDigest = recommendationDigest
+            self.edits = edits.map { edit in
+                switch edit {
+                case .setPosition(let classId, let position, let customScope):
+                    return .setPosition(classId, position, scope: customScope ?? scope)
+                case .setScene(let disclosure, let grouping, let customScope):
+                    return .setScene(initialDisclosure: disclosure, grouping: grouping, scope: customScope ?? scope)
+                case .clearOverride(let leaf, let classId, let customScope):
+                    return .clearOverride(leaf: leaf, classId: classId, scope: customScope ?? scope)
+                }
+            }
+        }
+
+        /// Captures a new takeover session from `state` when `!state.adopted` and revision/digest are known.
+        public static func open(from state: TimelineEditorState, edits: [TimelineEdit],
+                                scope: UIPlacementScope? = nil) -> TimelineTakeoverSession? {
+            guard state.available, !state.adopted,
+                  let revision = state.revision,
+                  let digest = state.recommendationDigest else { return nil }
+            return TimelineTakeoverSession(
+                scope: scope ?? state.scope,
+                revision: revision,
+                recommendationDigest: digest,
+                edits: edits
+            )
+        }
+
+        /// True only while the editor still needs takeover and matches the captured scope, revision, and digest.
+        public func isStillCurrent(state: TimelineEditorState, currentScope: UIPlacementScope? = nil) -> Bool {
+            state.available
+                && !state.adopted
+                && (currentScope ?? state.scope) == scope
+                && state.revision == revision
+                && state.recommendationDigest == recommendationDigest
+        }
+
+        /// Maps editor status + optional write outcome to an inline notice.
+        /// Reports `.saveFailed` ONLY when a write was actually sent and failed (`outcome == .failed`), never when
+        /// submission was skipped or blocked by read-only/offline/legacy/loading state.
+        public static func notice(for status: Status, feedback: Feedback? = nil,
+                                  outcome: TimelineEditOutcome? = nil) -> Notice? {
+            if let outcome {
+                switch outcome {
+                case .saved: return nil
+                case .failed: return .saveFailed
+                case .conflict: return .conflict
+                case .readOnly: return .readOnly
+                case .unavailable:
+                    switch status {
+                    case .loading: return .loading
+                    case .saving: return .saving
+                    case .legacyHub: return .legacyHub
+                    case .readOnly: return .readOnly
+                    case .unavailable, .ready: return .unavailable
+                    }
+                }
+            }
+            switch status {
+            case .loading: return .loading
+            case .saving: return .saving
+            case .legacyHub: return .legacyHub
+            case .unavailable: return .unavailable
+            case .readOnly: return .readOnly
+            case .ready:
+                switch feedback {
+                case .conflict: return .conflict
+                case .saveFailed: return .saveFailed
+                case nil: return nil
+                }
+            }
+        }
+
+        /// Decides whether the takeover confirmation should close or stay open with pending edits preserved for
+        /// manual retry after `editTimeline(_:keepInactiveChoices:)` returns.
+        public func resolveOutcome(_ outcome: TimelineEditOutcome, latestState: TimelineEditorState,
+                                   currentScope: UIPlacementScope? = nil) -> Resolution {
+            if outcome == .saved { return .close }
+            if isStillCurrent(state: latestState, currentScope: currentScope) {
+                return .keepOpen(Self.notice(for: latestState.status, feedback: latestState.feedback, outcome: outcome))
+            }
+            return .close
+        }
+    }
+
+    /// One atomic timeline layout edit submitted through `editTimeline(_:keepInactiveChoices:)`.
+    public enum TimelineEdit: Equatable, Sendable {
+        case setPosition(UIPlacementTimelineClassID, UIPlacementTimelinePosition, scope: UIPlacementScope? = nil)
+        case setScene(initialDisclosure: UIPlacementTimelineDisclosure? = nil,
+                      grouping: UIPlacementTimelineGrouping? = nil,
+                      scope: UIPlacementScope? = nil)
+        case clearOverride(leaf: UIPlacementTimelineLeaf, classId: UIPlacementTimelineClassID? = nil,
+                           scope: UIPlacementScope? = nil)
+    }
+
+    /// The outcome of `editTimeline(_:keepInactiveChoices:)` or `restoreTimelineDefaults()`.
+    public enum TimelineEditOutcome: Equatable, Sendable {
+        case saved, conflict, readOnly, unavailable, failed
+    }
+
+    private enum CommitOutcome: Sendable {
+        case saved, conflict, readOnly, unavailable, failed
     }
 
     public struct HTTPFailure: Error, Sendable {
@@ -90,6 +362,23 @@ public final class UIPlacementReader {
     }
 
     public var projection: UIPlacementProjection? { projection(in: defaultRegion) }
+    /// The built-in layout presets advertised by the current recommendation; empty on older Hubs.
+    public private(set) var presets: [UIPlacementPreset] = []
+    /// The server-protected single-step undo bound to the current layout revision; nil when absent or stale.
+    public private(set) var protectedUndo: UIPlacementProtectedUndo?
+    /// The whole-layout recommendation diff for every registered region in this client's scope. Derived from the
+    /// current snapshot by the pure planner; unavailable before a snapshot or on older Hubs without a digest.
+    public private(set) var recommendationUpdatePlan: UIPlacementRecommendationPlan
+    /// Server-resolved layout buckets for this host, present when negotiated via `?resolved=<host>`.
+    public private(set) var resolvedBuckets: [UIPlacementResolvedBucket] = []
+    /// Whether the public layout owner advertised `ui_placements_timeline_v2` on the active connection.
+    public private(set) var timelineV2Supported = false
+    /// Whether the public layout's timeline section has been adopted (`layout.timeline.adopted == true`).
+    public private(set) var timelineAdopted = false
+    /// Server-computed effective timeline buckets (`effective_timeline`), present after `?timeline=1`.
+    public private(set) var effectiveTimeline: [UIPlacementTimelineBucket] = []
+    /// Current native timeline editing state (unavailable when `ui_placements_timeline_v2` is absent).
+    public private(set) var timelineEditor: TimelineEditorState = .unavailable
     private var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
     @ObservationIgnored public var onProjectionChanged: (() -> Void)?
     @ObservationIgnored public var onEditorChanged: (() -> Void)?
@@ -104,23 +393,35 @@ public final class UIPlacementReader {
             case .loading, .saving:
                 break
             }
-            if oldValue != status { onEditorChanged?() }
+            if oldValue != status {
+                refreshTimelineEditorState()
+                onEditorChanged?()
+            }
         }
     }
     private var feedback: Feedback? {
-        didSet { if oldValue != feedback { onEditorChanged?() } }
+        didSet {
+            if oldValue != feedback {
+                refreshTimelineEditorState()
+                onEditorChanged?()
+            }
+        }
     }
     private var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
     @ObservationIgnored private var owner: UIPlacementOwnerRef?
-    @ObservationIgnored private var document: Document?
+    private var document: Document?
     @ObservationIgnored private var read: Read?
     @ObservationIgnored private var write: Write?
     @ObservationIgnored private var canRead = false
     @ObservationIgnored private var entryPresentation = false
+    @ObservationIgnored private var resolvedNegotiated = false
+    @ObservationIgnored private var timelineNegotiated = false
     @ObservationIgnored private var refresh: Task<Void, Never>?
-    @ObservationIgnored private var save: Task<Void, Never>?
+    @ObservationIgnored private var save: Task<CommitOutcome, Never>?
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var pendingRevision: UIPlacementRevision?
+    @ObservationIgnored private var readSequence = 0
+    @ObservationIgnored private var appliedReadSequence = 0
+    @ObservationIgnored private var pendingRevisions: Set<UIPlacementRevision> = []
     @ObservationIgnored private var readAfterSave = false
     private let scope: AppleUIPlacementScope
     private let defaultRegion: UIPlacementRegionID
@@ -134,6 +435,8 @@ public final class UIPlacementReader {
         self.scope = scope
         defaultRegion = region.id
         regions = [region] + additionalRegions
+        recommendationUpdatePlan = UIPlacementRecommendationPlan(
+            available: false, scope: UIPlacementScope(scope.rawValue), revision: UIPlacementRevision(""))
     }
 
     public func projection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
@@ -143,6 +446,27 @@ public final class UIPlacementReader {
     /// A surface that falls back to native placement when editing is unavailable can use the current projection.
     public func currentProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
         hasCurrentProjection ? projection(in: region) : nil
+    }
+
+    /// Returns the server-resolved bucket for `region` (and optional `mount`) in this reader's scope when available.
+    public func resolvedBucket(in region: UIPlacementRegionID,
+                               mount: UIPlacementMountID? = nil) -> UIPlacementResolvedBucket? {
+        resolvedBuckets.first {
+            $0.scope.rawValue == scope.rawValue && $0.regionId == region && $0.mount == mount
+        }
+    }
+
+    /// Active read-only timeline policy for this client's scope under contract §2.3: requires `ui_placements_timeline_v2`,
+    /// `layout.timeline.adopted == true`, and history-side `fold_classes` support (`assistant_timeline_v1`).
+    public func activeTimelinePolicy(historySupportsFoldClasses: Bool) -> UIPlacementTimelinePolicy? {
+        guard hasCurrentProjection else { return nil }
+        return UIPlacementTimelinePolicy.active(
+            hasTimelineV2: timelineV2Supported,
+            timelineAdopted: timelineAdopted,
+            historySupportsFoldClasses: historySupportsFoldClasses,
+            effective: effectiveTimeline,
+            scope: scope
+        )
     }
 
     @discardableResult
@@ -159,19 +483,29 @@ public final class UIPlacementReader {
         refresh?.cancel()
         // An answer or pending save for a different view cannot be reused after a downgrade.
         let presentation = privateManager == nil && hello.publicView != nil
-        if owner != target || presentation != entryPresentation { reset() }
+        let resolved = privateManager == nil && hello.advertisesResolved
+        let timeline = privateManager == nil && hello.advertisesTimeline
+        let timelineV2 = privateManager == nil && hello.advertisesTimelineV2
+        if owner != target || presentation != entryPresentation || resolved != resolvedNegotiated
+            || timeline != timelineNegotiated || timelineV2 != timelineV2Supported {
+            reset()
+        }
         entryPresentation = presentation
+        resolvedNegotiated = resolved
+        timelineNegotiated = timeline
+        if timelineV2Supported != timelineV2 { timelineV2Supported = timelineV2 }
         owner = target
         self.read = owner == nil ? nil : read
         self.write = owner == nil ? nil : write
         canRead = supported
+        refreshTimelineEditorState()
         if status == .saving, canRead {
             readAfterSave = true
             return nil
         }
         save?.cancel()
         generation += 1
-        pendingRevision = nil
+        pendingRevisions.removeAll()
         readAfterSave = false
         feedback = nil
         if canRead { return reread() }
@@ -184,7 +518,7 @@ public final class UIPlacementReader {
         // The opted-in event is also a capability signal when the fixed owner was offline at hello.
         guard event.owner == owner, !event.revision.rawValue.isEmpty else { return nil }
         if status == .saving {
-            pendingRevision = event.revision
+            pendingRevisions.insert(event.revision)
             return nil
         }
         guard event.revision != document?.layout.revision || status == .unavailable else { return nil }
@@ -198,12 +532,17 @@ public final class UIPlacementReader {
         refresh = nil
         save = nil
         generation += 1
+        readSequence = 0
+        appliedReadSequence = 0
         owner = nil
         read = nil
         write = nil
         canRead = false
         entryPresentation = false
-        pendingRevision = nil
+        resolvedNegotiated = false
+        timelineNegotiated = false
+        if timelineV2Supported { timelineV2Supported = false }
+        pendingRevisions.removeAll()
         readAfterSave = false
         feedback = nil
         install(nil)
@@ -272,6 +611,155 @@ public final class UIPlacementReader {
             + [.moveBefore(UIPlacementMoveBefore(target: target(id, in: region), beforeId: anchor))])
     }
 
+    /// Plan applying a server-advertised preset (default: `compact_focus`) in this client's scope from the current
+    /// snapshot. Returns an unavailable plan before a snapshot is ready or when the recommendation omits the preset.
+    public func planPresetApply(_ presetId: UIPlacementPresetID = .compactFocus) -> UIPlacementPresetPlan {
+        guard let document else {
+            return UIPlacementPresetPlan(available: false, presetId: presetId,
+                                         scope: UIPlacementScope(scope.rawValue),
+                                         revision: UIPlacementRevision(""))
+        }
+        return UIPlacementProjection.planPresetApply(layout: document.layout,
+                                                      recommendation: document.recommendation,
+                                                      scope: scope, presetId: presetId)
+    }
+
+    /// Apply a preset as one atomic PATCH tagged with its `preset_id`. A matching layout is a no-op without a PATCH;
+    /// a 409 or revision conflict is rejected fail-closed, refreshes the snapshot and is never replayed.
+    @discardableResult
+    public func applyPreset(_ presetId: UIPlacementPresetID = .compactFocus) async -> PresetApplyOutcome {
+        if status == .readOnly { return .readOnly }
+        guard let document else { return .unavailable }
+        guard status == .ready else { return .unavailable }
+        guard write != nil else { return .readOnly }
+        let plan = UIPlacementProjection.planPresetApply(layout: document.layout,
+                                                          recommendation: document.recommendation,
+                                                          scope: scope, presetId: presetId)
+        guard plan.available else { return .unavailable }
+        guard !plan.operations.isEmpty else { return .noChange }
+        switch await apply(plan.operations, presetId: plan.presetId) {
+        case .saved: return .applied
+        case .conflict: return .conflict
+        case .readOnly: return .readOnly
+        case .unavailable: return .unavailable
+        case .failed: return .failed
+        }
+    }
+
+    /// Plan the whole-layout recommendation update for this client's registered regions from the current snapshot.
+    public func planRecommendationUpdate() -> UIPlacementRecommendationPlan { recommendationUpdatePlan }
+
+    /// Apply the selected recommendation changes as one atomic PATCH (one `adopt_recommendation` followed by the
+    /// `clear_override` operations for explicitly selected overrides, never with `preset_id`). A matching layout or
+    /// an empty selection is a no-op only when the plan has no changes; a 409 or revision/recommendation conflict is
+    /// rejected fail-closed, refreshes the snapshot once and is never replayed.
+    @discardableResult
+    public func applyRecommendationUpdate(selecting keys: Set<String>) async -> RecommendationUpdateOutcome {
+        if status == .readOnly { return .readOnly }
+        guard document != nil else { return .unavailable }
+        guard status == .ready else { return .unavailable }
+        guard write != nil else { return .readOnly }
+        let plan = recommendationUpdatePlan
+        guard plan.available else { return .unavailable }
+        guard let operations = plan.operations(selecting: keys), !operations.isEmpty else {
+            return plan.changes.isEmpty ? .noChange : .unavailable
+        }
+        switch await apply(operations) {
+        case .saved: return .applied
+        case .conflict: return .conflict
+        case .readOnly: return .readOnly
+        case .unavailable: return .unavailable
+        case .failed: return .failed
+        }
+    }
+
+    /// Execute the single protected undo advertised for the current revision. The PATCH carries only
+    /// `undo_grouped_adoption` and never a `preset_id`; a conflict refreshes the snapshot and is never replayed.
+    @discardableResult
+    public func undoProtectedChange() async -> ProtectedUndoOutcome {
+        if status == .readOnly { return .readOnly }
+        guard let document else { return .unavailable }
+        guard status == .ready else { return .unavailable }
+        guard write != nil else { return .readOnly }
+        guard let undo = document.protectedUndo, undo.revision == document.layout.revision else { return .unavailable }
+        switch await apply([.undoGroupedAdoption(UIPlacementUndoGroupedAdoption(revision: document.layout.revision))]) {
+        case .saved: return .restored
+        case .conflict: return .conflict
+        case .readOnly: return .readOnly
+        case .unavailable: return .unavailable
+        case .failed: return .failed
+        }
+    }
+
+    /// Submit one or more timeline layout edits in a single atomic PATCH. When the public timeline has not yet been
+    /// adopted (`!timelineAdopted`), prepends `take_over_timeline` as the first operation in the batch so the server
+    /// takes over from the public owner's current effective fold state and applies the edit atomically. Once adopted,
+    /// `take_over_timeline` is never prepended.
+    @discardableResult
+    public func editTimeline(_ edits: [TimelineEdit], keepInactiveChoices: Bool? = nil) async -> TimelineEditOutcome {
+        if status == .readOnly { return .readOnly }
+        guard timelineV2Supported, status == .ready, let document, document.recommendation.timeline != nil else {
+            return .unavailable
+        }
+        guard write != nil else { return .readOnly }
+        let adopted = document.layout.timeline?.adopted == true
+        guard !edits.isEmpty || !adopted else { return .unavailable }
+
+        let defaultScope = UIPlacementScope(scope.rawValue)
+        var operations: [UIPlacementOp] = []
+        if !adopted {
+            operations.append(.takeOverTimeline(UIPlacementTakeOverTimeline(
+                revision: document.layout.revision,
+                recommendationDigest: document.recommendation.digest,
+                keepInactiveChoices: keepInactiveChoices
+            )))
+        }
+        for edit in edits {
+            switch edit {
+            case .setPosition(let classId, let position, let customScope):
+                operations.append(.setTimelinePosition(UIPlacementSetTimelinePosition(
+                    scope: customScope ?? defaultScope, classId: classId, position: position
+                )))
+            case .setScene(let disclosure, let grouping, let customScope):
+                operations.append(.setTimelineScene(UIPlacementSetTimelineScene(
+                    scope: customScope ?? defaultScope,
+                    initialDisclosure: disclosure, grouping: grouping
+                )))
+            case .clearOverride(let leaf, let classId, let customScope):
+                operations.append(.clearTimelineOverride(UIPlacementClearTimelineOverride(
+                    scope: customScope ?? defaultScope, leaf: leaf, classId: classId
+                )))
+            }
+        }
+        switch await apply(operations) {
+        case .saved: return .saved
+        case .conflict: return .conflict
+        case .readOnly: return .readOnly
+        case .unavailable: return .unavailable
+        case .failed: return .failed
+        }
+    }
+
+    /// Clears all timeline overrides in this device's scope while keeping adoption intact.
+    @discardableResult
+    public func restoreTimelineDefaults() async -> TimelineEditOutcome {
+        if status == .readOnly { return .readOnly }
+        guard timelineV2Supported, timelineAdopted, status == .ready, let document else { return .unavailable }
+        guard write != nil else { return .readOnly }
+        let targetScope = UIPlacementScope(scope.rawValue)
+        guard let bucket = document.layout.timeline?.overrides.first(where: { $0.scope == targetScope }) else {
+            return .saved
+        }
+        var edits: [TimelineEdit] = []
+        for entry in (bucket.entries ?? []).sorted(by: { $0.classId.rawValue < $1.classId.rawValue }) {
+            edits.append(.clearOverride(leaf: .position, classId: entry.classId, scope: targetScope))
+        }
+        if bucket.initialDisclosure != nil { edits.append(.clearOverride(leaf: .initialDisclosure, scope: targetScope)) }
+        if bucket.grouping != nil { edits.append(.clearOverride(leaf: .grouping, scope: targetScope)) }
+        guard !edits.isEmpty else { return .saved }
+        return await editTimeline(edits)
+    }
+
     private func adoption(in region: UIPlacementRegion, editing id: UIPlacementID, document: Document) -> [UIPlacementOp] {
         let ids = region.defaultOrder.isEmpty ? [id] : region.defaultOrder
         let missing = ids.filter { entries[region.id]?[$0]?.requiresAdoption == true }
@@ -311,77 +799,155 @@ public final class UIPlacementReader {
         }
     }
 
-    private func apply(_ operations: [UIPlacementOp]) async {
-        guard !operations.isEmpty, status == .ready, let write, let read, let document else { return }
+    @discardableResult
+    private func apply(_ operations: [UIPlacementOp], presetId: UIPlacementPresetID? = nil) async -> CommitOutcome {
+        guard !operations.isEmpty, status == .ready, let write, let read, let document else { return .unavailable }
         let generation = self.generation
-        let patch = UIPlacementPatch(owner: document.layout.owner, revision: document.layout.revision, operations: operations)
+        let patch = UIPlacementPatch(owner: document.layout.owner, revision: document.layout.revision,
+                                     operations: operations, presetId: presetId)
+        refresh?.cancel()
+        refresh = nil
+        pendingRevisions.removeAll()
+        readAfterSave = false
         feedback = nil
         status = .saving
-        let task = Task {
-            await commit(patch, recommendation: document.recommendation, generation: generation, read: read, write: write)
+        let task = Task { () -> CommitOutcome in
+            let outcome = await commit(patch, recommendation: document.recommendation, generation: generation,
+                                       read: read, write: write)
             if generation == self.generation { save = nil }
+            return outcome
         }
         save = task
-        await task.value
+        return await task.value
     }
 
     private func commit(_ patch: UIPlacementPatch, recommendation: UIPlacementRecommendation, generation: Int,
-                        read: Read, write: Write) async {
+                        read: Read, write: Write) async -> CommitOutcome {
+        let outcome: CommitOutcome
         do {
             try Task.checkCancellation()
             let data = try await write(patch)
-            let answer = try await snapshot(data, for: patch.owner, using: recommendation)
-            guard generation == self.generation, !Task.isCancelled else { return }
-            install(answer)
-            status = .ready
-        } catch {
-            guard generation == self.generation, !Task.isCancelled else { return }
-            if let failure = error as? HTTPFailure, failure.requiresReread {
-                // Write conflicts require a fresh GET, followed by another explicit choice from the user.
-                pendingRevision = nil
-                readAfterSave = false
-                do {
-                    let data = try await read()
-                    let answer = try await snapshot(data, for: patch.owner)
-                    guard generation == self.generation, !Task.isCancelled else { return }
-                    install(answer)
-                    status = .ready
-                    feedback = .conflict
-                } catch {
-                    guard generation == self.generation, !Task.isCancelled else { return }
+            let preview = try await snapshot(data, for: patch.owner, using: recommendation,
+                                             preservingEffectiveTimeline: effectiveTimeline)
+            guard generation == self.generation, !Task.isCancelled else { return .unavailable }
+            readSequence += 1
+            appliedReadSequence = readSequence
+            // Install the receipt immediately as a local preview; keep it until the authoritative GET completes.
+            install(preview)
+            outcome = .saved
+
+            readAfterSave = false
+            readSequence += 1
+            let rereadSequence = readSequence
+            do {
+                try Task.checkCancellation()
+                let rereadData: Data
+                if let latestRead = self.read {
+                    rereadData = try await latestRead()
+                } else {
+                    rereadData = try await read()
+                }
+                guard generation == self.generation, !Task.isCancelled else { return .saved }
+                let authoritative = try await snapshot(rereadData, for: patch.owner)
+                guard generation == self.generation, !Task.isCancelled else { return .saved }
+                let stalePreWrite = preview.document.layout.revision != patch.revision
+                    && authoritative.document.layout.revision == patch.revision
+                if rereadSequence >= appliedReadSequence {
+                    appliedReadSequence = rereadSequence
+                    if stalePreWrite {
+                        status = .unavailable
+                    } else {
+                        install(authoritative)
+                        status = .ready
+                    }
+                }
+            } catch {
+                guard generation == self.generation, !Task.isCancelled else { return .saved }
+                if rereadSequence >= appliedReadSequence {
+                    appliedReadSequence = rereadSequence
                     status = Self.readFailure(error)
                 }
+            }
+        } catch {
+            guard generation == self.generation, !Task.isCancelled else { return .unavailable }
+            if let failure = error as? HTTPFailure, failure.requiresReread {
+                // Write conflicts require a fresh GET, followed by another explicit choice from the user.
+                pendingRevisions.removeAll()
+                readAfterSave = false
+                readSequence += 1
+                let conflictSequence = readSequence
+                do {
+                    let data: Data
+                    if let latestRead = self.read {
+                        data = try await latestRead()
+                    } else {
+                        data = try await read()
+                    }
+                    guard generation == self.generation, !Task.isCancelled else { return .unavailable }
+                    let answer = try await snapshot(data, for: patch.owner)
+                    guard generation == self.generation, !Task.isCancelled else { return .unavailable }
+                    if conflictSequence >= appliedReadSequence {
+                        appliedReadSequence = conflictSequence
+                        install(answer)
+                        status = .ready
+                        feedback = .conflict
+                    }
+                } catch {
+                    guard generation == self.generation, !Task.isCancelled else { return .unavailable }
+                    if conflictSequence >= appliedReadSequence {
+                        appliedReadSequence = conflictSequence
+                        status = Self.readFailure(error)
+                    }
+                }
+                outcome = .conflict
             } else if let failure = error as? HTTPFailure, [403, 404, 405, 503].contains(failure.status) {
                 status = Self.readFailure(failure)
+                outcome = failure.status == 403 ? .readOnly : .unavailable
             } else {
                 status = .ready
                 feedback = .saveFailed
+                outcome = .failed
             }
         }
-        let revision = pendingRevision
-        let needsRead = readAfterSave || (revision != nil && revision != self.document?.layout.revision)
-        pendingRevision = nil
+        let currentRevision = self.document?.layout.revision
+        let unseenRevision = pendingRevisions.contains { revision in
+            if status == .unavailable { return true }
+            if revision == currentRevision { return false }
+            if revision == patch.revision && currentRevision != patch.revision { return false }
+            return true
+        }
+        let needsRead = readAfterSave || unseenRevision
+        pendingRevisions.removeAll()
         readAfterSave = false
-        if needsRead { reread() }
+        if needsRead {
+            if unseenRevision { canRead = true }
+            reread()
+        }
+        return outcome
     }
 
     @discardableResult
     private func reread() -> Task<Void, Never>? {
         guard let owner, let read else { return nil }
         refresh?.cancel()
+        readSequence += 1
+        let sequence = readSequence
+        let generation = self.generation
         status = .loading
         let task = Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 let data = try await read()
-                guard let self else { return }
+                guard let self, generation == self.generation, !Task.isCancelled else { return }
                 let answer = try await self.snapshot(data, for: owner)
-                try Task.checkCancellation()
+                guard generation == self.generation, sequence >= self.appliedReadSequence, !Task.isCancelled else { return }
+                self.appliedReadSequence = sequence
                 self.install(answer)
                 self.status = .ready
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.status = Self.readFailure(error)
+                guard let self, generation == self.generation, sequence >= self.appliedReadSequence, !Task.isCancelled else { return }
+                self.appliedReadSequence = sequence
+                self.status = Self.readFailure(error)
             }
         }
         refresh = task
@@ -399,15 +965,224 @@ public final class UIPlacementReader {
     private func install(_ answer: Snapshot?) {
         document = answer?.document
         entries = answer?.entries ?? [:]
+        let presets = answer?.document.recommendation.presets ?? []
+        let presetsChanged = self.presets != presets
+        if presetsChanged { self.presets = presets }
+        let undoChanged = protectedUndo != answer?.document.protectedUndo
+        if undoChanged { protectedUndo = answer?.document.protectedUndo }
+        let nextResolved = answer?.document.resolved ?? []
+        let resolvedChanged = resolvedBuckets != nextResolved
+        if resolvedChanged { resolvedBuckets = nextResolved }
+        let adopted = answer?.document.layout.timeline?.adopted == true
+        let timelineAdoptedChanged = timelineAdopted != adopted
+        if timelineAdoptedChanged { timelineAdopted = adopted }
+        let nextTimeline = answer?.document.effectiveTimeline ?? []
+        let effectiveTimelineChanged = effectiveTimeline != nextTimeline
+        if effectiveTimelineChanged { effectiveTimeline = nextTimeline }
+        let timelineEditorChanged = refreshTimelineEditorState()
+        let nextPlan = answer.map {
+            UIPlacementProjection.planRecommendationUpdate(
+                layout: $0.document.layout, recommendation: $0.document.recommendation,
+                scope: scope, regions: regions, entryPresentation: entryPresentation)
+        } ?? UIPlacementRecommendationPlan(
+            available: false, scope: UIPlacementScope(scope.rawValue), revision: UIPlacementRevision(""))
+        let planChanged = recommendationUpdatePlan != nextPlan
+        if planChanged { recommendationUpdatePlan = nextPlan }
         let value = answer?.projections ?? [:]
-        guard value != projections else { return }
-        projections = value
-        onProjectionChanged?()
+        if value != projections || resolvedChanged || timelineAdoptedChanged || effectiveTimelineChanged {
+            projections = value
+            onProjectionChanged?()
+        }
+        if presetsChanged || undoChanged || planChanged || resolvedChanged
+            || timelineAdoptedChanged || effectiveTimelineChanged || timelineEditorChanged {
+            onEditorChanged?()
+        }
+    }
+
+    @discardableResult
+    private func refreshTimelineEditorState() -> Bool {
+        let next = Self.makeTimelineEditorState(
+            document: document,
+            effectiveTimeline: effectiveTimeline,
+            timelineV2Supported: timelineV2Supported,
+            status: status,
+            feedback: feedback,
+            canRead: canRead,
+            hasWriter: write != nil,
+            scope: scope
+        )
+        let changed = timelineEditor != next
+        if changed { timelineEditor = next }
+        return changed
+    }
+
+    private static func makeTimelineEditorState(
+        document: Document?,
+        effectiveTimeline: [UIPlacementTimelineBucket],
+        timelineV2Supported: Bool,
+        status: Status,
+        feedback: Feedback?,
+        canRead: Bool,
+        hasWriter: Bool,
+        scope: AppleUIPlacementScope
+    ) -> TimelineEditorState {
+        let currentScope = UIPlacementScope(scope.rawValue)
+        guard timelineV2Supported, let document, let recommendation = document.recommendation.timeline else {
+            return TimelineEditorState(
+                available: false, adopted: false, scope: currentScope,
+                revision: document?.layout.revision, recommendationDigest: document?.recommendation.digest,
+                status: status, feedback: feedback,
+                canEdit: false, canRetry: status == .unavailable && canRead, entries: [],
+                disclosure: .collapsed, grouping: .single,
+                disclosures: [], groupings: [],
+                hasAnyOverride: false, inactiveChoices: [], unknownInactiveChoiceCount: 0
+            )
+        }
+        let host = scope.wireHost.rawValue
+        let formFactor = scope == .iPhone ? "compact" : "regular"
+        let lookup = [UIPlacementScope(scope.rawValue), UIPlacementScope(formFactor), UIPlacementScope("global")]
+        let activeBucket = lookup.lazy.compactMap { target in
+            effectiveTimeline.first { $0.scope == target }
+        }.first
+        let effectivePositions: [UIPlacementTimelineClassID: UIPlacementTimelinePosition] = Dictionary(
+            (activeBucket?.entries ?? []).compactMap { entry in
+                guard let position = entry.position else { return nil }
+                return (entry.classId, position)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let scopeOverride = document.layout.timeline?.overrides.first { $0.scope.rawValue == scope.rawValue }
+        let overriddenClasses = Set((scopeOverride?.entries ?? []).map(\.classId))
+
+        var entries: [TimelineEntryState] = []
+        for item in recommendation.catalog {
+            if case .unknown = item.classId { continue }
+            if !item.hosts.isEmpty && !item.hosts.contains(host) { continue }
+            let position = effectivePositions[item.classId] ?? item.defaultPosition
+            if case .unknown = position { continue }
+            entries.append(TimelineEntryState(
+                classId: item.classId,
+                position: position,
+                defaultPosition: item.defaultPosition,
+                hasOverride: overriddenClasses.contains(item.classId)
+            ))
+        }
+        let adopted = document.layout.timeline?.adopted == true
+        var inactiveChoices: [TimelineInactiveChoice] = []
+        var unknownInactiveChoiceCount = 0
+        if !adopted {
+            for bucket in document.layout.timeline?.overrides ?? [] {
+                for entry in bucket.entries ?? [] {
+                    guard let position = entry.position else { continue }
+                    if case .unknown = entry.classId {
+                        unknownInactiveChoiceCount += 1
+                        continue
+                    }
+                    if case .unknown = position {
+                        unknownInactiveChoiceCount += 1
+                        continue
+                    }
+                    inactiveChoices.append(TimelineInactiveChoice(
+                        scope: bucket.scope, kind: .position(entry.classId, position)
+                    ))
+                }
+                if let disclosure = bucket.initialDisclosure {
+                    if case .unknown = disclosure {
+                        unknownInactiveChoiceCount += 1
+                    } else {
+                        inactiveChoices.append(TimelineInactiveChoice(
+                            scope: bucket.scope, kind: .initialDisclosure(disclosure)
+                        ))
+                    }
+                }
+                if let grouping = bucket.grouping {
+                    if case .unknown = grouping {
+                        unknownInactiveChoiceCount += 1
+                    } else {
+                        inactiveChoices.append(TimelineInactiveChoice(
+                            scope: bucket.scope, kind: .grouping(grouping)
+                        ))
+                    }
+                }
+                if let style = bucket.style {
+                    if case .unknown = style {
+                        unknownInactiveChoiceCount += 1
+                    } else {
+                        inactiveChoices.append(TimelineInactiveChoice(
+                            scope: bucket.scope, kind: .style(style)
+                        ))
+                    }
+                }
+            }
+        }
+        let hasSceneOverride = scopeOverride?.initialDisclosure != nil
+            || scopeOverride?.grouping != nil
+        let disclosures = recommendation.disclosures.filter { if case .unknown = $0 { false } else { true } }
+        let groupings = recommendation.groupings.filter { if case .unknown = $0 { false } else { true } }
+        let available = !entries.isEmpty
+        return TimelineEditorState(
+            available: available,
+            adopted: adopted,
+            scope: currentScope,
+            revision: document.layout.revision,
+            recommendationDigest: document.recommendation.digest,
+            status: status == .ready && !hasWriter ? .readOnly : status,
+            feedback: feedback,
+            canEdit: available && status == .ready && hasWriter,
+            canRetry: status == .unavailable && canRead,
+            entries: entries,
+            disclosure: activeBucket?.initialDisclosure ?? disclosures.first ?? .collapsed,
+            grouping: activeBucket?.grouping ?? groupings.first ?? .single,
+            disclosures: disclosures,
+            groupings: groupings,
+            hasAnyOverride: !overriddenClasses.isEmpty || hasSceneOverride,
+            inactiveChoices: inactiveChoices,
+            unknownInactiveChoiceCount: unknownInactiveChoiceCount
+        )
     }
 
     private struct Document: Decodable, Sendable {
         let layout: UIPlacementLayout
         let recommendation: UIPlacementRecommendation
+        let effective: [UIPlacementBucket]?
+        let resolved: [UIPlacementResolvedBucket]?
+        let effectiveTimeline: [UIPlacementTimelineBucket]?
+        let protectedUndo: UIPlacementProtectedUndo?
+
+        init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
+             effective: [UIPlacementBucket]? = nil,
+             resolved: [UIPlacementResolvedBucket]? = nil,
+             effectiveTimeline: [UIPlacementTimelineBucket]? = nil,
+             protectedUndo: UIPlacementProtectedUndo? = nil) {
+            self.layout = layout
+            self.recommendation = recommendation
+            self.effective = effective
+            self.resolved = resolved
+            self.effectiveTimeline = effectiveTimeline
+            // A stale marker never binds to a different revision.
+            self.protectedUndo = protectedUndo.flatMap { $0.revision == layout.revision ? $0 : nil }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case layout
+            case recommendation
+            case effective
+            case resolved
+            case effectiveTimeline = "effective_timeline"
+            case protectedUndo = "protected_undo"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let layout = try c.decode(UIPlacementLayout.self, forKey: .layout)
+            let recommendation = try c.decode(UIPlacementRecommendation.self, forKey: .recommendation)
+            let effective: [UIPlacementBucket]? = try? c.decodeIfPresent([UIPlacementBucket].self, forKey: .effective)
+            let resolved: [UIPlacementResolvedBucket]? = try? c.decodeIfPresent([UIPlacementResolvedBucket].self, forKey: .resolved)
+            let effectiveTimeline: [UIPlacementTimelineBucket]? = try? c.decodeIfPresent([UIPlacementTimelineBucket].self, forKey: .effectiveTimeline)
+            let protectedUndo: UIPlacementProtectedUndo? = try? c.decodeIfPresent(UIPlacementProtectedUndo.self, forKey: .protectedUndo)
+            self.init(layout: layout, recommendation: recommendation, effective: effective, resolved: resolved,
+                      effectiveTimeline: effectiveTimeline, protectedUndo: protectedUndo)
+        }
     }
 
     private struct Snapshot: Sendable {
@@ -417,18 +1192,24 @@ public final class UIPlacementReader {
     }
 
     private func snapshot(_ data: Data, for owner: UIPlacementOwnerRef,
-                          using recommendation: UIPlacementRecommendation? = nil) async throws -> Snapshot {
-        try await Self.decode(data, for: owner, using: recommendation, scope: scope, regions: regions,
-                              entryPresentation: entryPresentation)
+                          using recommendation: UIPlacementRecommendation? = nil,
+                          preservingEffectiveTimeline: [UIPlacementTimelineBucket]? = nil) async throws -> Snapshot {
+        try await Self.decode(data, for: owner, using: recommendation,
+                              preservingEffectiveTimeline: preservingEffectiveTimeline,
+                              scope: scope, regions: regions, entryPresentation: entryPresentation)
     }
 
     @concurrent private static func decode(_ data: Data, for owner: UIPlacementOwnerRef,
-                                           using recommendation: UIPlacementRecommendation?, scope: AppleUIPlacementScope,
+                                           using recommendation: UIPlacementRecommendation?,
+                                           preservingEffectiveTimeline: [UIPlacementTimelineBucket]?,
+                                           scope: AppleUIPlacementScope,
                                            regions: [UIPlacementRegion], entryPresentation: Bool) async throws -> Snapshot {
         let document: Document
         if let recommendation {
             let receipt = try JSON.decoder.decode(UIPlacementReceipt.self, from: data)
-            document = Document(layout: receipt.layout, recommendation: recommendation)
+            document = Document(layout: receipt.layout, recommendation: recommendation,
+                                effectiveTimeline: preservingEffectiveTimeline,
+                                protectedUndo: receipt.protectedUndo)
         } else {
             document = try JSON.decoder.decode(Document.self, from: data)
         }
@@ -438,8 +1219,31 @@ public final class UIPlacementReader {
         var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
         var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
         for region in regions {
-            let projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+            let projection: UIPlacementProjection
+            if let resolved = document.resolved?.first(where: {
+                $0.scope.rawValue == scope.rawValue && $0.regionId == region.id && $0.mount == nil
+            }) ?? document.resolved?.first(where: {
+                $0.scope.rawValue == scope.rawValue && $0.regionId == region.id
+            }) {
+                projection = UIPlacementProjection(resolved: resolved, layout: document.layout,
+                                                   recommendation: document.recommendation,
                                                    scope: scope, region: region, entryPresentation: entryPresentation)
+            } else if !region.released.isEmpty {
+                let effectiveBucket = document.effective?.first {
+                    $0.scope.rawValue == scope.rawValue && $0.regionId == region.id
+                } ?? UIPlacementProjection.effectiveBucket(from: document.layout, scope: scope, region: region)
+                let merged = UIPlacementProjection.mergeReleasedWithEffective(
+                    released: region.released, effective: effectiveBucket,
+                    overrides: document.layout.overrides.filter { $0.regionId == region.id },
+                    scope: scope, region: region, entryPresentation: entryPresentation
+                )
+                projection = UIPlacementProjection(resolved: merged, layout: document.layout,
+                                                   recommendation: document.recommendation,
+                                                   scope: scope, region: region, entryPresentation: entryPresentation)
+            } else {
+                projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+                                                   scope: scope, region: region, entryPresentation: entryPresentation)
+            }
             projections[region.id] = projection
             entries[region.id] = projection.editEntries(layout: document.layout, recommendation: document.recommendation,
                                                         scope: scope, region: region)

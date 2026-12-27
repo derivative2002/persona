@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -40,6 +41,13 @@ type SessionHierarchy struct {
 	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
+	// RuntimeReadTurn is an opaque receipt target for the finished turn. The manager echoes it only to the
+	// runtime that supplied it. RuntimeMarkedUnread is an explicit user choice for that same turn.
+	RuntimeReadTurn     string `json:"runtime_read_turn,omitempty"`
+	RuntimeMarkedUnread bool   `json:"runtime_marked_unread,omitempty"`
+	// RuntimeReadAt goes with a finished turn the user has not read in the runtime's own app: how far they had read the
+	// session there. An earlier answer may be read though this turn is not, and it is all a quiet end shows (QuietEnd).
+	RuntimeReadAt time.Time `json:"runtime_read_at,omitzero"`
 	// CompletedTodo is display-only task ownership. Keep this sparse reference out of every Session's hot row.
 	CompletedTodo *TodoRef `json:"completed_todo,omitempty"`
 	// ParentAgentID is the session on the same machine a side session was started from (docs/protocol/protocol.md
@@ -113,6 +121,15 @@ type SessionHierarchy struct {
 	// OutputTokens is cumulative generated output, not the latest context size or transcript revision.
 	// Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class.
 	OutputTokens int32 `json:"output_tokens,omitempty"`
+	// QueuedUnconfirmed lists zero-based positions in Queued that may already have been delivered.
+	// These inputs are available for review and withdrawal, never for automatic replay.
+	QueuedUnconfirmed []int `json:"queued_unconfirmed,omitempty"`
+	// WithdrawnQueuedIDs lists recent client_msg_ids of messages that entered a session's native queue and were later
+	// removed without entering the transcript (for example deleted from Codex's queue outside Persona or via
+	// session.queue.edit, #32509). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size
+	// class; encoded as top-level "withdrawn_queued_ids" only when non-empty. Clients use it only to settle optimistic
+	// local pending/outbox bubbles and send feedback; it never hides real transcript items.
+	WithdrawnQueuedIDs []wireids.ClientMsgID `json:"withdrawn_queued_ids,omitempty"`
 	// View is the session as every client draws it: one of five phases, why, whether its row counts in the Agents
 	// list's Needs you, and its rank (docs/protocol/agent-states.md "Five phases", #15397), encoded as the top-level
 	// "view" key. The manager computes it on the lists it publishes (assistant/agentview); state and status stay as
@@ -156,6 +173,26 @@ type SessionHierarchy struct {
 	ArchiveSource *ArchiveSource `json:"archive_source,omitempty"`
 	// AgentIntroduced marks Agent-introduced sessions (#19545); encoded as top-level "agent_introduced" when true.
 	AgentIntroduced bool `json:"agent_introduced,omitempty"`
+	// ListedInAgents marks an eligible Lark-originated assistant conversation moved from Persona chats into the Agents
+	// sidebar section (#37843); encoded as top-level "listed_in_agents" when true.
+	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while remaining reachable under
+	// its owning conversation and task (#40686); encoded as top-level "hidden_in_agents" when true.
+	HiddenInAgents bool `json:"hidden_in_agents,omitempty"`
+	// ScheduledRun is a runtime hint about a structured scheduler launch, never a session identity.
+	ScheduledRun bool `json:"scheduled_run,omitempty"`
+	// RuntimeDispatch is a one-turn worker template corroborated by its independent title.
+	// Like ScheduledRun, this is a display hint only. It never implies ownership.
+	RuntimeDispatch bool `json:"runtime_dispatch,omitempty"`
+	// RuntimeFollowup is evidence of subsequent input, even outside Persona.
+	RuntimeFollowup bool `json:"runtime_followup,omitempty"`
+	// QuietEnd: the agent's latest turn ended with nothing to say (a bot's NO_REPLY in Orca, #41190), so its end is
+	// nothing to read. SaidAt is when the agent last said something before that turn, zero when that is not known: only
+	// words from then that nobody has seen leave the session unread. Set by the node, through Session.SetQuietEnd.
+	QuietEnd bool      `json:"quiet_end,omitempty"`
+	SaidAt   time.Time `json:"said_at,omitzero"`
+	// BackgroundUnread is the manager's list projection for selective Unread (#34961).
+	BackgroundUnread OptionalBool `json:"background_unread,omitempty"`
 	// TopicSummary carries the lightweight Conversation Topics rollup on assistant conversation list rows when a
 	// durable board exists (#18847 Phase 2). Stored here so ordinary Session rows stay inside their 1,536-byte
 	// allocation size class; encoded as top-level "topic_summary" only when non-nil. Use Session.TopicSummary /
@@ -186,6 +223,56 @@ type SessionHierarchy struct {
 	CurrentWorktree string `json:"current_worktree,omitempty"`
 	// CurrentBranch is the branch checked out at CurrentCwd ("" when detached or unknown).
 	CurrentBranch string `json:"current_branch,omitempty"`
+	// Bot marks a session owned by an autonomous bot runtime: its opaque bot id, display name, and whether this row is
+	// the bot's open Home Chat (docs/protocol/protocol.md, #42034). Absent on every non-bot session. Stored here so
+	// ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as top-level "bot".
+	Bot *BotRef `json:"bot,omitempty"`
+	// ReportedModels maps configured provider model IDs (and tier aliases pointing at them) on this session's launcher
+	// to their known upstream echoed model ID (ProviderModel.ReportedModel), only for entries where one is configured
+	// (#43195). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "reported_models" only when non-empty. Use Session.ReportedModels / SetReportedModels.
+	ReportedModels map[string]string `json:"reported_models,omitempty"`
+}
+
+// BotID is the opaque identifier a host runtime gives one of its bots (SessionHierarchy.Bot).
+type BotID string
+
+// BotRef identifies the bot a session belongs to on the wire: {"id": string, "name": string, "home": bool}.
+// Home is true for the bot's open Home Chat and false for its side chats, runs, and earlier Home Chats.
+type BotRef struct {
+	ID   BotID  `json:"id"`
+	Name string `json:"name"`
+	Home bool   `json:"home"`
+}
+
+// Clone returns an independent copy of b, or nil when b is nil.
+func (b *BotRef) Clone() *BotRef {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	return &cp
+}
+
+// Equal reports whether b and other describe the same bot mark.
+func (b *BotRef) Equal(other *BotRef) bool {
+	if b == nil || other == nil {
+		return b == other
+	}
+	return *b == *other
+}
+
+// Sanitized returns a trimmed copy of b, or nil when b carries neither an id nor a name.
+func (b *BotRef) Sanitized() *BotRef {
+	if b == nil {
+		return nil
+	}
+	id := BotID(strings.TrimSpace(string(b.ID)))
+	name := strings.TrimSpace(b.Name)
+	if id == "" && name == "" {
+		return nil
+	}
+	return &BotRef{ID: id, Name: name, Home: b.Home}
 }
 
 // ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
@@ -292,8 +379,9 @@ func SameEngineHistory(a, b []EngineLeg) bool {
 	})
 }
 
-// FoldedAsWorker is SessionHierarchy.FoldedAs for a worker of a tab team: another running Agent in the tab whose first
-// pane runs the lead it folds under (docs/protocol/protocol.md "Session hierarchy", #5180).
+// FoldedAsWorker is SessionHierarchy.FoldedAs for a worker of a tab team: another running Agent, one an Agent or Persona
+// introduced, in the tab whose first pane runs the lead it folds under (docs/protocol/protocol.md "Session hierarchy",
+// #5180, #42305).
 const FoldedAsWorker = "worker"
 
 // FoldedAsSide is SessionHierarchy.FoldedAs for a side session (a Claude desktop app's side chat, /btw question or
@@ -326,14 +414,16 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return h.QuotaScope == "" && !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread && h.RuntimeReadAt.IsZero() &&
+		h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && !h.QuietEnd && h.SaidAt.IsZero() && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
-		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
+		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == "" &&
+		h.Bot == nil && len(h.ReportedModels) == 0
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -379,6 +469,51 @@ func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
 	s.setHierarchy(h)
 }
 
+// RuntimeReadTurn identifies the result that a read receipt can acknowledge. Empty keeps the legacy protocol.
+func (s *Session) RuntimeReadTurn() string {
+	if s.Hierarchy == nil || s.SourceKind != SourceRuntime || s.Status != StatusDone {
+		return ""
+	}
+	return s.Hierarchy.RuntimeReadTurn
+}
+
+// RuntimeMarkedUnread distinguishes a deliberate reminder from a runtime that simply reports done.
+func (s *Session) RuntimeMarkedUnread() bool {
+	return s.RuntimeReadTurn() != "" && s.Hierarchy.RuntimeMarkedUnread
+}
+
+// RuntimeReadAt is how far the user has read the session in the runtime's own app; zero when that is not known.
+func (s *Session) RuntimeReadAt() time.Time {
+	if s.Hierarchy == nil {
+		return time.Time{}
+	}
+	return s.Hierarchy.RuntimeReadAt
+}
+
+// QuietEnd reports that the agent's latest turn ended with nothing to say.
+func (s *Session) QuietEnd() bool { return s.Hierarchy != nil && s.Hierarchy.QuietEnd }
+
+// SaidAt is when the agent last said something before a quiet end; zero when that is not known.
+func (s *Session) SaidAt() time.Time {
+	if s.Hierarchy == nil {
+		return time.Time{}
+	}
+	return s.Hierarchy.SaidAt
+}
+
+// SetQuietEnd records or clears a quiet end without changing other copies of the row.
+func (s *Session) SetQuietEnd(quiet bool, saidAt time.Time) {
+	if !quiet {
+		saidAt = time.Time{}
+	}
+	if s.QuietEnd() == quiet && s.SaidAt().Equal(saidAt) {
+		return
+	}
+	h := s.hierarchy()
+	h.QuietEnd, h.SaidAt = quiet, saidAt
+	s.setHierarchy(h)
+}
+
 // HiddenByDirectory reports the manager's directory visibility without growing every session row.
 func (s *Session) HiddenByDirectory() bool {
 	return s.Hierarchy != nil && s.Hierarchy.HiddenByDirectory
@@ -392,6 +527,51 @@ func (s *Session) SetHiddenByDirectory(hidden bool) {
 	h := s.hierarchy()
 	h.HiddenByDirectory = hidden
 	s.setHierarchy(h)
+}
+
+// TodoIDs are the to-dos the row names, each once: the one it is on, open or completed, and those it was started for (CreationID)
+// and archived with (ArchiveSource).
+func (s *Session) TodoIDs() []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	if s.Todo != nil {
+		add(s.Todo.ID)
+	}
+	if done := s.CompletedTodo(); done != nil {
+		add(done.ID)
+	}
+	add(s.CreationID())
+	if src := s.ArchiveSource(); src != nil {
+		add(string(src.TodoID))
+	}
+	return ids
+}
+
+// WithTodos is the row naming only the to-dos named says of (TodoIDs), and whether it is not the row itself: one on another to-do
+// reads as one on none, neither started for one nor archived with one. The row itself is not changed.
+func (s Session) WithTodos(named func(id string) bool) (_ Session, changed bool) {
+	if s.Todo != nil && !named(s.Todo.ID) {
+		s.Todo, changed = nil, true
+	}
+	if done := s.CompletedTodo(); done != nil && !named(done.ID) {
+		s.SetCompletedTodo(nil)
+		changed = true
+	}
+	if id := s.CreationID(); id != "" && !named(id) {
+		s.SetCreationID("")
+		changed = true
+	}
+	if src := s.ArchiveSource(); src != nil && src.TodoID != "" && !named(string(src.TodoID)) {
+		src = src.Clone()
+		src.TodoID = ""
+		s.SetArchiveSource(src)
+		changed = true
+	}
+	return s, changed
 }
 
 // CompletedTodo is the last completed association for navigation, never active work.
@@ -424,12 +604,15 @@ func (s *Session) hierarchy() SessionHierarchy {
 	}
 	h.EngineHistory = slices.Clone(h.EngineHistory)
 	h.Aliases = slices.Clone(h.Aliases)
+	h.QueuedUnconfirmed = slices.Clone(h.QueuedUnconfirmed)
+	h.WithdrawnQueuedIDs = slices.Clone(h.WithdrawnQueuedIDs)
 	h.BackgroundEnded = slices.Clone(h.BackgroundEnded)
 	h.ContextBreakdown = h.ContextBreakdown.Clone()
 	h.Routes = slices.Clone(h.Routes)
 	h.RouteLease = h.RouteLease.Clone()
 	h.ArchiveSource = h.ArchiveSource.Clone()
 	h.TopicSummary = h.TopicSummary.Clone()
+	h.Bot = h.Bot.Clone()
 	return h
 }
 
@@ -716,6 +899,22 @@ func SessionNamesID(row Session, id string) bool {
 	return slices.Contains(row.Aliases(), id)
 }
 
+// UniqueSessionNamed resolves an exact ID or alias on its original machine.
+// Multiple different sessions claiming the same name are inconclusive.
+func UniqueSessionNamed(rows []Session, machine, id string) (Session, bool) {
+	var found Session
+	for _, row := range rows {
+		if row.MachineID != machine || row.SessionID == "" || !SessionNamesID(row, id) {
+			continue
+		}
+		if found.SessionID != "" && found.SessionID != row.SessionID {
+			return Session{}, false
+		}
+		found = row
+	}
+	return found, found.SessionID != ""
+}
+
 // Aliases are the other session ids the row's conversation is known by on its machine (SessionHierarchy.Aliases);
 // nil when none. Shared with the row's other copies: not to be changed.
 func (s *Session) Aliases() []string {
@@ -844,6 +1043,74 @@ func (s *Session) SetAgentIntroduced(introduced bool) {
 	s.setHierarchy(h)
 }
 
+// IsListedInAgents reports whether an assistant conversation is placed in the Agents sidebar section (#37843).
+func (s *Session) IsListedInAgents() bool {
+	return s != nil && s.Hierarchy != nil && s.Hierarchy.ListedInAgents
+}
+
+// SetListedInAgents sets whether an assistant conversation is placed in the Agents sidebar section (#37843).
+func (s *Session) SetListedInAgents(listed bool) {
+	if s.IsListedInAgents() == listed {
+		return
+	}
+	h := s.hierarchy()
+	h.ListedInAgents = listed
+	s.setHierarchy(h)
+}
+
+// IsHiddenInAgents reports whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) IsHiddenInAgents() bool {
+	return s != nil && s.Hierarchy != nil && s.Hierarchy.HiddenInAgents
+}
+
+// SetHiddenInAgents sets whether a conversation-dispatched Agent is hidden from the Agents list (#40686).
+func (s *Session) SetHiddenInAgents(hidden bool) {
+	if s.IsHiddenInAgents() == hidden {
+		return
+	}
+	h := s.hierarchy()
+	h.HiddenInAgents = hidden
+	s.setHierarchy(h)
+}
+
+// BackgroundUnread reports a list-only classification. It never grants or revokes access.
+func (s *Session) BackgroundUnread() bool {
+	return s.Hierarchy != nil && s.Hierarchy.BackgroundUnread == BoolTrue
+}
+
+// ProjectBackgroundUnread consumes node hints on the manager's copy. A false
+// override lets an introduced session stay visible. Unset keeps legacy behavior.
+func (s *Session) ProjectBackgroundUnread(enabled, background bool) {
+	s.ProjectUnreadQuiet(enabled, enabled && background, false)
+}
+
+// ProjectUnreadQuiet projects configurable Unread quiet rules and per-session promotion onto the
+// manager's copy while clearing runtime-only hints. Promoted sessions clear quiet folding (and
+// force false on agent-introduced rows so broad quiet mode still shows them). Quiet sessions set
+// true so all clients fold them. Selective quiet mode forces false on non-quiet
+// agent-introduced rows so handoffs stay visible. Otherwise BackgroundUnread stays unset.
+func (s *Session) ProjectUnreadQuiet(selective, quiet, promoted bool) {
+	next := BoolUnset
+	if s.State == StateUnread {
+		switch {
+		case promoted:
+			if s.IsAgentIntroduced() {
+				next = BoolFalse
+			}
+		case quiet:
+			next = BoolTrue
+		case selective && s.IsAgentIntroduced():
+			next = BoolFalse
+		}
+	}
+	if next == BoolUnset && (s.Hierarchy == nil || !s.Hierarchy.ScheduledRun && !s.Hierarchy.RuntimeDispatch && !s.Hierarchy.RuntimeFollowup && s.Hierarchy.BackgroundUnread == BoolUnset) {
+		return
+	}
+	h := s.hierarchy()
+	h.ScheduledRun, h.RuntimeDispatch, h.RuntimeFollowup, h.BackgroundUnread = false, false, false, next
+	s.setHierarchy(h)
+}
+
 // IsAgentIntroduced reports explicit agent_introduced or subagent/child ancestry (#19545).
 func (s *Session) IsAgentIntroduced() bool {
 	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
@@ -898,5 +1165,95 @@ func (s *Session) SetExecutionMachineID(id wireids.MachineID) {
 	}
 	h := s.hierarchy()
 	h.ExecutionMachineID = id
+	s.setHierarchy(h)
+}
+
+// WithdrawnQueuedIDs returns recent client_msg_ids of messages removed from a session's native queue without entering
+// the transcript (SessionHierarchy.WithdrawnQueuedIDs); nil when none. Shared with the row's other copies: do not
+// mutate in place.
+func (s *Session) WithdrawnQueuedIDs() []wireids.ClientMsgID {
+	if s.Hierarchy == nil {
+		return nil
+	}
+	return s.Hierarchy.WithdrawnQueuedIDs
+}
+
+// SetWithdrawnQueuedIDs replaces the sparse withdrawn queued client_msg_id list (nil/empty to clear) using
+// copy-on-write so shared Session copies are never mutated in place.
+func (s *Session) SetWithdrawnQueuedIDs(ids []wireids.ClientMsgID) {
+	if slices.Equal(s.WithdrawnQueuedIDs(), ids) {
+		return
+	}
+	h := s.hierarchy()
+	if len(ids) == 0 {
+		h.WithdrawnQueuedIDs = nil
+	} else {
+		h.WithdrawnQueuedIDs = slices.Clone(ids)
+	}
+	s.setHierarchy(h)
+}
+
+// Bot returns the bot mark for a bot's session, or nil for every session that is no bot's (including an empty struct
+// carrying neither an id nor a name). Shared with the row's other copies: do not mutate in place.
+func (s *Session) Bot() *BotRef {
+	if s == nil || s.Hierarchy == nil || s.Hierarchy.Bot == nil {
+		return nil
+	}
+	if s.Hierarchy.Bot.ID == "" && s.Hierarchy.Bot.Name == "" {
+		return nil
+	}
+	return s.Hierarchy.Bot
+}
+
+// IsBot reports whether s belongs to a bot (Session.Bot() != nil).
+func (s *Session) IsBot() bool { return s.Bot() != nil }
+
+// IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
+func (s *Session) IsBotHome() bool {
+	b := s.Bot()
+	return b != nil && b.Home
+}
+
+// SetBot replaces the sparse bot mark copy-on-write (nil or empty id+name clears it and releases an empty Hierarchy).
+func (s *Session) SetBot(bot *BotRef) {
+	clean := bot.Sanitized()
+	var cur *BotRef
+	if s.Hierarchy != nil {
+		cur = s.Hierarchy.Bot
+	}
+	if cur.Equal(clean) {
+		return
+	}
+	h := s.hierarchy()
+	h.Bot = clean
+	s.setHierarchy(h)
+}
+
+// ReportedModels returns the launcher's configured pick -> expected upstream echoed model map for reply-model
+// comparison (#43195), or nil when none is configured. Shared with other copies of the row: do not mutate in place.
+func (s *Session) ReportedModels() map[string]string {
+	if s == nil || s.Hierarchy == nil || len(s.Hierarchy.ReportedModels) == 0 {
+		return nil
+	}
+	return s.Hierarchy.ReportedModels
+}
+
+// SetReportedModels replaces the sparse reported_models map copy-on-write (nil or empty clears it and releases an empty
+// Hierarchy).
+func (s *Session) SetReportedModels(m map[string]string) {
+	if len(m) == 0 {
+		if s.Hierarchy == nil || len(s.Hierarchy.ReportedModels) == 0 {
+			return
+		}
+		h := s.hierarchy()
+		h.ReportedModels = nil
+		s.setHierarchy(h)
+		return
+	}
+	if s.Hierarchy != nil && maps.Equal(s.Hierarchy.ReportedModels, m) {
+		return
+	}
+	h := s.hierarchy()
+	h.ReportedModels = maps.Clone(m)
 	s.setHierarchy(h)
 }

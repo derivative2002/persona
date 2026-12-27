@@ -116,9 +116,10 @@ struct SessionOverviewSheet: View {
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: Theme.Space.flush, leading: Theme.Space.xs, bottom: Theme.Space.xs, trailing: Theme.Space.xs))
 
-                // 0. Conversation Topics (Assistant conversations only; zero presence when empty)
+                // 0. Conversation Topics & per-conversation standing notes / project (Assistant only)
                 if isAssistant {
                     ConversationTopicsSection(key: key, onCloseOverview: { closeOverview() })
+                    ConversationNotesProjectSection(key: key, session: liveSession)
                 }
 
                 if let liveSession, liveSession.isArchivedAgent {
@@ -248,7 +249,17 @@ struct SessionOverviewSheet: View {
 
         if let info {
             Section(String(localized: "Environment [Session Overview]")) {
-                row(Theme.Icon.model, String(localized: "Model [Assistant View c98e11]"), Fmt.model(info.model) ?? info.model)
+                let answeredModel = info.model.flatMap { $0.isEmpty ? nil : $0 }
+                let pickedModel = liveSession?.shownModel
+                if let pickedModel, let answeredModel, !ModelNames.same(pickedModel, answeredModel) {
+                    row(Theme.Icon.model, String(localized: "You picked [Reply Model]"),
+                        SessionModes.modelName(pickedModel) ?? pickedModel)
+                    row(Theme.Icon.persona, String(localized: "Answered by [Reply Model]"),
+                        replyModelName(answeredModel))
+                } else {
+                    row(Theme.Icon.model, String(localized: "Model [Assistant View c98e11]"),
+                        answeredModel.map(replyModelName) ?? pickedModel.flatMap(SessionModes.modelName) ?? info.model)
+                }
                 if let l = info.launcher ?? liveSession?.launcher, !l.isEmpty {
                     row(Theme.Icon.tryOut, String(localized: "Launcher"), l)
                 }
@@ -287,6 +298,11 @@ struct SessionOverviewSheet: View {
                 AlwaysGrantsSection(page: grants, conversation: key.sessionID, api: model.api(key.group))
             } else {
                 DelegatedHistorySection(page: delegatedHistory, key: key, manager: liveSession?.manager, api: model.api(key.group))
+                AgentCommunicationGrantsSection(
+                    filter: .agent(machineID: key.machineID, sessionID: key.sessionID),
+                    manager: liveSession?.manager,
+                    api: model.api(key.group)
+                )
             }
             Section {
                 copyButton(String(localized: "Copy Session ID [Chat View e63671]"), symbol: Theme.Icon.id,

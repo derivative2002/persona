@@ -69,7 +69,7 @@
     const maxLeft = Math.max(VIEWPORT_MARGIN, vw - panelWidth - VIEWPORT_MARGIN);
     left = Math.min(Math.max(left, VIEWPORT_MARGIN), maxLeft);
 
-    let top = safeBottom + gap;
+    let top = Math.max(VIEWPORT_MARGIN, safeBottom + gap);
     if (top + panelHeight + VIEWPORT_MARGIN > vh) {
       const above = safeTop - panelHeight - gap;
       top = above >= VIEWPORT_MARGIN ? above : Math.max(VIEWPORT_MARGIN, vh - panelHeight - VIEWPORT_MARGIN);
@@ -79,8 +79,10 @@
 
   function selectionPreview(raw, maxChars = 240) {
     const normalized = String(raw || "").replace(/\s+/g, " ").trim();
+    const limit = Number.isFinite(maxChars) && maxChars >= 0 ? Math.floor(maxChars) : 240;
+    if (limit === 0) return "";
     const chars = [...normalized];
-    return chars.length <= maxChars ? normalized : `${chars.slice(0, maxChars).join("")}…`;
+    return chars.length <= limit ? normalized : `${chars.slice(0, limit).join("")}…`;
   }
 
   function isEditableTarget(node) {
@@ -375,13 +377,8 @@
 
   const MARK_SVG = `<svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity="0.12"/><path d="M8.5 16.5V7.5h4.3c2.1 0 3.5 1.2 3.5 3.1 0 1.9-1.4 3.1-3.5 3.1h-2.3v2.8H8.5Zm2-4.6h2.1c1 0 1.7-.5 1.7-1.3s-.7-1.3-1.7-1.3h-2.1v2.6Z" fill="currentColor"/></svg>`;
 
-  let showSelectionButton = true;
-  let annotateEnabled = true;
-  let inPageHotkeys = true;
-  let settingsReady = false;
-  let urlRulesMode = "blacklist";
-  let urlRulesText = "";
-  let connectedHubUrl = "";
+  const { tools, shortcuts, contextMenu, popup } = globalThis.PersonaActions;
+  let settings = null;
   let hostEl = null;
   let shadow = null;
   let floatingBtn = null;
@@ -391,6 +388,7 @@
   let commentInput = null;
   let errorBox = null;
   let cancelBtn = null;
+  let disableSiteBtn = null;
   let sendBtn = null;
   let toastEl = null;
   let toastLabelEl = null;
@@ -429,7 +427,7 @@
       e.stopPropagation();
     });
     floatingBtn.addEventListener("click", (e) => {
-      if (!e.isTrusted) return;
+      if (!e.isTrusted || !tools.selection(settings) || !urlAllowedOnPage()) return;
       e.preventDefault();
       e.stopPropagation();
       openPopover({
@@ -478,10 +476,11 @@
     popoverEl.querySelector(".popover-title-text").textContent = msg("popoverTitle");
     const closeBtn = popoverEl.querySelector(".close-btn");
     closeBtn.setAttribute("aria-label", msg("popoverClose"));
-    const disableSiteBtn = popoverEl.querySelector(".site-disable-btn");
+    disableSiteBtn = popoverEl.querySelector(".site-disable-btn");
     disableSiteBtn.setAttribute("aria-label", msg("popoverDisableSite"));
     disableSiteBtn.title = msg("popoverDisableSite");
     const pickElementBtn = popoverEl.querySelector(".pick-element-btn");
+    pickElementBtn.hidden = !annotationAllowedOnPage();
     pickElementBtn.setAttribute("aria-label", msg("popoverPickElement", "Pick an element"));
     pickElementBtn.title = msg("popoverPickElement", "Pick an element");
     quoteTitleEl = popoverEl.querySelector(".quote-title");
@@ -512,10 +511,11 @@
     closeBtn.addEventListener("click", () => {
       if (!sending) closePopover();
     });
-    disableSiteBtn.addEventListener("click", () => {
-      void disableCurrentSite(disableSiteBtn);
+    disableSiteBtn.addEventListener("click", (e) => {
+      void disableCurrentSite(disableSiteBtn, e);
     });
     popoverEl.querySelector(".pick-element-btn").addEventListener("click", (e) => {
+      if (!e.isTrusted || !annotationAllowedOnPage()) return;
       e.preventDefault();
       e.stopPropagation();
       closePopover();
@@ -576,6 +576,7 @@
       sendBtn.textContent = msg("popoverSend");
     }
     if (cancelBtn) cancelBtn.disabled = false;
+    if (disableSiteBtn) disableSiteBtn.disabled = false;
     if (commentInput) commentInput.disabled = false;
   }
 
@@ -627,6 +628,7 @@
     sendBtn.disabled = false;
     sendBtn.textContent = msg("popoverSend");
     cancelBtn.disabled = false;
+    if (disableSiteBtn) disableSiteBtn.disabled = false;
 
     const anchorRect = rect || {
       left: Math.round((window.innerWidth || 1024) / 2),
@@ -645,33 +647,29 @@
     });
   }
 
-  async function disableCurrentSite(btn) {
+  async function disableCurrentSite(btn, event) {
+    if (!event?.isTrusted || sending || btn?.disabled) return;
     const pageUrl = currentPageUrl || location.href;
     if (btn) btn.disabled = true;
     try {
       const res = await new Promise((resolve) => {
-        chrome.runtime.sendMessage({ type: "persona.disableOnSite", url: pageUrl }, (r) => {
+        chrome.runtime.sendMessage({ type: contextMenu.disableSite.message, url: pageUrl }, (r) => {
           if (chrome.runtime.lastError) resolve({ ok: false });
           else resolve(r || { ok: false });
         });
       });
       if (res?.ok) {
-        // storage.onChanged updates urlRulesText/mode; hide immediately and close.
-        try {
-          const host = new URL(pageUrl).hostname;
-          if (host) {
-            urlRulesText = res.rulesText || urlRulesText;
-            urlRulesMode = "blacklist";
-          }
-        } catch { /* keep prior text */ }
+        // Apply the block immediately while storage.onChanged refreshes all tabs.
+        if (settings) {
+          settings.urlRules = res.rulesText;
+          settings.urlRulesMode = res.mode;
+        }
         closePopover();
         hideFloatingButton();
         showToast(msg("toastSiteDisabled"));
-      } else if (btn) {
-        btn.disabled = false;
       }
-    } catch {
-      if (btn) btn.disabled = false;
+    } finally {
+      if (btn && !sending) btn.disabled = false;
     }
   }
 
@@ -683,6 +681,7 @@
     sendBtn.disabled = true;
     sendBtn.textContent = msg("popoverSending");
     cancelBtn.disabled = true;
+    if (disableSiteBtn) disableSiteBtn.disabled = true;
     addDraftBtn.disabled = true;
     targetControl.setDisabled(true);
     commentInput.disabled = true;
@@ -700,6 +699,7 @@
     sendBtn.disabled = false;
     sendBtn.textContent = msg("popoverRetry");
     cancelBtn.disabled = false;
+    if (disableSiteBtn) disableSiteBtn.disabled = false;
     const locked = sender.locked();
     targetControl.setDisabled(locked);
     addDraftBtn.disabled = commentInput.disabled = locked;
@@ -730,26 +730,26 @@
 
   function urlAllowedOnPage(pageUrl = location.href) {
     const rules = globalThis.PersonaUrlRules;
-    if (!rules || typeof rules.resolveSelectionGate !== "function") {
-      // No rules engine (packaging problem): never fail open before settings are known.
-      return settingsReady;
+    if (!settings || !rules?.resolveSelectionGate) {
+      return false;
     }
     const signals = detectPersonaPageSignals();
     return rules.resolveSelectionGate({
-      ready: settingsReady,
+      ready: true,
       url: pageUrl,
-      mode: urlRulesMode,
-      rules: urlRulesText,
-      hubUrl: connectedHubUrl,
+      mode: settings.urlRulesMode,
+      rules: settings.urlRules,
+      hubUrl: settings.hubUrl,
       personaMeta: signals.personaMeta,
       appShell: signals.appShell,
     });
   }
 
   function scheduleSelectionCheck() {
+    if (!tools.selection(settings)) return;
     clearTimeout(selectionTimer);
     selectionTimer = setTimeout(() => {
-      if (!showSelectionButton || !urlAllowedOnPage()) {
+      if (!tools.selection(settings) || !urlAllowedOnPage()) {
         hideFloatingButton();
         return;
       }
@@ -797,52 +797,33 @@
     hideFloatingButton();
   }, { passive: true });
 
-  // annotation-mode.js dispatches this after a successful send through background.
-  window.addEventListener("persona:annotation-sent", () => {
-    showToast(msg("popoverSentToast"));
-  });
+  // Only the isolated extension scripts can announce a successful send.
+  globalThis.__personaAnnotationSent = () => showToast(msg("popoverSentToast"));
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return false;
 
-    if (message.type === "persona.enabledChanged") {
-      if (typeof message.enabled === "boolean") {
-        showSelectionButton = message.enabled;
-        settingsReady = true;
-        if (!showSelectionButton || !urlAllowedOnPage()) hideFloatingButton();
-      }
-      sendResponse({ ok: true });
+    if (message.type === shortcuts.annotate.message || message.type === popup.pickElementBtn.message) {
+      const shortcutOff = message.type === shortcuts.annotate.message && !shortcuts.annotate.enabled(settings);
+      sendResponse(shortcutOff ? { ok: false, reason: "disabled" } : startAnnotationFromPage());
       return false;
     }
 
-    if (message.type === "persona.startAnnotation") {
-      // The picker has its own switch and obeys URL rules: a blacklisted site
-      // (including the hub origin/markers) starts nothing. It is independent of
-      // the text-selection floating-button switch.
-      const gate = annotationGateState();
-      if (!gate.allowed) {
-        sendResponse({ ok: false, blocked: true, reason: gate.reason, annotateEnabled });
-        return false;
-      }
-      if (typeof globalThis.__personaStartAnnotation === "function") {
-        globalThis.__personaStartAnnotation();
-        sendResponse({ ok: true });
-      } else {
-        sendResponse({ ok: false, reason: "unavailable" });
-      }
+    // The popup can request a single comment without enabling automatic page tools.
+    const fromMenu = message.type === contextMenu.comment.message;
+    if (!fromMenu && message.type !== popup.commentForm.message) return false;
+    if (fromMenu && !tools.menus(settings)) {
+      sendResponse({ ok: false, reason: "disabled" });
       return false;
     }
-
-    if (message.type === "persona.startAnnotationFromPopup") {
-      sendResponse(requestStartAnnotation());
+    if (!urlAllowedOnPage()) {
+      sendResponse({ ok: false, reason: settings ? "url-blocked" : "unavailable" });
       return false;
     }
-
-    if (message.type !== "persona.openPopover") return false;
     const snap = getActiveSelectionSnapshot();
-    const text = (message.selectionText && String(message.selectionText).trim()) || snap?.text || "";
+    const text = (fromMenu && message.selectionText?.trim()) || snap?.text;
     if (!text) {
-      sendResponse({ ok: false });
+      sendResponse({ ok: false, reason: "no-selection" });
       return false;
     }
     openPopover({
@@ -856,38 +837,11 @@
     return false;
   });
 
-  function applySettings(res) {
-    if (!res || typeof res !== "object") return;
-    if (typeof res.showSelectionButton === "boolean") {
-      showSelectionButton = res.showSelectionButton;
-    }
-    if (typeof res.annotateEnabled === "boolean") {
-      annotateEnabled = res.annotateEnabled;
-    }
-    if (typeof res.inPageHotkeys === "boolean") {
-      inPageHotkeys = res.inPageHotkeys;
-    }
-    if (res.urlRulesMode === "blacklist" || res.urlRulesMode === "whitelist") {
-      urlRulesMode = res.urlRulesMode;
-    }
-    if (typeof res.urlRules === "string") {
-      urlRulesText = res.urlRules;
-    }
-    if (typeof res.hubUrl === "string") {
-      connectedHubUrl = res.hubUrl;
-    }
-  }
-
-  // Shared gate for every annotation entry point (command, popup button, popover button).
-  // The picker is gated only by its own switch and URL rules — NOT by the
-  // text-selection floating-button switch (a genuinely separate control).
+  // The picker is independent of the text-selection button.
   function annotationGateState() {
-    const gate = globalThis.PersonaAnnotationLogic?.annotationGate;
-    const urlAllowed = urlAllowedOnPage();
-    if (typeof gate === "function") return gate({ annotateEnabled, urlAllowed });
-    if (annotateEnabled === false) return { allowed: false, reason: "disabled" };
-    if (!urlAllowed) return { allowed: false, reason: "url-blocked" };
-    return { allowed: true, reason: null };
+    const annotateEnabled = tools.picker(settings);
+    const urlAllowed = annotateEnabled && urlAllowedOnPage();
+    return globalThis.PersonaAnnotationLogic.annotationGate({ annotateEnabled, urlAllowed });
   }
 
   function annotationAllowedOnPage() {
@@ -897,45 +851,20 @@
   // Structured result so the popup can show an actionable error instead of
   // closing and leaving the user with nothing (notably a stale content script
   // after the extension was reloaded, where sendMessage hits lastError).
-  function requestStartAnnotation() {
-    const gate = annotationGateState();
-    if (!gate.allowed) {
-      showToast(gate.reason === "url-blocked"
-        ? msg("annotationBlockedSiteToast", "Persona is turned off for this site")
-        : msg("annotationDisabledToast", "Element picker is turned off — enable it in the Persona popup"));
-      return { ok: false, blocked: true, reason: gate.reason };
-    }
-    if (typeof globalThis.__personaStartAnnotation === "function") {
-      globalThis.__personaStartAnnotation();
-      return { ok: true };
-    }
-    // Content script present but the annotator failed to install (packaging error).
-    showToast(msg("annotationUnavailableToast", "Could not start the element picker — reload this page and try again"));
-    return { ok: false, reason: "unavailable" };
-  }
-
   function startAnnotationFromPage() {
-    return requestStartAnnotation().ok;
+    if (!settings) return { ok: false, reason: "unavailable" };
+    const gate = annotationGateState();
+    if (!gate.allowed) return { ok: false, blocked: true, reason: gate.reason };
+    if (!globalThis.__personaStartAnnotation?.()) return { ok: false, reason: "unavailable" };
+    return { ok: true };
   }
 
-  // Effective chords for the in-page fallback: the real chrome.commands binding
-  // when one exists (so rebinding is followed), else platform defaults. Note the
-  // annotate default is Mod+Shift+E because Mod+Shift+A is reserved by Chromium
-  // for tab search and never reaches the page.
-  let hotkeyBindings = null;
+  let hotkeyBindings;
   function refreshCommandBindings() {
     try {
       chrome.runtime?.sendMessage?.({ type: "persona.getCommandBindings" }, (res) => {
         if (chrome.runtime?.lastError || !res?.ok || !Array.isArray(res.commands)) return;
-        const H = globalThis.PersonaHotkeys;
-        if (!H) return;
-        const mac = H.isMacPlatform();
-        const fallback = H.defaultBindings(mac);
-        const byName = Object.fromEntries(res.commands.map((c) => [c.name, c.shortcut]));
-        hotkeyBindings = {
-          annotate: H.parseShortcut(byName["annotate-page"]) || fallback.annotate,
-          toggle: H.parseShortcut(byName["toggle-persona"]) || fallback.toggle,
-        };
+        hotkeyBindings = globalThis.PersonaHotkeys.commandBindings(res.commands);
       });
     } catch { /* extension context gone */ }
   }
@@ -943,112 +872,51 @@
   // In-page chord fallback: chrome.commands may be unbound or undelivered in some
   // Chromium shells (Dia). background de-duplicates the toggle if both paths fire;
   // startAnnotation's `active` guard makes annotation idempotent.
-  function onInPageHotkey(e) {
-    if (!inPageHotkeys) return;
-    const action = globalThis.PersonaHotkeys?.resolveHotkeyAction?.(e, {
-      enabled: true,
-      bindings: hotkeyBindings || undefined,
+  async function onInPageHotkey(e) {
+    if (!e.isTrusted || !tools.shortcuts(settings)) return;
+    const action = globalThis.PersonaHotkeys.resolveHotkeyAction(e, {
+      bindings: hotkeyBindings,
     });
-    if (!action) return;
+    if (!Object.hasOwn(shortcuts, action) || !shortcuts[action].enabled(settings) || !urlAllowedOnPage()) return;
     e.preventDefault();
     e.stopPropagation();
     if (action === "annotate") {
       startAnnotationFromPage();
     } else if (action === "toggle") {
-      // Flip the same stored flag the popup switch and chrome.commands use.
+      // All tabs follow the same storage change, including this one.
       try {
-        chrome.runtime.sendMessage({ type: "persona.toggleEnabled" }, (res) => {
-          if (chrome.runtime.lastError || !res?.ok) return;
-          showSelectionButton = Boolean(res.enabled);
-          if (!showSelectionButton) hideFloatingButton();
-        });
-      } catch { /* context unavailable */ }
+        await chrome.runtime.sendMessage({ type: shortcuts.toggle.message });
+      } catch { /* The extension was reloaded while this tab stayed open. */ }
     }
   }
 
-  // The first settings read is the gate that stops the button flashing under an
-  // implicit empty-blacklist default. Mark ready exactly once we have either the
-  // background reply or a direct storage read; a totally unavailable extension
-  // context falls back to safe defaults rather than hiding forever.
-  function markSettingsReady() {
-    settingsReady = true;
-    if (!showSelectionButton || !urlAllowedOnPage()) hideFloatingButton();
-  }
-
-  function readSettingsFromStorage() {
-    try {
-      chrome.storage?.local?.get?.(
-        ["persona.showSelectionButton", "persona.annotateEnabled", "persona.inPageHotkeys", "persona.urlRulesMode", "persona.urlRulesList", "persona.hubUrl"],
-        (raw) => {
-          if (chrome.runtime?.lastError) {
-            markSettingsReady();
-            return;
-          }
-          applySettings({
-            showSelectionButton: raw?.["persona.showSelectionButton"],
-            annotateEnabled: raw?.["persona.annotateEnabled"],
-            inPageHotkeys: raw?.["persona.inPageHotkeys"],
-            urlRulesMode: raw?.["persona.urlRulesMode"],
-            urlRules: raw?.["persona.urlRulesList"],
-            hubUrl: raw?.["persona.hubUrl"],
-          });
-          markSettingsReady();
-        },
-      );
-    } catch {
-      markSettingsReady();
-    }
-  }
-
-  // Page-level chord fallback (works even when the shell never binds commands).
-  // Capture phase so it runs before page handlers; resolveHotkeyAction ignores
-  // editable targets and the annotation overlay handles its own keys separately.
-  document.addEventListener("keydown", onInPageHotkey, true);
-  refreshCommandBindings();
-
-  try {
+  // The worker projects storage.js preferences without credentials. A newer
+  // change must win even if the initial request is still in flight.
+  let settingsVersion = 0;
+  function refreshSettings() {
+    const version = ++settingsVersion;
+    settings = null;
     chrome.runtime.sendMessage({ type: "persona.getSettings" }, (res) => {
-      if (chrome.runtime.lastError || !res) {
-        readSettingsFromStorage();
-        return;
-      }
-      applySettings(res);
-      markSettingsReady();
-    });
-    chrome.storage?.onChanged?.addListener((changes, areaName) => {
-      if (areaName !== "local") return;
-      if (changes["persona.showSelectionButton"]) {
-        showSelectionButton = changes["persona.showSelectionButton"].newValue !== false;
-        if (!showSelectionButton) hideFloatingButton();
-      }
-      if (changes["persona.annotateEnabled"]) {
-        annotateEnabled = changes["persona.annotateEnabled"].newValue !== false;
-        if (!annotateEnabled && typeof globalThis.__personaStopAnnotation === "function") {
-          globalThis.__personaStopAnnotation();
-        }
-      }
-      if (changes["persona.inPageHotkeys"]) {
-        inPageHotkeys = changes["persona.inPageHotkeys"].newValue !== false;
-      }
-      if (changes["persona.urlRulesMode"]) {
-        urlRulesMode = changes["persona.urlRulesMode"].newValue === "whitelist" ? "whitelist" : "blacklist";
-        if (settingsReady && !urlAllowedOnPage()) hideFloatingButton();
-      }
-      if (changes["persona.urlRulesList"]) {
-        urlRulesText = typeof changes["persona.urlRulesList"].newValue === "string"
-          ? changes["persona.urlRulesList"].newValue
-          : "";
-        if (settingsReady && !urlAllowedOnPage()) hideFloatingButton();
-      }
-      if (changes["persona.hubUrl"]) {
-        connectedHubUrl = typeof changes["persona.hubUrl"].newValue === "string"
-          ? changes["persona.hubUrl"].newValue
-          : "";
-        if (settingsReady && !urlAllowedOnPage()) hideFloatingButton();
+      if (version !== settingsVersion) return;
+      // A cached worker from before the menu preference reports true even
+      // for unset options. Only trust a reply with the new preference.
+      settings = !chrome.runtime.lastError && typeof res?.contextMenusEnabled === "boolean" ? res : null;
+
+      if (!tools.selection(settings) || !urlAllowedOnPage()) hideFloatingButton();
+      const allowPicker = annotationAllowedOnPage();
+      if (popoverEl) popoverEl.querySelector(".pick-element-btn").hidden = !allowPicker;
+      if (!allowPicker) globalThis.__personaStopAnnotation?.();
+      if (tools.shortcuts(settings)) {
+        refreshCommandBindings();
+        document.addEventListener("keydown", onInPageHotkey, true);
+      } else {
+        document.removeEventListener("keydown", onInPageHotkey, true);
       }
     });
-  } catch {
-    // Extension APIs unavailable (restricted context): safe defaults, no stored rules.
-    settingsReady = true;
   }
+
+  chrome.storage.onChanged.addListener((_changes, area) => {
+    if (area === "local") refreshSettings();
+  });
+  refreshSettings();
 })();

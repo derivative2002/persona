@@ -3,11 +3,18 @@ package persona.android.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
 import kotlin.coroutines.ContinuationInterceptor
@@ -16,25 +23,35 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import persona.core.designsystem.LocalIsSidebarRoot
+import persona.core.designsystem.LocalManagerGroup
 import persona.core.navigation.OverviewRoute
 import persona.core.navigation.SidebarScheduleRoute
 import persona.android.navigation.needsYouRoute
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AskAnswer
+import persona.core.contracts.api.TaskAnswerDelivery
+import persona.core.contracts.api.hubCodedFailure
+import persona.core.designsystem.operationFeedback
+import persona.core.navigation.TerminalRoute
 import persona.core.contracts.api.CurrentAssistant
 import persona.core.contracts.api.ExtensionUiPlace
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.OverviewNavigationApi
-import persona.core.domain.sort.AgentPreferences
+import persona.feature.agents.AgentsPreferencesSnapshot
 import persona.core.domain.tasks.OverviewInboxSource
+import persona.core.domain.tasks.blockedDecisionRound
 import persona.core.domain.tasks.buildOverviewSnapshot
 import persona.core.hub.HttpNavigationApi
 import persona.core.hub.OkHttpHubConnection
+import persona.core.domain.tasks.isRecordedDeliveryRefusal
+import persona.core.domain.tasks.recordedDeliveryRefusalReason
 import persona.core.navigation.AgentsRoute
 import persona.core.navigation.AppTab
 import persona.core.navigation.ChatRoute
@@ -58,6 +75,7 @@ import persona.feature.assistant.overview.SharedPrefsOverviewNavigationCache
 import persona.feature.assistant.proactive.AssistantProactiveScreen
 import persona.feature.inbox.agentWorking
 import persona.feature.settings.ExtensionSlots
+import persona.feature.settings.LocalExtensionPageVisible
 import persona.feature.settings.SettingsServices
 
 /**
@@ -108,11 +126,11 @@ internal fun EntryProviderScope<NavKey>.shellOverviewAndScheduleEntries(
     session: ShellSession,
     services: SettingsServices,
     currentAssistant: CurrentAssistant,
-    sessions: List<Session>,
+    sessionRows: State<List<Session>>,
     todos: List<Todo>,
     pending: List<Interaction>,
     needsYouLines: List<NeedsYouLine>,
-    mutes: AgentPreferences,
+    agentSettings: State<AgentsPreferencesSnapshot>,
     extensionSlots: ExtensionSlots?,
     onShowAssistantHome: () -> Unit,
     onSidebarDestination: (NavKey) -> Unit,
@@ -124,11 +142,11 @@ internal fun EntryProviderScope<NavKey>.shellOverviewAndScheduleEntries(
             session = session,
             services = services,
             currentAssistant = currentAssistant,
-            sessions = sessions,
+            sessions = sessionRows.value,
             todos = todos,
             pending = pending,
             needsYouLines = needsYouLines,
-            mutes = mutes,
+            preferences = agentSettings.value,
             extensionSlots = extensionSlots,
             onShowAssistantHome = onShowAssistantHome,
             onSidebarDestination = onSidebarDestination,
@@ -144,6 +162,7 @@ internal fun EntryProviderScope<NavKey>.shellOverviewAndScheduleEntries(
                 onOpenConversation = { key -> navigator.navigate(ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant)) },
                 onModelConfiguration = { purpose -> navigator.navigate(ModelPurposeRoute(purpose, currentAssistant.id)) },
                 management = scoped,
+                owner = currentAssistant.id,
             )
         }
     }
@@ -159,12 +178,13 @@ private fun ShellOverviewPage(
     todos: List<Todo>,
     pending: List<Interaction>,
     needsYouLines: List<NeedsYouLine>,
-    mutes: AgentPreferences,
+    preferences: AgentsPreferencesSnapshot,
     extensionSlots: ExtensionSlots?,
     onShowAssistantHome: () -> Unit,
     onSidebarDestination: (NavKey) -> Unit,
     onOpenWithCard: (ResolvedRoute) -> Unit,
 ) {
+    val context = LocalContext.current
     val machines by session.sessions.machines.collectAsStateWithLifecycle()
     val inboxSnapshot by session.inbox.snapshot.collectAsStateWithLifecycle()
     val assistantSnapshot by session.assistant.assistant.collectAsStateWithLifecycle()
@@ -195,12 +215,15 @@ private fun ShellOverviewPage(
     val conversationTitles = remember(assistantSnapshot.conversations) {
         assistantSnapshot.conversations.associate { it.sessionId to (it.title.orEmpty()) }
     }
+    var expiredAt by remember { mutableLongStateOf(0L) }
     val snapshot = remember(
+        expiredAt,
         scopedTodos,
         scopedSessions,
         scopedInbox,
         pendingBySession,
-        mutes,
+        preferences.mutes,
+        preferences.seen,
         machineNames,
         assistantSnapshot.directionNames,
         conversationTitles,
@@ -210,20 +233,41 @@ private fun ShellOverviewPage(
             sessions = scopedSessions,
             inboxItems = scopedInbox,
             pendingCards = pendingBySession,
-            mutes = mutes,
+            mutes = preferences.mutes,
+            seenAgentVersions = preferences.seen,
             machineNames = machineNames,
             directionNames = assistantSnapshot.directionNames,
             conversationTitles = conversationTitles,
         )
     }
 
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val visible = LocalExtensionPageVisible.current
+    LaunchedEffect(lifecycle, visible, session.sessions) {
+        if (visible) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            session.sessions.requestSessionChanges()
+        }
+    }
+    LaunchedEffect(lifecycle, snapshot.nextFinishExpiryMs) {
+        val expiry = snapshot.nextFinishExpiryMs ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // Recalculate against wall time when the phone wakes up.
+            delay((expiry - System.currentTimeMillis()).coerceAtLeast(0L))
+            expiredAt = expiry
+        }
+    }
+
     val extensionCards: List<ExtensionUiPlace> = slotsState.cards
     val extensionUi = services.extensions?.takeUnless { services.demo }
     val invalidations = extensionSlots?.invalidations ?: emptyFlow()
+    val managerGroup = LocalManagerGroup.current
 
     val actions = remember(
+        context,
         navigator,
-        session.tasks,
+        session,
+        currentAssistant,
+        managerGroup,
         onShowAssistantHome,
         onSidebarDestination,
         onOpenWithCard,
@@ -231,6 +275,12 @@ private fun ShellOverviewPage(
         OverviewActions(
             onOpenMainChat = onShowAssistantHome,
             onOpenTodo = { todoId -> navigator.navigate(TodoDetailRoute(todoId)) },
+            onViewFinished = { item ->
+                val routing = shellTasksRouting(currentAssistant, session.features.value, session)
+                if (routing.canWriteCore && currentAssistant.roster?.ownerOf(item.todo.manager) == routing.managerId.raw) {
+                    session.tasks?.openedFinishedTodo(item)
+                }
+            },
             onOpenTodos = { onSidebarDestination(TodosRoute) },
             onOpenAgent = { key -> navigator.navigate(ChatRoute(key.machineId, key.sessionId, ConversationKind.Agent)) },
             onOpenAgents = { navigator.selectTab(AppTab.Agents); navigator.navigate(AgentsRoute) },
@@ -240,17 +290,67 @@ private fun ShellOverviewPage(
             onOpenExtensionRoute = { route -> navigator.navigate(route) },
             onAnswerDecision = session.tasks?.let { tasksStore ->
                 { todo, optionLabel, onDone, onError ->
-                    tasksStore.answerTask(
+                    tasksStore.answerTaskWithDelivery(
                         todo = todo,
                         answer = AskAnswer.Option(optionLabel),
-                        onError = { err -> onError(err.message.orEmpty()) },
+                        onError = { err ->
+                            if (isRecordedDeliveryRefusal(err)) {
+                                onDone(recordedRefusalResult(err))
+                            } else {
+                                onError(operationFeedback(err).text.resolve(context.resources))
+                            }
+                        },
                         onChanged = { onDone(OverviewDecisionAnswerResult.AlreadyHandled) },
-                        onDone = { taken ->
-                            onDone(if (taken) OverviewDecisionAnswerResult.Taken else OverviewDecisionAnswerResult.AlreadyHandled)
+                        onDone = { taken, delivery ->
+                            onDone(
+                                when {
+                                    !taken -> OverviewDecisionAnswerResult.AlreadyHandled
+                                    delivery == TaskAnswerDelivery.Pending -> OverviewDecisionAnswerResult.Pending
+                                    delivery == TaskAnswerDelivery.RecordedForSupervisor -> OverviewDecisionAnswerResult.RecordedForSupervisor
+                                    delivery == TaskAnswerDelivery.RecordedRefused -> {
+                                        val round = todo.blockedDecisionRound() ?: todo.ask?.askedAt.orEmpty()
+                                        val rec = tasksStore.answerDeliveryFor(todo.id, round)
+                                        OverviewDecisionAnswerResult.RecordedRefused(
+                                            dialog = rec?.dialog,
+                                            reason = rec?.reason,
+                                            terminal = rec?.terminal,
+                                        )
+                                    }
+                                    else -> OverviewDecisionAnswerResult.Taken
+                                },
+                            )
                         },
                     )
                 }
             },
+            onDeclineBlockedDecision = session.tasks?.let { tasksStore ->
+                { todo, onDone, onError ->
+                    tasksStore.declineBlockedAsk(
+                        todo = todo,
+                        onError = { err ->
+                            if (isRecordedDeliveryRefusal(err)) {
+                                onDone(recordedRefusalResult(err))
+                            } else {
+                                onError(operationFeedback(err).text.resolve(context.resources))
+                            }
+                        },
+                        onChanged = { onDone(OverviewDecisionAnswerResult.AlreadyHandled) },
+                        onDone = { taken, _ ->
+                            onDone(
+                                if (taken) OverviewDecisionAnswerResult.RecordedForSupervisor
+                                else OverviewDecisionAnswerResult.AlreadyHandled,
+                            )
+                        },
+                    )
+                }
+            },
+            onOpenTerminal = { key ->
+                val scoped = if (managerGroup.isNullOrBlank() || GroupKeys.namespaceOf(key.machineId) != null) key
+                    else GroupKeys.key(key, managerGroup)
+                navigator.navigate(TerminalRoute(scoped.machineId, scoped.sessionId))
+            },
+            sendReceipts = session.tasks,
+            todoImages = session.tasks,
         )
     }
 
@@ -264,5 +364,17 @@ private fun ShellOverviewPage(
         extensionInvalidations = invalidations,
         scopeKey = session.identity,
         onBack = onBack,
+    )
+}
+
+private fun recordedRefusalResult(err: Throwable): OverviewDecisionAnswerResult.RecordedRefused {
+    val coded = hubCodedFailure(err)
+    val terminal = if (!coded?.machineId.isNullOrBlank() && !coded?.sessionId.isNullOrBlank()) {
+        persona.core.contracts.SessionKey(coded!!.machineId!!, coded.sessionId!!)
+    } else null
+    return OverviewDecisionAnswerResult.RecordedRefused(
+        dialog = coded?.dialog?.takeIf(String::isNotBlank),
+        reason = recordedDeliveryRefusalReason(err),
+        terminal = terminal,
     )
 }

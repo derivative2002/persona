@@ -5,12 +5,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
-	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/sessionhistory/historyread"
+	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
+
+// assistantRuntimesTimeout bounds what the runtimes together add to one assistant page. It ends before the caller that
+// waits least (20 s, durablehistory's quietScanTimeout): a stuck runtime costs its own rows, not the whole page.
+const assistantRuntimesTimeout = 12 * time.Second
 
 // assistantSessionsHistory answers sessions.history with assistant:true: the Persona assistant conversations
 // behind the assistant.conversations history window. The default sessions.history
@@ -25,83 +32,36 @@ import (
 //     antigravity-desktop, dsh-files and later runtimes), with no runtime whitelist.
 //
 // The answer uses the same window/merge/cursor machinery as the Agent history; the manager merges it with the
-// decorated live inventory and applies the extension's visibility rules.
-//
-// The sessionhistory DTOs are built through zero values and field assignment rather than composite literals:
-// package node is a legacy application package whose out-literal count against the sessionhistory core is
-// shrink-only baseline.
-
-// assistantSessionsHistory builds one merged assistant history page. after is the caller's cursor key.
-func (n *Node) assistantSessionsHistory(ctx context.Context, q sessionhistory.Query, after *sessionhistory.Key, ownedOnly bool, exclude func(*proto.Session) bool) sessionhistory.Answer {
-	var ans sessionhistory.Answer
-	ans.Rows = []sessionhistory.Row{}
-	ans.Complete = true
-	var parts []sessionhistory.Part[sessionhistory.Row]
-
+// decorated live inventory and applies the extension's visibility rules. after is the caller's cursor key.
+func (n *Node) assistantSessionsHistory(ctx context.Context, q historywire.Query, after *sessionhistory.Key, ownedOnly bool, exclude func(*proto.Session) bool) historywire.Answer {
 	claudeItems, claudeState := n.claudeAssistantHistory(q, ownedOnly)
-	var claudePart sessionhistory.Part[sessionhistory.Row]
-	claudePart.Items = sessionhistory.After(claudeItems, after)
-	parts = append(parts, claudePart)
-	ans.Sources = append(ans.Sources, claudeState)
-
 	codexItems, codexState := n.codexAssistantHistory(q, ownedOnly)
-	var codexPart sessionhistory.Part[sessionhistory.Row]
-	codexPart.Items = sessionhistory.After(codexItems, after)
-	parts = append(parts, codexPart)
-	ans.Sources = append(ans.Sources, codexState)
+	parts := []sessionhistory.Part[historywire.Row]{sessionhistory.After(claudeItems, after), sessionhistory.After(codexItems, after)}
+	sources := []historywire.SourceState{claudeState, codexState}
 
 	if n.runtimes != nil {
-		for _, h := range n.runtimes.ready() {
-			part, state := n.runtimeHistory(ctx, h, q, after, exclude, n.assistantHistoryRuntimeKeep)
-			parts = append(parts, part)
-			ans.Sources = append(ans.Sources, state)
-		}
+		ctx, cancel := context.WithTimeout(ctx, assistantRuntimesTimeout)
+		defer cancel()
+		read, states := n.runtimesHistory(ctx, n.runtimes.ready(), q, exclude, n.assistantHistoryRuntimeKeep)
+		parts, sources = append(parts, read...), append(sources, states...)
 	}
-	for _, s := range ans.Sources {
-		ans.Complete = ans.Complete && s.Honored && s.Complete
-	}
-	page, next := sessionhistory.Merge(parts, q.Limit)
-	for _, it := range page {
-		it.V.Session.Title = transcript.ListTitle(it.V.Session.Title)
-		ans.Rows = append(ans.Rows, it.V)
-	}
-	if next != nil {
-		ans.NextCursor = sessionhistory.EncodeCursor(*next)
-	}
-	return ans
+	ans := historyread.Answer(parts, sources, q.Limit)
+	return sessionexec.FinalizeAssistantHistoryAnswer(ans)
 }
 
-// assistantHistoryRuntimeKeep classifies a normalized runtime history row as an assistant conversation. The
-// runtime's own assistant marker was restored before this runs; otherwise the node's directory/state evidence
-// decides (the same identity the live list and assistant routing use). A host pane is stronger evidence of a
-// terminal Agent session and excludes the row.
+// assistantHistoryRuntimeKeep classifies a normalized runtime history row as an assistant conversation.
 func (n *Node) assistantHistoryRuntimeKeep(s *proto.Session) bool {
-	if s.IsAssistantSubagent() {
-		return false
-	}
-	if s.Assistant {
-		return true
-	}
-	if s.PaneID != "" {
-		return false
-	}
-	if identity.IsAssistantDir(s.Cwd) {
-		return true
-	}
-	return n.runtimeAssistant(s.SessionID)
+	return sessionexec.AssistantHistoryRuntimeKeep(s, n.runtimeAssistant)
 }
 
 // claudeAssistantHistory lists every Claude Code transcript in this node's own assistant/health project
 // directories updated in the window, whatever its age or count. The filters mirror scanOffline's assistants
 // category and claudeHistory's scope/ownership checks.
-func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]sessionhistory.Item[sessionhistory.Row], sessionhistory.SourceState) {
-	var state sessionhistory.SourceState
-	state.Source = sessionhistory.SourceClaude
-	state.Honored = true
-	state.Complete = true
+func (n *Node) claudeAssistantHistory(q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState) {
+	state := historywire.SourceState{Source: historywire.SourceClaude, Honored: true, Complete: true}
 	own := n.lazyOwnPersona()
 	keep := n.keptSessions()
-	var out []sessionhistory.Item[sessionhistory.Row]
+	var out []sessionhistory.Item[historywire.Row]
 	for _, p := range n.globProjects("*", "*.jsonl") {
 		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
 		if !validID(id) {
@@ -143,9 +103,9 @@ func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([
 			Rev: st.Size(), Assistant: true, Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		untitled(&s, m)
-		var r sessionhistory.Row
+		var r historywire.Row
 		r.Session = s
-		r.Source = sessionhistory.SourceClaude
+		r.Source = historywire.SourceClaude
 		r.ActiveAt = updated
 		out = append(out, n.historyItem(r))
 	}
@@ -156,11 +116,8 @@ func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([
 // updated in the window, including rollouts the Codex app moved to archived_sessions (marked Archived). It is the
 // uncapped, windowed counterpart of codexAssistantsAtRestIn, which keeps only the last offlineWindow and
 // maxAssistantOffline quiet rows and hard-skips archived paths.
-func (n *Node) codexAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]sessionhistory.Item[sessionhistory.Row], sessionhistory.SourceState) {
-	var state sessionhistory.SourceState
-	state.Source = sessionhistory.SourceCodex
-	state.Honored = true
-	state.Complete = true
+func (n *Node) codexAssistantHistory(q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState) {
+	state := historywire.SourceState{Source: historywire.SourceCodex, Honored: true, Complete: true}
 	if n.state == nil || n.codices == nil {
 		return nil, state
 	}
@@ -174,7 +131,7 @@ func (n *Node) codexAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]
 	n.state.mu.Unlock()
 	keep := n.keptSessions()
 	pass := newCodexListPass()
-	var out []sessionhistory.Item[sessionhistory.Row]
+	var out []sessionhistory.Item[historywire.Row]
 	for id, storedCwd := range cwds {
 		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: storedCwd}, pass)
 		if cwd == "" {
@@ -208,9 +165,9 @@ func (n *Node) codexAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]
 			Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		untitled(&s, m)
-		var r sessionhistory.Row
+		var r historywire.Row
 		r.Session = s
-		r.Source = sessionhistory.SourceCodex
+		r.Source = historywire.SourceCodex
 		r.ActiveAt = updated
 		out = append(out, n.historyItem(r))
 	}

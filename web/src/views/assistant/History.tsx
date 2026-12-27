@@ -19,15 +19,26 @@ import { markRead, onHubEvent, refreshAssistant, useStore } from "../../lib/stor
 import { manualRead } from "../../lib/manual-read";
 import { isResumed } from "../../lib/reconnect";
 import type { AssistantInfo, Session } from "../../lib/types";
-import { ConversationDeleteConfirmation, leaderItem } from "../ConversationMenuItems";
+import { canConvertDirectionToPin, canPinConversation } from "../../lib/assistant-conversation-pin-actions";
+import { conversationPinsOrthogonal, isConversationPinned } from "../../lib/assistant-conversation-pins";
+import { ConversationDeleteConfirmation, conversationRoleItems } from "../ConversationMenuItems";
+import { lazyDialog } from "../LazyOverlay";
+
+const LazyDirectionAssignmentDialog = lazyDialog(() => import("../DirectionAssignmentDialog").then((m) => m.DirectionAssignmentDialog));
 import { GroupCount } from "../SidebarSection";
 import { Button, Collapse, copyText, cx, Dialog, IconButton, Loading, Menu, StatePill, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { InfoTip } from "../../ui/InfoTip";
+import { useLeftDraft } from "../../lib/drafts";
+import { draftLine } from "../../lib/row-line";
+import { SecondLine } from "../../ui/SecondLine";
 import { Icon } from "../../ui/icons";
-import { arrange, conversationTitle, filterConversations, hasTopicsNeedsAction, inUseTags, mergeConversations, normalizeTags, splitTitle, withTag, withTopicsNeedsAction, TAG_MAX_LENGTH, TAGS_MAX, type Conversation } from "./conversations";
-import { Empty, inputClass, SectionTitle } from "./parts";
+import { arrange, filterConversations, inUseTags, mergeConversations, normalizeTags, splitTitle, withTag, TAG_MAX_LENGTH, TAGS_MAX } from "../../lib/conversation-list";
+import { conversationTitle, hasTopicsNeedsAction, withTopicsNeedsAction, type Conversation } from "./conversations";
+import { inputClass, SectionTitle } from "./parts";
+import { Empty } from "./empty";
 import { Chip } from "../inbox/InboxParts";
-import { autoConversations, autoOrigin, isAside, matchesOrigin, originLabel, parseOriginFilter, type OriginFilter } from "../../lib/conversation-origins";
+import { autoConversations, autoOrigin, isAside, matchesOrigin, originLabel, parseOriginFilter, type OriginFilter, type TaskChatFallback } from "../../lib/conversation-origins";
+import { useTaskChatFallback } from "../../lib/task-chat-origins";
 import { backgroundSupervisorTitle, isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { t } from "../../i18n";
 import { ASSISTANT_SEARCH_FEATURE, markParts, mergeSearch, useAssistantSearch, type AssistantSearchHit } from "../../lib/assistant-search";
@@ -45,6 +56,9 @@ import { HealthArchiveLink } from "../spaces/HealthArchiveLink";
 const NONE: Session[] = [];
 // A row's line under its title: the matching words of a search, or else its last message.
 const ROW_LINE = "mt-0.5 block truncate text-[12px] text-ink-3";
+// The row's More button from `sm` up: hidden until the row is hovered or the button has keyboard focus, and always shown where
+// the device cannot hover, since `group-hover` never matches there and nothing else would reveal it (#40784).
+const ROW_MORE_REVEAL = "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
 // The pill beside a row's title ("Main chat", "Built in"): one shape, each in its own colors.
 const pill = (bg: string, ink: string) => `inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full ${bg} px-2 text-[11px] font-medium ${ink}`;
 // The /history/archived address opens the dedicated Archived view (#21060). It is not an origin filter:
@@ -163,13 +177,19 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
     [fetched, assistant?.conversations, live, manager, titles, marked, tagEdits, deletionRevision],
   );
   const background = assistant?.background_supervisor;
+  const leaderSet = useMemo(() => new Set(assistant?.leaders ?? []), [assistant?.leaders]);
+  const activeDirectionCount = useMemo(
+    () => all.filter((s) => !s.archived && s.session_id !== assistant?.main && s.session_id !== background && leaderSet.has(s.session_id)).length,
+    [all, assistant?.main, background, leaderSet],
+  );
+  const taskChats = useTaskChatFallback(all, assistant?.main, background);
   // what was said in them too (#6283): the manager's search, merged into the local matches (titles, last messages), as
   // the filter chips narrow them; a chat found by a message shows it and opens at it
   const searchOn = useStore((s) => s.features.includes(ASSISTANT_SEARCH_FEATURE));
   const said = useAssistantSearch(query, searchOn);
   // a found chat's line starts just before its match, as much of a lead-in as the row's width holds (#7045)
   const fit = useMedia(PHONE) ? "phone" : "wide";
-  const originShown = useMemo(() => all.filter((s) => matchesOrigin(s, filter, background)), [all, filter, background]);
+  const originShown = useMemo(() => all.filter((s) => matchesOrigin(s, filter, background, taskChats, leaderSet)), [all, filter, background, taskChats, leaderSet]);
   const { hits, saidBy } = useMemo(() => {
     // The dedicated /history/archived view lists only archived rows; the default All view keeps every origin scope.
     const inScope = originShown.filter((s) => !archivedView || s.archived);
@@ -181,13 +201,19 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
         tags: known?.tags,
         topic_summary: known?.topic_summary,
       };
-    }).filter(({ chat }) => availableConversation(chat) && matchesOrigin(chat, filter, background) && (!archivedView || chat.archived));
+    }).filter(({ chat }) => availableConversation(chat) && matchesOrigin(chat, filter, background, taskChats, leaderSet) && (!archivedView || chat.archived));
     const byId = new Map<string, AssistantSearchHit>();
     for (const r of said.answer?.results ?? []) if (r.hits[0] && !r.title_match) byId.set(r.session_id, r.hits[0]);
     return { hits: merged.map((m) => m.chat), saidBy: byId };
-  }, [all, originShown, query, filter, background, said.answer, assistant?.main, archivedView]);
-  // the sources there are (#3264): "All" · "Mine" · one per kind of automatic conversation, when there are any
-  const sources = useMemo(() => autoConversations(all, assistant?.main, background).groups, [all, assistant?.main, background]);
+  }, [all, originShown, query, filter, background, taskChats, leaderSet, said.answer, assistant?.main, archivedView]);
+  // the sources there are (#3264, #40229): "All" · "Mine" · "Directions" (when active) · one per kind of automatic conversation
+  const sources = useMemo(() => {
+    const groups = autoConversations(all, assistant?.main, background, taskChats).groups as Array<{ origin: OriginFilter; count: number }>;
+    if (activeDirectionCount > 0 || filter === "directions") {
+      return [{ origin: "directions" as OriginFilter, count: activeDirectionCount }, ...groups];
+    }
+    return groups;
+  }, [all, assistant?.main, background, taskChats, activeDirectionCount, filter]);
   const needsActionUnarchived = useMemo(() => originShown.filter((s) => !s.archived && hasTopicsNeedsAction(s)).length, [originShown]);
   const needsActionAny = useMemo(() => originShown.filter(hasTopicsNeedsAction).length, [originShown]);
   const needsActionChipCount = needsActionUnarchived > 0 ? needsActionUnarchived : needsActionAny;
@@ -320,13 +346,26 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
 
           {(sources.length > 0 || filter !== "all" || showTopicsFilter || archivedCount > 0 || archivedView) && (
             <div className="-mt-2 mb-5 flex flex-wrap items-center gap-1.5">
-              {/* Source origins + the dedicated Archived view share one filter-chip group (#21060). The Archived chip is a
+              {/* Source origins + active directions + the dedicated Archived view share one filter-chip group (#21060, #40229). The Archived chip is a
                   view switch to /history/archived, not an origin filter; its count follows the current scope. */}
               <div role="group" aria-label={t("assistant-history.filter_chips")} className="flex flex-wrap gap-1.5">
                 {/* External (the phone tab bar's, lib/phone-nav.ts) is a chip only while it is the filter, so the default list is unchanged */}
                 {(["all", "mine", ...(filter === "external" ? ["external"] : []), ...sources.map((g) => g.origin)] as OriginFilter[]).map((f) => (
                   <Chip key={f} on={!archivedView && filter === f} onClick={() => navigate({ name: "history", origin: f === "all" ? undefined : f }, true)}>
-                    {f === "all" ? t("assistant-conversations.origin_all") : f === "mine" ? t("assistant-conversations.origin_mine") : f === "external" ? t("shellswitch.external") : originLabel(f)}
+                    {f === "all"
+                      ? t("assistant-conversations.origin_all")
+                      : f === "mine"
+                        ? t("assistant-conversations.origin_mine")
+                        : f === "directions"
+                          ? (
+                              <span data-history-directions-filter="" className="inline-flex items-center gap-1">
+                                <Icon name="target" size={11} stroke={2} />
+                                {t("assistant-history.directions_only")}
+                              </span>
+                            )
+                          : f === "external"
+                            ? t("shellswitch.external")
+                            : originLabel(f)}
                     {f !== "all" && f !== "mine" && f !== "external" && <span className="ml-1 tabular-nums opacity-60">{sources.find((g) => g.origin === f)?.count}</span>}
                   </Chip>
                 ))}
@@ -389,6 +428,9 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
               {t("assistant-history.external_empty_body")}
             </Empty>
           )}
+          {!loading && !error && !searching && !activeTag && !needsActionOnly && !archivedView && filter === "directions" && all.length > 0 && visible.length === 0 && (
+            <Empty icon="target" title={t("assistant-history.directions_empty_title")} />
+          )}
           {!loading && !searching && activeTag && !needsActionOnly && visible.length === 0 && (
             <Empty icon="tag" title={t("assistant-history.tag_empty", { tag: activeTag })} action={<Button tone="quiet" onClick={() => setActiveTag("")}>{t("assistant-history.tag_clear")}</Button>} />
           )}
@@ -417,7 +459,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
               )}
               <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                 {archived.map((s) => (
-                  <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                  <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} taskChats={taskChats} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
                 ))}
               </div>
               {archived.length > 0 && (
@@ -429,7 +471,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
               {main && (
                 <section className="mb-5">
                   <div className="overflow-hidden rounded-card bg-surface shadow-card">
-                    <ConvRow s={main} main now={nowMs} said={searching ? saidBy.get(main.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                    <ConvRow s={main} main now={nowMs} said={searching ? saidBy.get(main.session_id) : undefined} fit={fit} taskChats={taskChats} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
                   </div>
                 </section>
               )}
@@ -440,7 +482,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
                   <SectionTitle>{d.title}</SectionTitle>
                   <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                     {d.items.map((s) => (
-                      <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} order={orderAt(s)} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                      <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} order={orderAt(s)} taskChats={taskChats} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
                     ))}
                   </div>
                 </section>
@@ -464,7 +506,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
                     <div inert={!(showArchived || searching)}>
                     <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                       {archived.map((s) => (
-                        <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                        <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} taskChats={taskChats} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
                       ))}
                     </div>
                     <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("assistant-history.archived_footer")}</p>
@@ -522,10 +564,11 @@ function ConvChannel({ ids }: { ids?: string[] }) {
   );
 }
 
-function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTags }: {
+function ConvRow({ s, main, now, said, fit, order, taskChats, onRename, onArchive, onEditTags }: {
   s: Conversation; main?: boolean; now: number; said?: AssistantSearchHit; fit?: "phone" | "wide";
   /** Its place among the ordinary conversations: a press and hold moves it, the menu steps it (#12017) */
   order?: { first: boolean; last: boolean; step: (by: -1 | 1) => void };
+  taskChats?: TaskChatFallback;
   onRename: (s: Conversation) => void; onArchive: (s: Conversation, on: boolean) => void;
   onEditTags: (s: Conversation) => void;
 }) {
@@ -543,11 +586,19 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
   const st = activityOf(s);
   const flagged = st === "needs_you" || st === "working" || st === "unread";
   const last = plainMarkdown(s.last_text);
+  // words left unsent in its box take its last message's place, as on its sidebar row (#38161)
+  const draft = draftLine(useLeftDraft(`${s.machine_id}/${s.session_id}`));
   // opened by the hub itself (#3758, #5195): what opened it, in the channel's place, as on its sidebar row; decided as the
-  // filters decide it, the background supervisor with the scheduled tasks' whatever its row says (#5082)
-  const origin = autoOrigin(s, builtIn ? s.session_id : undefined);
-  // the chats outside the sidebar live here: 设为常驻 puts one in its 常驻 group (#4331)
-  const leader = useStore((x) => !!x.assistant?.leaders?.includes(s.session_id));
+  // filters decide it, the background supervisor with the scheduled tasks' whatever its row says (#5082), and on an older
+  // hub without `origin` falling back to the scheduled tasks' conversation list (#25038)
+  const origin = main ? undefined : autoOrigin(s, builtIn ? s.session_id : undefined, taskChats);
+  const assistant = useStore((x) => x.assistant);
+  const readOnlySession = useStore((x) => x.readOnlySession);
+  const orthogonalPins = conversationPinsOrthogonal(assistant);
+  const leader = !main && !builtIn && !!assistant?.leaders?.includes(s.session_id);
+  const pinned = !main && !builtIn && (orthogonalPins || !leader) && isConversationPinned(assistant, s.session_id);
+  const canPin = canPinConversation(s, { assistant, main, leader, builtIn, readOnly: readOnlySession });
+  const canConvertToPin = canConvertDirectionToPin(s, { assistant, main, leader, builtIn, readOnly: readOnlySession });
   const own = !main && !builtIn;
   const canDelete = useCanDeleteConversation(s, main, builtIn);
   const topicsNeedsAction = hasTopicsNeedsAction(s) ? s.topic_summary!.needs_action : 0;
@@ -564,10 +615,12 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
       ].filter(Boolean).join(" · ")
     : undefined;
   const [deleting, setDeleting] = useState(false);
+  const [managingDirection, setManagingDirection] = useState(false);
+  const hasDirections = Boolean(assistant?.leaders?.length);
   const items: MenuItem[] = [
     // Manual mark as read (#7356): an Unread conversation is read from its row, as from its chat's header
     ...(manualRead() && st === "unread" ? [{ key: "mark-read", label: t("mark-read.action"), icon: "check" as const, onSelect: () => markRead(s.machine_id, s.session_id) }] : []),
-    ...(own && !s.archived ? [leaderItem(s, leader)] : []),
+    ...(own && !s.archived ? conversationRoleItems(s, { leader, pinned, canPin, canConvertToPin, orthogonalPins, hasDirections, ...(orthogonalPins ? { onManageDirection: () => { menu.close(); setManagingDirection(true); } } : {}) }) : []),
     ...(own ? [{ key: "rename", label: t("assistant-history.rename_ellipsis"), icon: "pencil" as const, onSelect: () => onRename(s) }] : []),
     // tags are user labels the main chat carries too; only the built-in supervisor keeps its copy-id-only menu
     ...(!builtIn ? [{ key: "tags", label: t("assistant-history.edit_tags_ellipsis"), icon: "tag" as const, onSelect: () => onEditTags(s) }] : []),
@@ -613,6 +666,12 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
             {/* the two marks the sidebar row carries and this page did not (#25035): pinned (the sidebar says it by the
                 group a chat sits in, which a flat page has no room for) and the to-do a chat works on */}
             {leader && (
+              <span data-testid="row-direction" title={t("sidebar.direction_badge")} className="shrink-0 text-accent">
+                <Icon name="target" size={11} stroke={2.3} />
+                <span className="sr-only">{t("sidebar.direction_badge")}</span>
+              </span>
+            )}
+            {pinned && (
               <span data-testid="row-pinned" title={t("sidebar.pinned")} className="shrink-0 text-accent">
                 <Icon name="pin" size={11} stroke={2.3} />
                 <span className="sr-only">{t("sidebar.pinned")}</span>
@@ -644,6 +703,8 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
             <span className={ROW_LINE} data-said>
               {markParts(said.snippet, said.ranges, fit).map(([words, match], k) => (match ? <mark key={k} className="rounded-[3px] bg-accent-tint text-ink">{words}</mark> : <span key={k}>{words}</span>))}
             </span>
+          ) : draft ? (
+            <SecondLine line={draft} draft className={ROW_LINE} />
           ) : (
             last && <span className={ROW_LINE}>{last}</span>
           )}
@@ -682,9 +743,17 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
         label={t("assistant-history.more")}
         onClick={menu.open}
         active={!!menu.anchor}
-        className={menu.anchor ? "" : "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"}
+        className={menu.anchor ? "" : ROW_MORE_REVEAL}
       />
       {deleting && <ConversationDeleteConfirmation s={s} onClose={() => setDeleting(false)} />}
+      {managingDirection && (
+        <LazyDirectionAssignmentDialog
+          open
+          session={s}
+          leader={leader}
+          onClose={() => setManagingDirection(false)}
+        />
+      )}
       {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} items={items} align="right" width={180} />}
     </div>
   );

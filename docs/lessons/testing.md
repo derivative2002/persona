@@ -1,5 +1,48 @@
 # Lessons: testing and validation
 
+- A local check's time limit must cover a cold start on a busy machine, or its timeouts say nothing about the change
+  (#42752). With three changed files, check-fast timed out in the privacy scan, `go vet ./...` and the hub's tests, so
+  Agents stopped using it. The scan read 66,000 files one at a time from a disk: a new worktree is never in the page
+  cache. Reading them first from several threads fixed most of that. Time a check in a new worktree, not only in a warm one.
+
+- A test that runs a deploy, switch or service-install script builds that script's environment from an allow list
+  (#42438): `environment()` in `scripts/test/test_persona_script_identity.py`, or `hub_environment()` in
+  `test_hub_switch_deploy.py` for `hub-systemd.sh`. Starting from `os.environ` and removing names misses some:
+  `PERSONA_HOME`, its former spelling, `_PERSONA_HUB_UNIT` and `XDG_CONFIG_HOME` each choose the program or the unit
+  directory the script uses, and the CI runner clears most of them, so only a developer's shell shows the leak.
+  Test the isolation with a decoy root whose program records that it was called.
+
+- When an upgrade drill goes back to an older release, compare the owner's settings, not the whole assistant profile
+  (#42316). Each Manager rewrites `feature_seen_stage` and `feature_kept_previous` for its own version when it starts,
+  so a whole-row comparison fails between releases even though nothing was lost. A recovery route can also answer 409
+  for a business reason. Check for the `app_too_old` code before calling it an admission refusal.
+
+- When a fixture writer moves packages, check the regeneration command as well as the file link (#42222).
+  A Go test filter can match no tests in the old package and still exit successfully. Check the test name
+  against the fixture's recorded source and the package that declares it.
+
+- In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
+  `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
+  before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the
+  code cannot know (here which workspace really is which) found six faults that fixed cases had missed, one of them only
+  after 15,000 rounds: search once with `-rapid.checks=100000`, then keep what it finds as named cases.
+- `t.Repeat` draws the actions whose names sort first more often: there "close" came three times as often as "rename",
+  so a default run of 100 rounds saw about ten renames and could miss that the pins do not follow. With the renames
+  first it sees 35, and the sixth fault turned up. Count once how often a default run gets to what the property is about,
+  and give those actions the first names (#41280).
+
+- In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
+  error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
+  A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before
+  advancing the test clock, then check it again after the probe.
+
+- Keep both sides of an archive check inside the live catalog's age window (#34085). A fixed input date is
+  safe only when the reader uses the same clock. For a failed prompt write, let the worker's post-turn
+  usage query finish first. Close the fake input before replying to that query and wait for its result
+  before sending the prompt. Otherwise the query can consume the failure and trigger an early reconnect.
+  In process-group tests observe the expected timeout immediately, alongside the child startup signal.
+  Waiting for the signal first can leave an early rejection unhandled on a loaded host.
+
 - A dropped commit reply calls for two tests (#29283). Drop the reply after PostgreSQL commits, then separately hold
   COMMIT in a deferred trigger and return the transport error while PostgreSQL still holds the rows. Reuse the same
   warmed service for both reads, before and after releasing COMMIT. A plain SELECT in between can cache the old version
@@ -146,8 +189,6 @@
 
 - Run standalone release-worker tests on the oldest supported Python, including receipt verification and verified-artifact retries (#1077). Python 3.9 has no `hashlib.file_digest`; bounded reads into `hashlib.sha256` keep hashing portable without loading an APK into memory. Cover empty files and binary inputs spanning multiple chunks.
 
-Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
-
 - Fixed `time.Sleep` calls in `_test.go` files under `server/` and `sdk/go/` are ratcheted by `scripts/ci/sleep_ratchet.py` (baseline `scripts/ci/sleep_baseline.json`): a file's count may stay or fall, never rise, a new file starts at zero (a file git sees as moved keeps its entry under the new path), and `// sleep-ok: <reason>` on the call's line is the only escape. Prefer `testing/synctest`, a polling helper or a channel. Taking a sleep out does not need the baseline lowered in the same change: only a rise fails, and with a base a changed file may not rise above its count at the merge base either (`docs/operations/testing.md`, "Count ratchets"). When the strict direction failed a fall too, a forgotten lowering broke `main` again and again (#2761, #5635), and baseline edits were the commonest conflict between parallel PRs.
 
 - To keep a fake hub answer out (a press past `cardAnswerWait`), block it on a channel the test closes, not a fixed sleep (2026-11-11, #4274). The assistant's `fakeHub` runs app answers under its lock, so a held answer blocks every other fake call: close the channel before the test touches the hub again, and register the close with `t.Cleanup` so a failed assertion cannot leave it blocked (`heldAnswer` in `server/internal/assistant/feishu_answer_ended_test.go`). Then wait for the last effect of the late path (its note), not for a fixed time.
@@ -202,6 +243,8 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - A web test that times out only in the full suite is usually loading or reading something inside its body (2026-11-06, #4955). Vitest reports the timeout as `STACK_TRACE_ERROR` at about 5000 ms (or the test's own budget). On unchanged master with `--maxWorkers=96`, 10 of 10 runs were red. `catalog.test` re-read every language's catalog files and loaded the admin catalogs in each test, `busy-motion.test` walked the whole source tree in each test, and `highlight-lazy.test` did its first `import("rehype-highlight")` inside the test, while the checks themselves take milliseconds. Load or read once at the top of the file instead (collection is not covered by the test timeout), and don't raise the timeout; #5326 (inlined catalogs under Vitest) and #5729 (Persona's warm-up) fixed other cases of the same kind. Two of the failures were not load. `initI18n` applied whichever overlapping call finished last, so a test that timed out mid-switch changed the next test's language (`a、b、c`); now only the latest call applies. `formatList` follows the system region, which under Node is the machine's locale, so on an en-SG machine `a, b and c` failed every run; tests that format set `navigator.languages` themselves.
 
 - A web test that waits a fixed number of `act` turns can still lose to a lazy chunk (2026-11-10, #2874). `RelayAccounts.test` pushed an account's page whose first item is a header, drawn by the `CodeViews` chunk under `lazyPage`; its first draw waits for a dynamic import, and under Vitest even importing a module that is already loaded takes event-loop turns, not just microtasks (2 to 8 `setImmediate` turns in three quiet runs). In one of three loaded full-suite runs that outlasted `settle`'s eight `act` turns and the header was missing; delaying the chunk by 300 ms failed the test every time. Load the chunks first with `beforeAll(() => loadPages(), 60_000)` (as `CodeViews.test` and `ime-enter.test` do), or wait for what the test looks for, rather than adding turns. When a mocked lazy module is the boundary, delaying its real factory makes the gap deterministic; await that import inside `act` and then assert the mounted element with a bounded wait, so module resolution does not escape `act` (#7156).
+
+- When most of a web test file fails with an empty host and React logs `overlapping act() calls`, fix the first case that timed out, not the blank ones (2026-12-15, #32679). Vitest moves on after a timeout but leaves the case's body running. Its pending `await act(…)` overlaps the next case's, and React 19 keeps the act scope in module-level state (`actScopeDepth`, `actQueue`): after the overlap the depth never returns to 0, so no later render in the file is flushed. On Windows, `Machines.test` failed 33 of 36 cases with `expected '' to contain …` behind one case that opened the computer page and six lazy tool panels cold (7–39 s alone with the limit lifted). Load such chunks in a `beforeAll` with its own budget. Import the modules the cases open rather than calling `loadPages()` when the file's graph registers far more pages than they need (155 there).
 
 - When a web test fakes first-screen deadlines, leave Node's `setImmediate` on the real clock because React's async `act` caches it on first use and can keep waiting on the old fake clock after timer restoration.
 
@@ -280,7 +323,6 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
-- Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
 - Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
@@ -594,13 +636,23 @@ each such store fake costs about 0.16 s and 50 MB of its test compile, and the t
   #23973) instead of embedding it.
 - `go tool nm` on the package's test archive counts the wrappers by type: a type with thousands of text symbols is one.
 
+## Extracting trusted guards from a blobless checkout
+
+`git archive <base> scripts/ci` can prefetch the entire repository before applying the path filter. Archive the subtree
+object instead (`git archive --prefix=scripts/ci/ <base>:scripts/ci`). On a depth-two PR checkout this kept the pack at
+2.2 MiB instead of 186 MiB. Check `git count-objects -vH` on a fresh clone: a warm rerun hides the fetch.
+
+The fetch filter and the checkout patterns have different jobs. `blob:none` defers downloading file contents, but
+cone mode also checks out files in each parent directory, including the repository root. Core UI Governance uses
+the non-cone pattern `/scripts/ci/` so an unrelated root file stays unfetched even after the guard runs.
+
 ## Running the hosted CI lanes on a Mac (2026-11-09)
 
 The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer machine:
 
 - `scripts/ci/server.sh` (all / `node`) first runs "Browser runner resources" (`google-chrome --version`, `free -m`, `df -h /dev/shm`), a Linux runner diagnostic that exits 127 on macOS before any node test. Run `server.sh build`, `managers` and `other`, and the node shard's own step (`scripts/ci/server-shards.py node --database-file …` against the same Postgres 18 fixture); every Go test still runs.
 - `server/internal/extension/denohost` needs `bun` on PATH at the version `.github/workflows/server-test.yml` pins (1.4.2); without it `TestTrustedAdapterMatchesOfficialSDK` fails with "Bun is required", and with another version the committed `adapter.mjs` looks stale. A pinned copy outside the global environment works: `npm install --prefix <dir> bun@1.4.2`.
-- `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow, jsonschema) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
+- `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow, jsonschema, tzdata) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
 - The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
 
@@ -640,7 +692,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
   `kbEnd` closes for good, and test fixtures register `t.Cleanup(s.kbEnd)`, not `kbClose` (which stays reopenable,
   for the disconnected case and restart tests). A timer that already holds the engine still writes: the meeting
   fixture runs the attending feed on real timers, so its cleanup waits for the looks already running and lets none
-  start after (`trackAttendFeed` in `server/internal/modules/recording/fixtures_test.go`).
+  start after (`trackAttendFeed` in `server/internal/assistant/recording_fixture_test.go`).
 - It shows only under load (one in four shuffled package runs on a busy Mac; six processes of `-run '^TestMeeting'
   -count=20 -cpu=1` reproduce it every time). To find such a writer, give the fixture a directory whose cleanup, when
   `os.RemoveAll` fails, lists what is left (with modification times against the cleanup's start) and dumps every
@@ -1006,9 +1058,9 @@ Retain strict checks for the complete target set, existing modules, artifact pat
 
 ## Go tests requiring macOS built-in commands (2026-11-02)
 
-- The Messages connector reads `chat.db` with macOS `/usr/bin/sqlite3` (personad has no cgo). The Linux hub lacks `sqlite3`, so these tests skip there.
-  If the development Mac has no Go, cross-compile on hub: `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go test -c -o x.test ./internal/modules/imessage`,
-  copy to Mac, and run **in the package directory** (`testdata` is relative). Use the same approach for macOS-dependent `node` tests.
+- The Messages reader needs SQLite with JSON output. For a portable run, install `sqlite3` on PATH and use the
+  synthetic home under `server/extensions/imessage/reader/testdata/home`. From `server/`, run
+  `go test -count=1 ./internal/connector/conformance/imessagetest`. The opt-in parity writer requires SQLite.
 - `sqlite3 -json` prints nothing for no rows, not `[]`; check empty before parsing.
 
 ## Go tests dependent on time of day (2026-11-03, #656, #664)
@@ -1359,22 +1411,22 @@ On a Linux development machine without the Android SDK or Xcode, pure-logic clie
   `-UIPreferredContentSizeCategoryName`, `-AppleLanguages (en)`), one test per screen and look. Scroll by dragging from the window and read only the
   row you wait for: reading the frame of a row that scrolled out of the hierarchy fails and ends the test.
 
-## 后台测量停滞时，先区分未完成测量与残留管道（2026-11-06，#5766）
+## When background measurement stalls, separate unfinished measurements from leftover pipes (2026-11-06, the previous tracker's #5766)
 
-性能批次停在某一轮，不等于 App 仍在测量。本次 App 的 `frames-page-idle.json`、`frames-page-glide.json` 已生成，但前台测量 shell 已退出；后台 mock 的残留 shell 仍持有输出管道，父批次的 `grep` 收不到 EOF，一直等待。
+A performance batch stopping at one round does not mean the App is still measuring. Here the App's `frames-page-idle.json` and `frames-page-glide.json` had already been written, but the foreground measurement shell had exited; a leftover shell from the background mock still held the output pipe, so the parent batch's `grep` never received EOF and kept waiting.
 
-- 先核对进程命令、PPID、工作目录、日志时间及 App 文档目录中的 JSON。已有完整读数另存并记录来源，不重跑、不覆盖。
-- mock 直接在当前 shell 后台启动，保存 `$!`，重定向 stdin/stdout/stderr；用退出 trap 处理这个已确认的子进程。不要用后台子 shell 启动常驻服务后丢失 PID。
-- 恢复前确认后续脚本有超时、失败结论和断点跳过。需要清理残留进程时，重新核实 PID；优先 TERM 本任务的 mock，让父进程自然解阻。不要按宽泛进程名或端口清理。
-- 模拟器操作整段持有 `/tmp/playbox-sim.lock`；锁等待和单次测量都设超时，成功、失败、中断均有明确结果。近零或不一致的前后差异不能写成显著性能收益。
+- First check the process command, PPID, working directory, log timestamps and the JSON files in the App's Documents directory. If complete readings already exist, save them separately and record their source; do not rerun or overwrite them.
+- Start the mock directly in the background of the current shell, save `$!`, and redirect stdin/stdout/stderr; handle this confirmed child process with an exit trap. Do not start a long-running service in a background subshell and then lose its PID.
+- Before resuming, confirm the follow-up scripts have timeouts, failure conclusions and checkpoint skips. When leftover processes must be cleaned up, re-verify the PIDs; prefer TERM on this task's own mock so the parent process unblocks naturally. Do not kill by broad process names or ports.
+- Hold `/tmp/playbox-sim.lock` for the whole simulator operation; set timeouts for both lock waits and individual measurements, with a definite result for success, failure and interruption. Near-zero or inconsistent before/after differences must not be written up as a significant performance gain.
 
-## UIKit 焦点探测不能当成开始搜索的用户意图（2026-11-07，#5766）
+## A UIKit focus probe is not user intent to start searching (2026-11-07, the previous tracker's #5766)
 
-分组持久化测试通过，但截图中的键盘遮住了页面。加入「开菜单不弹键盘」断言后发现：键盘在菜单打开时出现，不是选择回填后出现；改按钮样式或隔离 List 单元都不能解决。
+The grouping persistence tests passed, but the keyboard in the screenshots covered the page. After adding an assertion that opening the menu does not raise the keyboard, we found the keyboard appears when the menu opens, not after the choice is applied; changing button styles or isolating List cells does not fix it.
 
-原因是静态搜索框的 `textFieldShouldBeginEditing` 返回 false 前还调用了开始搜索。UIKit 打开菜单时也会探测输入焦点，这个副作用把探测升级成了真正搜索。iPhone 的静态输入现在只由明确点击或 `accessibilityActivate` 开始搜索；焦点探测只返回编辑是否允许。不可见的折叠输入不参与点击。
+The cause was that the static search field's `textFieldShouldBeginEditing` also started a search before returning false. UIKit also probed input focus when opening a menu, and that side effect turned the probe into a real search. On iPhone the static input now starts searching only from an explicit tap or `accessibilityActivate`; the focus probe only returns whether editing is allowed. The invisible collapsed input does not participate in taps.
 
-回归同时覆盖：菜单不弹键盘、明确点击可搜索并找到结果、关闭后再开菜单不恢复键盘、无障碍激活仍能开始搜索。只看状态断言不够，交付前仍需实际查看截图。
+The regression tests cover: the menu does not raise the keyboard, an explicit tap can search and find results, closing and reopening the menu does not bring the keyboard back, and accessibility activation still starts a search. Status assertions alone are not enough; screenshots still have to be actually inspected before delivery.
 
 ## macOS bash 3.2 can report an executable failure as exit 1 under `set -e` (#4467)
 
@@ -1420,13 +1472,13 @@ Walking files has pitfalls of its own. Reviews of `server/plugins/guard_test.go`
 - When the test names keys whose caller is plainly still there, look for a new string constant in the caller's package whose name matches the variable the key is built from (`git log -S'const <name>' -- <package>`), before deleting a key or restoring code.
 - Don't give a local string constant the name of a common parameter or variable (`id`, `key`, `name`, `kind`) in a package that builds catalog keys with `"prefix."+variable`; use the package's own named constant when one already exists, as the fix did (`executionPoolsModule`).
 
-## Apple 改名验收要区分测试语义、注册身份与升级版本（2026-11-07，#6152）
+## Apple rename acceptance must distinguish test semantics, registered identity and upgrade versions (2026-11-07, the previous tracker's #6152)
 
-- 批量改名可能把负向 URL fixture 变成合法链接。先按协议确认解析器契约，再用中性的其他 scheme 保留拒绝断言，并补上 canonical 链接的正向用例；不能为了旧断言限制合法的 opaque item ID。
-- 同一 Bundle ID 覆盖安装只是第一步。旧、新测试构建使用递增的 `CFBundleVersion`，区分「文件保留」「普通偏好保留」「改名键或类型转换」；不使用清配对或重新注入配对的参数证明升级首启。
-- Shortcut 先由旧 App 在系统 UI 中创建，再检查持久化 action 的 `AppIntentDescriptor.AppIntentIdentifier`。不能搜索整个记录中的旧命名空间来认定旧类型：必须保留的 `BundleIdentifier` 也可能匹配。测试标题只能用于定位，不能替代 action 身份检查。
-- 带一次性配对码的 mock 不能在独立 suite 或深浅色轮次之间复用。每组配对 UI 测试启动自己的新 mock；保存原始失败，再记录修正隔离后的重跑结果。
-- Debug 的主程序可能只是加载 `.debug.dylib` 的壳；检查 Swift 类型时同时看实际动态库。模拟器的授权信息可以放在 Mach-O 的 `__entitlements` 中，`codesign` 输出为空不等于缺失；正式签名和 production APNs 仍需单独检查。
+- A bulk rename can turn a negative URL fixture into a valid link. First confirm the parser contract against the protocol, then keep the rejection assertion with a neutral other scheme and add a positive case for the canonical link; do not restrict legitimate opaque item IDs just to satisfy the old assertion.
+- Reinstalling over the same Bundle ID is only the first step. The old and new test builds use increasing `CFBundleVersion` values to distinguish "files preserved", "ordinary preferences preserved" and "renamed keys or type conversions"; do not use parameters that clear pairing or re-inject pairing to prove first launch after an upgrade.
+- Create the Shortcut with the old App first in the system UI, then inspect the persisted action's `AppIntentDescriptor.AppIntentIdentifier`. Do not search the whole record for the old namespace to identify the old type: the `BundleIdentifier` that must be preserved can match too. A test title only helps find the record; it cannot replace checking the action's identity.
+- A mock with a one-time pairing code must not be reused across separate suites or light/dark rounds. Each pairing UI test group starts its own fresh mock; keep the original failure, then record the rerun result after fixing the isolation.
+- The Debug main executable may be only a shell that loads `.debug.dylib`; when checking Swift types, look at the actual dynamic library too. Simulator entitlement information can live in the Mach-O `__entitlements` section, so empty `codesign` output does not mean entitlements are missing; release signing and production APNs still need separate checks.
 
 ## Scenarios through AppModel: make the model first, then hook up the test hub (2026-11-08, #1112)
 
@@ -1707,3 +1759,82 @@ lines out with nothing about the tests changed, each checked by a machine rather
   word for word. Fully reverting the fix the test guards may not compile (another test in the file calls a function the
   fix added), so break the fix in a few specific ways instead and check that the original tests and the compacted ones
   fail exactly the same subtests under each break.
+
+## Mock hub time zones on Windows (2026-12-15, #32456)
+
+The meeting, recording-minutes and to-do board mock suites passed on Linux and failed on Windows, with clock times 8
+hours off or the mock hub dying at startup. Three causes, each worth knowing on its own:
+
+- **No IANA zones without `tzdata`.** `zoneinfo` reads zones from the OS on macOS and Linux; Windows has none, only the
+  `tzdata` package, and without it every zone is unknown, `UTC` included. A fallback for an unknown zone (the meeting
+  clock's UTC) then stands in for every zone, silently. `tzdata` is in `scripts/ci/requirements.txt`, and the mock's
+  zone lookups go through `zone_info`, which raises `TimeZoneDatabaseMissing` when no zone at all can be read.
+- **`pip install --user` does not reach the mock hub.** The suites start it as `python3 -I mock_hub.py`, and `-I` skips
+  the user site, so `tzdata` installed with `--user` helps the test process but not the hub it starts. Install the
+  requirements into the Python that runs the mock: a venv first on `PATH`, with a `python3` in it, works.
+- **`time.tzset` is POSIX-only, and a `TZ` set before it leaks.** The minutes fixture tests set `TZ=Asia/Shanghai` and
+  then called `time.tzset()`, which raised on Windows before the `try` that puts `TZ` back. Every mock hub the rest of
+  the run started inherited that `TZ`, which the Windows C runtime reads as UTC, so tests in other classes were off by
+  the machine's offset. The tests now set the mock's `MINUTES_ZONE` (the hub's archive zone) instead; in-process code
+  that needs a zone should take one, not change the process's.
+
+## Comparing Go test and vet runs across two worktrees (2026-12-16, #33426)
+
+`scripts/ci/merge_verify.py` reruns tests on the merged tree and on base to tell new failures from old ones. What made
+that comparison lie:
+
+- **A rerun with `-skip` is a different run.** Skipping a test that is already red on base also skips whatever state it
+  leaves behind, so a new test that fails only after it (an order-dependent failure) passes the rerun. Recheck the
+  full package exactly as the first run ran it.
+- **In plain `go test` output, "passed" and "never ran" look the same.** Only failures are printed, so a panic in an
+  earlier test (or in a goroutine, or an `os.Exit`) that aborts the binary makes every later test look fine. Use
+  `go test -json` and require the test's own `pass` event; a test with a `run` event and no `pass`/`fail`/`skip` never
+  finished.
+- **Reruns that share `TMPDIR` or `HOME` pass tests that fail in every fresh CI job**: the first run leaves the file
+  the second one needs. Give each run its own empty directories, and point `GOTMPDIR` at the new `TMPDIR` too:
+  `t.TempDir()` creates its directories under `GOTMPDIR` when it is set, so a fresh `TMPDIR` alone still shares them.
+- **`go vet` replays cached results by content**, with paths relative to the tree that produced them: base's vet of a
+  file identical to the merged tree's can report `../../tree/server/x.go`. Compare diagnostics by path relative to
+  each tree's module root.
+- **A test already red on base can hide a new failure in its own body.** Compare its failure lines too, ignoring
+  numbers (line numbers move, counts and timestamps change) but counting repeats, and only trust a line the merged
+  tree prints twice and a base run of the same package never prints.
+- **Test names are not unique across packages, and text output cannot be split reliably.** Two packages'
+  `TestGuard` outputs add up unless failures are keyed by package, but splitting text at summary lines breaks as soon
+  as a test prints one (a nested `go test`'s `ok  \t<pkg>\t0.001s`, a table row `ok \trow1`), and a panic after
+  `--- FAIL:` is not indented, so it falls outside the test's block. Use `go test -json`: every event names its
+  `Package` and `Test`, test2json only takes framing the testing package marked as framing, and a panic inside a test
+  is that test's output.
+- **With `go test -json`, a test that never finished is the crash signal.** The binary runs verbose, so a subtest's
+  `fail` arrives before a later `os.Exit` or goroutine panic kills the binary: the parent and the crashing test keep a
+  `run` without `pass`/`fail`/`skip`, and a goroutine leaked by an earlier test panics inside the next test. Check
+  unfinished tests (and a `panic:` printed outside any test, as by `TestMain`) as well as failed ones; a `-skip` of
+  the base-red test that started it hides all of these.
+- **A test that really execs a program that exits 0 ends its package as `ok`, with no unfinished test.** The program's
+  exit status becomes the test binary's, and test2json gives the final `pass` to the test that was running. The only
+  sign is that the package has no result of its own. One such test in `internal/hub` stopped the package at 319 of
+  3,121 tests and hid an earlier failure. `h.slot, h.upd = slot, newUpdater(h)` caused it: `newUpdater` runs before `h.slot` is set,
+  so it kept the real exec. `scripts/ci/server-shards.py` now fails such a run. Go itself panics on `os.Exit(0)` inside
+  a test, but has no guard for an exec.
+- **A `go` command can leave a process behind that recreates its `HOME`.** With telemetry in its default local mode,
+  every `go` command starts a detached telemetry child (output to `/dev/null`, so it does not hold the caller's pipe)
+  that nothing waits for; if it runs after the caller removed a temporary `HOME`, its `os.MkdirAll` creates
+  `.config/go/telemetry/...` again. A fast-failing `go build` plus quick cleanup leaked the directory most often. Write
+  `off` to `os.UserConfigDir()/go/telemetry/mode` in a throwaway `HOME` before running `go`; the `GOTELEMETRY`
+  environment variable is ignored.
+
+## Display-only conversation marks (#33332)
+
+Adding a click handler in a test only proves that action discovery works. A mark can expose a feature
+without a handler, and a row can switch its existing icon based on membership without adding a view.
+Exercise both changes on the shipped row builders. Keep a style-only edit in the same test so that a
+broader detector cannot pass by flagging every icon change.
+
+## A subpackage test that imports the root compiles the root once more (#34675)
+
+Go builds the assistant root once for its own tests and once more for every subpackage whose external tests import
+it, because those tests are linked with the subpackage's test variant. At about a million lines each extra variant
+is a full compile in every test build of `server/internal`. Keep those tests in `<subpackage>/integration`, a
+test-only package next to the subpackage; the compiler then resolves the root once for all of them. `briefingadapt`
+still needs its in-package test scaffolding (`NewInstalledTestRunner` and the fakes behind it) extracted before its
+tests can move.

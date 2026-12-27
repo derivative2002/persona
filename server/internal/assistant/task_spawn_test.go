@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -30,7 +29,7 @@ func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service,
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
 	// Install metadata before any asynchronous dispatch starts using the hub.
-	s.hub = &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}
+	s.hub = &hubOver{Hub: f, deviceCall: (&taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}).deviceCall}
 	todo := startTaskLeader(t, s, f)
 	// An ordinary worker, not a task leader, may split sessions within its existing assignment.
 	s.todos.mu.Lock()
@@ -46,12 +45,12 @@ const spawnArgs = `{"title":"Check the regression","prompt":"Inspect the tests a
 
 func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	s, f, before := spawnFixture(t, "codex", "plan")
-	ctx := context.Background()
-	tools := s.sessionMCPTools(ctx, "box", "s1", false, false)
+	s.tbriefs.briefs[s.tbriefs.links[before.ID].Brief].rec.OutOfBounds = []string{"Do not change the wire schema."}
+	tools := s.sessionMCPTools(t.Context(), "box", "s1", false, false)
 	if !toolListed(tools, "task_spawn") || toolListed(tools, "task_plan") {
 		t.Fatalf("ordinary task Agent's tools: %+v", tools)
 	}
-	res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
+	res := s.mcpCall(t.Context(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 	if res.IsError {
 		t.Fatal(res.Content)
 	}
@@ -73,7 +72,7 @@ func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 		t.Fatalf("child escaped the parent's machine/directory/permission: %+v", start)
 	}
 	prompt, _ := start["prompt"].(string)
-	for _, guard := range []string{"task_spawn", "create_thread", "~/.persona/hub.json", "/api/v1", "never read"} {
+	for _, guard := range []string{"task_spawn", "create_thread", "~/.persona/hub.json", "/api/v1", "never read", "- Do not change the wire schema.\n"} {
 		if !strings.Contains(prompt, guard) {
 			t.Errorf("assignment lacks %q: %s", guard, prompt)
 		}
@@ -93,7 +92,7 @@ func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	f.known["conv1"] = true
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	s.hub = &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}
+	s.hub = &hubOver{Hub: f, deviceCall: (&taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}).deviceCall}
 	todo := startTaskLeader(t, s, f)
 	s.todos.mu.Lock()
 	s.todos.todos[todo.ID].Agents[0].Source = "manual"
@@ -224,18 +223,18 @@ func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
 }
 
 func TestTaskSpawnDoesNotElevatePermissions(t *testing.T) {
-	for _, tc := range []struct{ launcher, mode, source, want string }{
-		{"codex", "plan", "manual", "plan"},
-		{"claude", "default", "manual", "default"},
-		{"claude", "plan", "manual", "plan"},
-		{"codex", "", "manual", "bypassPermissions"}, // the original assignment's persisted mode
+	for _, tc := range []struct{ launcher, mode, ceiling, want string }{
+		{"codex", "plan", "full", "plan"},
+		{"claude", "default", "full", "default"},
+		{"codex", "default", "workspace", "default"},
+		{"claude", "bypassPermissions", "workspace", "default"},
+		{"claude", "plan", "full", "plan"},
+		{"codex", "", "full", "bypassPermissions"}, // the original assignment's persisted mode
 	} {
-		t.Run(tc.launcher+"/"+tc.mode+"/"+tc.source, func(t *testing.T) {
-			s, f, todo := spawnFixture(t, tc.launcher, tc.mode)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Agents[0].Source = tc.source
-			s.todos.mu.Unlock()
-			res := s.mcpCall(context.Background(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
+		t.Run(tc.launcher+"/"+tc.mode, func(t *testing.T) {
+			s, f, _ := spawnFixture(t, tc.launcher, tc.mode)
+			s.recordCustodyResolvedLaunch(t.Context(), "box", "s1", assistantwire.ResolvedLaunchWire{Runtime: tc.launcher, Capability: tc.ceiling}, launchCustodyMeta{})
+			res := s.mcpCall(t.Context(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 			if res.IsError {
 				t.Fatal(res.Content)
 			}
@@ -585,6 +584,7 @@ func TestTaskSpawnAmbiguousContinuationAssignmentStaysReadOnly(t *testing.T) {
 
 func TestTaskSpawnAllowsLegacyWorkTrust(t *testing.T) {
 	s, f, _ := spawnFixture(t, "codex", "plan")
+	waitFor(t, "leader dispatch to finish before replacing devices", func() bool { return s.taskStarting.Load() == 0 })
 	f.setHello(func(h *Hello) { h.Assistant.WorkMachines = []string{"box"} })
 	delegationMachineTrust(t, s, "box", "work")
 	s.devs.(*fleetDevs).setSessions("box", f.sessions["box"])
@@ -619,16 +619,8 @@ func TestTaskSpawnFailureDoesNotLeaveAnUntrackedChild(t *testing.T) {
 			if fail == "task-closed" && !strings.Contains(res.Content[0].Text, "was not linked") {
 				t.Fatalf("child cleanup not reported: %+v", res)
 			}
-			if fail == "task-closed" {
-				stopped := false
-				for _, call := range f.calls {
-					if call.Method == deviceSessionStop && call.Device == "box" {
-						stopped = true
-					}
-				}
-				if !stopped {
-					t.Fatal("unlinked child was not stopped")
-				}
+			if fail == "task-closed" && countDeviceCalls(f, "box", deviceSessionStop) == 0 {
+				t.Fatal("unlinked child was not stopped")
 			}
 		})
 	}
@@ -698,8 +690,4 @@ func TestTaskSpawnCodexEffortSkipsParentRouteNotice(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestGoldenTaskHandoff(t *testing.T) {
-	golden(t, "task_handoff", prompts.RenderTaskHandoff(prompts.TaskHandoff{MCP: true}))
 }

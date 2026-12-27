@@ -26,6 +26,15 @@ describe("⌘B, the right panel", () => {
     expect(panelToggle(null, null, here)).toBeNull();
     expect(panelToggle(null, null, undefined, "/code")).toBeNull();
   });
+  it("opens the conversation's overview, the workspace's first tab, with the right-hand workspace on (#30419)", () => {
+    const overview: Panel = { kind: "overview", mid: "m1", sid: "s1" };
+    expect(panelToggle(null, null, here, "/code", true)).toEqual({ open: overview });
+    expect(panelToggle(null, null, here, undefined, true)).toEqual({ open: overview });
+    expect(panelToggle(null, null, undefined, "/code", true)).toBeNull();
+    // the one closed last still comes back first, an overview only on its own conversation
+    expect(panelToggle(null, files, here, "/code", true)).toEqual({ open: files });
+    expect(panelToggle(null, overview, { mid: "m1", sid: "s2" }, "/code", true)).toEqual({ open: { kind: "overview", mid: "m1", sid: "s2" } });
+  });
 });
 
 describe("⌘J, terminal ⇄ chat", () => {
@@ -97,6 +106,12 @@ describe("⌘⌥← / →, the tab next to this one on the machine", () => {
     expect(adjacentTab([m1, m2], sessions, undefined, 1)).toBeUndefined();
     expect(adjacentTab([m1, m2], sessions, { mid: "m1", sid: "gone" }, 1)).toBeUndefined();
     expect(adjacentTab([m1, m2], sessions, { mid: "nope", sid: "a" }, 1)).toBeUndefined();
+  });
+  it("skips unlisted read-only sessions when stepping across tabs", () => {
+    const withUnlisted = [...sessions, agent({ space: "w1", slot: 3, sid: "unlisted-row" })];
+    withUnlisted[withUnlisted.length - 1] = { ...withUnlisted[withUnlisted.length - 1], unlisted: true };
+    expect(adjacentTab([m1, m2], withUnlisted, { mid: "m1", sid: "b" }, 1)).toEqual({ name: "tab", mid: "m1", space: "w2", slot: "w2:t1" });
+    expect(adjacentTab([m1, m2], withUnlisted, { mid: "m1", sid: "unlisted-row" }, 1)).toBeUndefined();
   });
 });
 

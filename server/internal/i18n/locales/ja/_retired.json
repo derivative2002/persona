@@ -32,6 +32,12 @@
   "devices-deploy.prepare_failed": [
     "ノードの更新を準備できませんでした：{err}"
   ],
+  "devices-deploy.bootstrap_size_cliff": [
+    "node_update_bootstrap_size_cliff: このコンピューターの旧版 Persona ノードは最大 {limit} MiB までの RPC 更新しか受け付けませんが、対象ビルドは {size} MiB です。元のインストール手段または SSH 経由でこのコンピューターの Persona を一度手動更新してください（persona-link node status --json でバイナリパスを確認し、新版へ置き換えて常駐サービスを再起動します）。以降の RPC 更新は自動的に再開されます。"
+  ],
+  "devices-deploy.bootstrap_size_cliff_ssh_failed": [
+    "node_update_bootstrap_size_cliff: このコンピューターの旧版 Persona ノードは最大 {limit} MiB までの RPC 更新しか受け付けず（対象ビルドは {size} MiB）、自動 SSH フォールバックにも失敗しました：{err}。このコンピューターで一度手動更新してください（persona-link node status --json でバイナリパスを確認し、新版へ置き換えて常駐サービスを再起動します）。"
+  ],
   "devices-deploy.bad_transaction": [
     "ノードが無効な更新トランザクションを返しました"
   ],
@@ -259,5 +265,14 @@
   ],
   "link-tray.ssh_error_target_unreachable": [
     "SSH 経由で {target} のハブから応答がないため、ハブが動いているかと宛先ポートが正しいかを確認してください。"
+  ],
+  "assistant-reports.verdict_take_to_agent": [
+    "ユーザーはおすすめを選びました：\n{option}\n\nこのとおり進めてください。"
+  ],
+  "assistant-reports.verdict_default_to_agent": [
+    "期限までにユーザーから返信がなかったため、おすすめの方法で進めます（取り消し可能。あとで変更される場合があります）：\n{option}\n\nこれで進めてください。"
+  ],
+  "assistant-reports.verdict_decided_to_agent": [
+    "ユーザーの決定（Lark から）：\n{decision}\n\nこのとおり進めてください。"
   ]
 }

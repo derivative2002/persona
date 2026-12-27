@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -132,6 +133,14 @@ func (s *Session) CanRefreshTerminalLauncher() bool {
 	return s.PaneID != "" && !s.Assistant && s.SourceKind == "" && (s.Agent == "claude" || s.Agent == "")
 }
 
+// BlocksSteer keeps follow-ups on the ordinary delivery path while a card or
+// session transition owns the current turn. The hub and node can see different
+// parts of this state during a send.
+func (s *Session) BlocksSteer() bool {
+	return s.State == StateNeedsYou || s.Status == StatusBlocked || s.PendingInteractions > 0 ||
+		s.PendingSwitchValue() != nil || s.Compaction.Running()
+}
+
 // Unified agent states (docs/protocol/agent-states.md).
 const (
 	StateNeedsYou = "needs_you" // waiting for the user: a question, plan, permission or any TUI dialog
@@ -233,9 +242,9 @@ type Session struct {
 	// AgentLabel is what the apps call the agent when they do not know it themselves: a runtime's own name ("DSH").
 	// Empty for the agents the apps know (Claude Code, Codex, a compatible CLI).
 	AgentLabel string `json:"agent_label,omitempty"`
-	// AgentSurface is the client the agent runs in: "desktop" (Claude's or Codex's desktop app) or "cli" (its command
-	// line); empty when its record does not say (an SDK, an older version, a runtime). The apps badge the agent's mark
-	// with </> for "cli" (#6390).
+	// AgentSurface is the client the agent runs in: "desktop" (Claude's or Codex's desktop app), "cli" (its command
+	// line), or "t3code" (T3 Code's Codex/Claude runner); empty when its record does not say (an SDK, an older version,
+	// a runtime). The apps badge the agent's mark with </> for "cli" (#6390); unknown values fall back safely to Other.
 	AgentSurface string `json:"agent_surface,omitempty"`
 	Launcher     string `json:"launcher,omitempty"`
 	Model        string `json:"model,omitempty"`
@@ -243,9 +252,8 @@ type Session struct {
 	// Nil means an older node or an observed session; an empty value means launcher default.
 	// Model remains the transcript-reported name, which a gateway may rewrite.
 	RequestedModel *string `json:"requested_model,omitempty"`
-	// PermissionMode and Effort are what Claude Code runs with now: default / acceptEdits / plan / auto /
-	// bypassPermissions, and low … max. Empty while unknown (before the first turn, Codex). A Codex thread the phone
-	// drives through its app-server has an Effort too (Codex's levels, see Efforts) but never a PermissionMode.
+	// PermissionMode and Effort are the confirmed session settings. Empty means unknown, not a grant.
+	// A connected thread can also report its own permission modes and model-specific Efforts.
 	PermissionMode string `json:"permission_mode,omitempty"`
 	Effort         string `json:"effort,omitempty"`
 	// PendingEffort is a terminal change waiting for this Claude Code turn to end. If the attempt fails, the
@@ -302,11 +310,7 @@ type Session struct {
 	Ultracode       *bool      `json:"ultracode,omitempty"`
 	UltracodeNote   string     `json:"ultracode_note,omitempty"`
 	UltracodeLostAt *time.Time `json:"ultracode_lost_at,omitempty"`
-	// PendingSwitch is a switch of this running Claude Code Agent to another launcher (model provider) of the same
-	// engine that the user picked and that waits for the next message (#5035, docs/integrations/claude-integration.md
-	// "Switching a running Agent to another provider"): that message quits the agent and resumes the same conversation
-	// on the new launcher in the same terminal first. Nil when none waits.
-	PendingSwitch *PendingSwitch `json:"pending_switch,omitempty"`
+	*SessionPending            // One word for optional changes, inlined on the wire.
 	// ContextTokens is what the model saw in the agent's latest reply (Claude: input + cache read + cache creation;
 	// Codex: the last token_count's input) and ContextWindow the model's window, both read off the transcript tail the
 	// node already reads (#2430). ContextTokens is omitted while unknown (no reply yet); ContextWindow too, when the
@@ -341,7 +345,7 @@ type Session struct {
 	// in its own archive (Codex's archived threads): only on GET /api/v1/sessions/archived rows, nil when the manager
 	// never asked the tool.
 	NativeArchive *NativeArchive `json:"native_archive,omitempty"`
-	// Origin is who opened an assistant conversation and OriginRef what of (docs/protocol/protocol.md"Assistant conversation origins"):
+	// Origin is who opened an assistant conversation and OriginRef what of (docs/protocol/protocol.md"Origin of assistant chats"):
 	// user, channel, inbox, task, spawned, lark_agent, extension; "" is the user's. Set by the manager's fleet from
 	// the assistant's snapshot (internal/assistant/fleet.go).
 	Origin    string `json:"origin,omitempty"`
@@ -353,7 +357,7 @@ type Session struct {
 	// The node may retain the completed run after it settles (docs/assistant/assistant.md "Manual compaction").
 	Compaction *Compaction `json:"compaction,omitempty"`
 	// Channels are the channels messages came into this conversation from, newest first ("wechat", "feishu"):
-	// the conversation list draws the latest's icon (docs/extensions/channels.md"Source labels"). Set by the manager's fleet
+	// the conversation list draws the latest's icon (docs/extensions/channels.md"Source markers"). Set by the manager's fleet
 	// (internal/assistant/fleet.go).
 	Channels []string `json:"channels,omitempty"`
 	// Space / slot generalize where an agent lives in its host tool: for herdr a workspace and a tab
@@ -594,12 +598,28 @@ const (
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorMediaBudgetExceeded: accumulated inline media (mixed video, image, audio or PDF history) exceeded the
+	// runtime's request inline media budget (for example Antigravity's 24 MiB mediaresolve limit, #32515). Retries and
+	// in-place /compact context summarization fail with the same budget error; recovery moves to a clean context with a
+	// text-only handoff without mutating the original native transcript.
+	TurnErrorMediaBudgetExceeded = "media_budget_exceeded"
+	// TurnErrorContextStalled marks repeated timeouts without a confirmed reply in this segment.
+	TurnErrorContextStalled = "context_stalled"
+	// TurnErrorForegroundUnconfirmed marks an Antigravity foreground released at its deadline with an
+	// unconfirmed outcome (TurnErrorKind user, no automatic retry): the result is unknown, not a model
+	// service failure. While background work is still live the session shows that background work instead
+	// of a model error (#39600).
+	TurnErrorForegroundUnconfirmed = "foreground_unconfirmed"
 	// TurnErrorContextTooLong: the conversation's input (prompt, messages or tool history) exceeds the model or
 	// gateway's context-length ceiling, including gateway forms such as "prompt length <N> exceeds max length <M>"
 	// (#24951). Compacting the conversation or starting a new one is the recovery; the node also heals a trailing
 	// overflow turn from the Claude Code transcript before a compaction. Like images_too_large it is a user error
 	// with no automatic Continue or retry.
 	TurnErrorContextTooLong = "context_too_long"
+	// TurnErrorRuntimeRetryStopped marks a transient failure whose runtime exhausted
+	// its retry budget or could not verify that continuing was safe. Only a new
+	// user action may resume it, even after the session is reloaded.
+	TurnErrorRuntimeRetryStopped = "runtime_retry_stopped"
 	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
 	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
 	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
@@ -651,12 +671,20 @@ const (
 	// opened, no launch command typed and no first message delivered; someone signs in with `claude auth login` or
 	// chooses a signed-in launcher. Unknown probe states fail open.
 	CodeClaudeNotLoggedIn = "claude_not_logged_in"
+	// CodeAgyNotLoggedIn: Antigravity refused a start or session/resume before executing any prompt because the
+	// resolved launcher/profile requires sign-in (#33481). Nothing was sent; Data carries delivered:"none",
+	// retryable:false, and launcher when known.
+	CodeAgyNotLoggedIn = "agy_not_logged_in"
 	// CodeShellWaiting: the new tab's shell stopped on a question of its startup files (an update prompt, [Y/n]) before
 	// the start command was typed (#2570). Nothing ran; the tab is kept a while for someone to answer (node/shellsettle.go).
 	CodeShellWaiting = "shell_waiting"
 	// CodeStartLineRejected: the new tab's shell did not take the typed start line, twice (a startup prompt ate its first
 	// characters, #2570). Nothing ran; the tab is closed.
 	CodeStartLineRejected = "start_line_rejected"
+	// CodeDirectoryMissing: the selected folder is gone or is no longer a directory. Nothing was started.
+	CodeDirectoryMissing = "directory_missing"
+	// CodeDirectoryUnavailable: the node cannot access the folder. Its absence is not established.
+	CodeDirectoryUnavailable = "directory_unavailable"
 	// CodeDirectoryUntypable: the start's directory has a control character in its name, which a shell's line editor
 	// would act on when an engine types the directory (Orca's `cd`, node/hostorca_launch.go). Nothing ran; a refusal of
 	// the request, not the launcher's fault.
@@ -683,6 +711,21 @@ const (
 	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
 	// Nothing ran.
 	CodeAgyIncompatible = "agy_incompatible"
+	// CodeAgyMCPUnavailable: Antigravity could not load Persona's MCP tools before sending the start or follow-up
+	// prompt (for example receipt preload timed out or Google was unreachable, #31628, #31745, #32252). Nothing ran.
+	// Data may carry reason (for example "google_unreachable" or "receipt_unavailable").
+	CodeAgyMCPUnavailable = "agy_mcp_unavailable"
+	// CodeAgyChannelRequired: an Antigravity conversation made on an account or sign-in this computer no longer uses
+	// (native Antigravity switched between OAuth and an API key, #36259) refused the message. Nothing ran, and every
+	// later message is refused the same way until the owner explicitly migrates the conversation or continues in a new
+	// one. Data says delivered "none", retryable false and a reason ("sign_in_changed" or "channel_missing") (#36759).
+	CodeAgyChannelRequired = "channel_required"
+	// CodeAgyChannelMismatch: an Antigravity request supplied a channel, profile, or native sign-in migration target
+	// that does not match the conversation's owner or the computer's current native sign-in (#36259). Nothing ran.
+	CodeAgyChannelMismatch = "channel_mismatch"
+	// Native Antigravity authentication modes reported by the companion and confirmed on explicit sign-in migration (#36259).
+	AgyAuthModeOAuth        = "oauth"
+	AgyAuthModeGeminiAPIKey = "gemini-api-key"
 	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
 	// on this computer (#21106). Nothing ran.
 	CodeWorkspaceStartInFlight = "workspace_start_in_flight"
@@ -690,6 +733,19 @@ const (
 	// this computer (#21106). Nothing ran.
 	CodeWorkspaceSessionActive = "workspace_session_active"
 )
+
+// CanonicalAgyNativeAuthMode validates and canonicalizes a native Antigravity sign-in mode
+// (`oauth` or `gemini-api-key`) for explicit sign-in migration controls (#36259).
+func CanonicalAgyNativeAuthMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AgyAuthModeOAuth:
+		return AgyAuthModeOAuth, true
+	case AgyAuthModeGeminiAPIKey:
+		return AgyAuthModeGeminiAPIKey, true
+	default:
+		return "", false
+	}
+}
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.
 const (
@@ -701,6 +757,10 @@ const (
 	// CodeModesUnsupported: the session does not support the requested mode or settings change here.
 	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
+	// CodeAgyModelInTerminal: an Antigravity conversation open in a wrapped external-terminal agy. Persona reaches
+	// the running agy for messages, but agy has no remote switch for model, effort or permission mode: change it there
+	// with /model and /effort.
+	CodeAgyModelInTerminal = "agy_model_in_terminal"
 	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
 	// the session yet, so it could not tell when that process exits.
 	CodeModesProcessUnknown = "modes_process_unknown"
@@ -769,7 +829,113 @@ const CodeForkResumeFailed = "fork_resume_failed"
 // conversation would otherwise be listed under the id of another. Nothing was started. 409.
 const CodeResumeUnknown = "resume_unknown"
 
-// PendingSwitch is Session.PendingSwitch: the launcher the Agent moves to, the model and effort to run it with ("":
+// SessionPending holds the optional switches for a session. Fields are peers on the wire. Copy before writing: session rows share this pointer.
+type SessionPending struct {
+	PendingPermissionMode  *string `json:"pending_permission_mode,omitempty"`
+	PermissionChangeFailed bool    `json:"permission_change_failed,omitempty"`
+	// UpdatesPaused: automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups)
+	// are held because the latest turn ended in a provider safety refusal.
+	UpdatesPaused      bool   `json:"updates_paused,omitempty"`
+	UpdatesPausedCount uint16 `json:"updates_paused_count,omitempty"`
+
+	PendingSwitch *PendingSwitch `json:"pending_switch,omitempty"`
+	PendingModel  *QueuedModel   `json:"pending_model,omitempty"`
+}
+
+func (s *SessionPending) PendingSwitchValue() *PendingSwitch {
+	if s == nil {
+		return nil
+	}
+	return s.PendingSwitch
+}
+
+func (s *SessionPending) PendingModelValue() *QueuedModel {
+	if s == nil {
+		return nil
+	}
+	return s.PendingModel
+}
+
+func (s *Session) SetPendingChanges(launcher *PendingSwitch, model *QueuedModel) {
+	pending := SessionPending{PendingSwitch: launcher, PendingModel: model}
+	if s.SessionPending != nil {
+		pending.PendingPermissionMode, pending.PermissionChangeFailed = s.PendingPermissionMode, s.PermissionChangeFailed
+		pending.UpdatesPaused, pending.UpdatesPausedCount = s.UpdatesPaused, s.UpdatesPausedCount
+	}
+	if pending == (SessionPending{}) {
+		s.SessionPending = nil
+		return
+	}
+	s.SessionPending = &pending
+}
+
+// PendingPermission never implies a grant. The legacy restart has its own bypass_pending wire flag.
+func (s *SessionPending) PendingPermission() (string, bool) {
+	if s == nil || s.PendingPermissionMode == nil {
+		return "", false
+	}
+	return *s.PendingPermissionMode, s.PermissionChangeFailed
+}
+
+func (s *Session) SetPendingPermission(mode string, failed bool) {
+	pending := SessionPending{PendingSwitch: s.PendingSwitchValue(), PendingModel: s.PendingModelValue()}
+	if s.SessionPending != nil {
+		pending.UpdatesPaused, pending.UpdatesPausedCount = s.UpdatesPaused, s.UpdatesPausedCount
+	}
+	if mode != "" {
+		s.BypassPending = false
+		pending.PendingPermissionMode, pending.PermissionChangeFailed = &mode, failed
+	}
+	if pending == (SessionPending{}) {
+		s.SessionPending = nil
+		return
+	}
+	s.SessionPending = &pending
+}
+
+// UpdatesPausedState reports whether automatic updates are paused after a refusal and how many are waiting.
+func (s *SessionPending) UpdatesPausedState() (bool, int) {
+	if s == nil || !s.UpdatesPaused {
+		return false, 0
+	}
+	return true, int(s.UpdatesPausedCount)
+}
+
+// SetUpdatesPaused updates the refusal-pause projection while preserving all other SessionPending fields.
+func (s *Session) SetUpdatesPaused(paused bool, count int) {
+	var pending SessionPending
+	if s.SessionPending != nil {
+		pending = *s.SessionPending
+	}
+	if paused {
+		pending.UpdatesPaused = true
+		if count < 0 {
+			count = 0
+		}
+		if count > 65535 {
+			count = 65535
+		}
+		pending.UpdatesPausedCount = uint16(count)
+	} else {
+		pending.UpdatesPaused = false
+		pending.UpdatesPausedCount = 0
+	}
+	if pending == (SessionPending{}) {
+		s.SessionPending = nil
+		return
+	}
+	s.SessionPending = &pending
+}
+
+// QueuedModel is an in-place model change waiting for the Agent to rest. Error marks a dropped change.
+type QueuedModel struct {
+	Model  string    `json:"model"`
+	Effort string    `json:"effort,omitempty"`
+	At     time.Time `json:"at"`
+	Error  string    `json:"error,omitempty"`
+}
+
+// PendingSwitch records the launcher the Agent moves to, the model and effort to run it with ("":
 // the launcher's own default model; the effort it runs with now), and when the user picked it. Agent is the engine
 // ("claude" or "codex") a switch to another engine moves the conversation to (#5054, docs/protocol/protocol.md
 // "Switching a running Agent to another engine"): its next message starts that engine in the same terminal, with a
@@ -999,7 +1165,13 @@ func (r UndeliveredReason) Valid() bool {
 type QueueEdit struct {
 	Queue  []string  `json:"queue"`
 	Images [][]Image `json:"images,omitempty"`
+	// ClientMsgID names the message session.queue.withdraw took back, the only one in Queue.
+	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
 }
+
+// MethodSessionQueueWithdraw takes back one message by its client_msg_id. It is no form of session.queue.edit: a node
+// that knows positions only must refuse it, not read a missing keep list as an empty one.
+const MethodSessionQueueWithdraw = "session.queue.withdraw"
 
 // ServiceTier is an advertised running-session speed or a native Codex catalog tier.
 type ServiceTier struct {

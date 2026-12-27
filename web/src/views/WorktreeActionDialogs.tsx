@@ -5,8 +5,8 @@ import type { WorkspaceTarget } from "../lib/workspace-target";
 import type { WorktreeMutation } from "../lib/worktree-actions-state";
 import { Button, Dialog, Loading } from "../ui/atoms";
 
-interface Props { target: WorkspaceTarget; model: WorktreeMutation; onClose: () => void }
-export function RenameWorktreeDialog({ target, name, model, onClose }: Props & { name: string }) {
+interface Props { target: WorkspaceTarget; projectLabel?: string; model: WorktreeMutation; onClose: () => void }
+export function RenameWorktreeDialog({ target, projectLabel, name, model, onClose }: Props & { name: string }) {
   const [typed, setTyped] = useState(name);
   const state = useSyncExternalStore(model.subscribe, model.snapshot, model.snapshot);
   const field = useRef<HTMLInputElement>(null);
@@ -18,7 +18,8 @@ export function RenameWorktreeDialog({ target, name, model, onClose }: Props & {
     <Button disabled={busy} onClick={onClose}>{t("worktree-actions.cancel")}</Button>
     <Button tone="primary" busy={busy} disabled={!typed.trim() || state.phase === "invalid"} onClick={submit}>{t("worktree-actions.save")}</Button>
   </>}>
-    <form className="space-y-3 text-sm" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+    <form className="space-y-3 text-meta" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+      {projectLabel && <p className="break-words font-medium">{projectLabel}</p>}
       <p className="break-all text-ink-2">{target.cwd}</p>
       <label htmlFor={label} className="block text-ink">{t("worktree-actions.name")}</label>
       <input ref={field} id={label} value={typed} disabled={busy || state.phase === "invalid"} onChange={(event) => setTyped(event.target.value)}
@@ -29,7 +30,7 @@ export function RenameWorktreeDialog({ target, name, model, onClose }: Props & {
   </Dialog>;
 }
 
-export function DeleteWorktreeDialog({ target, machineName, model, onClose, closeOnly = false }: Props & { machineName?: string; closeOnly?: boolean }) {
+export function DeleteWorktreeDialog({ target, projectLabel, machineName, model, onClose, closeOnly = false }: Props & { machineName?: string; closeOnly?: boolean }) {
   const state = useSyncExternalStore(model.subscribe, model.snapshot, model.snapshot);
   const [discard, setDiscard] = useState(false);
   const [deleteBranch, setDeleteBranch] = useState(false);
@@ -48,9 +49,10 @@ export function DeleteWorktreeDialog({ target, machineName, model, onClose, clos
       {state.dispatched ? <Button tone="primary" busy={busy} disabled={invalid || state.phase !== "uncertain"} onClick={() => void model.reconcile()}>{t("worktree-actions.check_status")}</Button>
         : <Button tone="danger" busy={busy} disabled={!canRemove} onClick={() => void model.remove(discard, deleteBranch)}>{t(closeOnly ? "worktree-actions.close_confirm" : info?.folder ? "worktree-actions.unregister_confirm" : "worktree-actions.delete_confirm")}</Button>}
     </>}>
-    <div className="space-y-3 text-sm text-ink">
+    <div className="space-y-3 text-meta text-ink">
       <div className="space-y-1 rounded-control border border-line bg-inset p-3">
         <p className="break-words font-medium">{target.label || t("worktree-actions.worktree")}</p>
+        {projectLabel && <p className="break-words text-ink-2">{projectLabel}</p>}
         <p className="break-words text-ink-2">{machineName || t("worktree-actions.computer")} · {engineName(target.host)}</p>
         <p className="break-all font-mono text-ink-2">{info?.path || target.cwd}</p>
       </div>

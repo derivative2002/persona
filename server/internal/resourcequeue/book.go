@@ -7,25 +7,22 @@ import (
 	"time"
 )
 
-// Advance preserves the external runner's hard locks: expired clients never imply a remote job was killed.
-func Advance(rows []Lease, capacity, external int, now time.Time) {
-	held := external
-	var token int64
-	for _, l := range rows {
-		if l.Token > token {
-			token = l.Token
-		}
-	}
-	Expire(rows, now)
+// Reserved reports a waiting session's exclusive, unclaimed slot. Only lanes reserve.
+func (l Lease) Reserved() bool { return l.State == "queued" && !l.ReservedAt.IsZero() }
+
+// Order counts occupied slots and orders the remaining local waiters for both
+// lane reservations and runner grants. Callers expire rows before admission.
+func Order(rows []Lease) (int, []int) {
+	held := 0
 	for i := range rows {
 		l := &rows[i]
-		if l.State == "granted" {
+		if l.State == "granted" || l.Reserved() {
 			held++
 		}
 	}
 	order := make([]int, 0)
 	for i := range rows {
-		if rows[i].State == "queued" && !rows[i].External {
+		if rows[i].State == "queued" && !rows[i].External && !rows[i].Reserved() {
 			order = append(order, i)
 		}
 	}
@@ -36,6 +33,23 @@ func Advance(rows []Lease, capacity, external int, now time.Time) {
 		}
 		return a.Seq < b.Seq
 	})
+
+	return held, order
+}
+
+// Advance preserves the external runner's hard locks: expired clients never imply a remote job was killed.
+func Advance(rows []Lease, capacity, external int, now time.Time) {
+	var token int64
+	for _, l := range rows {
+		if l.Token > token {
+			token = l.Token
+		}
+	}
+	Expire(rows, now)
+	held, order := Order(rows)
+	if external > 0 {
+		held += external
+	}
 	for _, i := range order {
 		if held >= capacity {
 			break
@@ -74,6 +88,9 @@ func Acquire(rows *[]Lease, in Request, now time.Time, id string, seq int64) (Re
 			if l.State != "queued" && l.State != "granted" && !(l.State == "released" && CacheOK(l.Outcome, now)) {
 				return Reply{}, errors.New("request ID already used")
 			}
+			if l.State == "queued" || l.State == "granted" {
+				return Reply{Status: l.State, Lease: l}, nil
+			}
 			if l.State == "released" {
 				cachedReplay = l
 			}
@@ -85,9 +102,6 @@ func Acquire(rows *[]Lease, in Request, now time.Time, id string, seq int64) (Re
 			continue
 		}
 		if l.State == "queued" || l.State == "granted" {
-			if in.ID == l.ID && l.Holder.Owner() == in.Holder.Owner() {
-				return Reply{Status: l.State, Lease: l}, nil
-			}
 			if !slices.Contains(l.Joiners, in.Holder.Owner()) && l.Holder.Owner() != in.Holder.Owner() {
 				l.Joiners = append(l.Joiners, in.Holder.Owner())
 			}
@@ -112,19 +126,22 @@ func Acquire(rows *[]Lease, in Request, now time.Time, id string, seq int64) (Re
 			return Reply{}, errors.New("request ID already used")
 		}
 	}
-	n := 0
-	pending := []string{}
-	for _, l := range *rows {
-		if l.State == "queued" && l.Holder.Owner() == in.Holder.Owner() {
-			n++
-			pending = append(pending, l.ID)
+	cachedHit := CacheOK(in.Cached, now)
+	if !cachedHit {
+		n := 0
+		pending := []string{}
+		for _, l := range *rows {
+			if l.State == "queued" && l.Holder.Owner() == in.Holder.Owner() {
+				n++
+				pending = append(pending, l.ID)
+			}
+		}
+		if n >= 2 {
+			return Reply{Status: "refused", Pending: pending}, nil
 		}
 	}
-	if n >= 2 {
-		return Reply{Status: "refused", Pending: pending}, nil
-	}
 	l := Lease{Priority: in.Priority, ID: id, Seq: seq, Resource: in.Resource, Key: key, State: "queued", Holder: in.Holder, CreatedAt: now, HeartbeatUntil: now.Add(90 * time.Second), WaitUntil: now.Add(90 * time.Minute)}
-	if CacheOK(in.Cached, now) {
+	if cachedHit {
 		cached := *in.Cached
 		l.State = "released"
 		l.Outcome = &cached
@@ -192,13 +209,13 @@ func Mutate(rows []Lease, in Request, now time.Time) (Reply, error) {
 func Expire(rows []Lease, now time.Time) {
 	for i := range rows {
 		l := &rows[i]
-		if l.State == "granted" && (!now.Before(l.HeartbeatUntil) || !now.Before(l.HoldUntil)) {
+		if l.State == "granted" && (!now.Before(l.HeartbeatUntil) || (!l.HoldUntil.IsZero() && !now.Before(l.HoldUntil))) {
 			l.State = "expired"
 		}
 		if l.State == "queued" && !l.HeartbeatUntil.IsZero() && !now.Before(l.HeartbeatUntil) {
 			l.State = "expired"
 		}
-		if l.State == "queued" && !now.Before(l.WaitUntil) {
+		if l.State == "queued" && !l.WaitUntil.IsZero() && !now.Before(l.WaitUntil) {
 			l.State = "timeout"
 		}
 	}

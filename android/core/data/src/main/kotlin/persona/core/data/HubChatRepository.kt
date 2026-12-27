@@ -127,8 +127,10 @@ class HubChatRepository(
         /** Detached pure-rewind branches from the latest page or items push (#18238). Guarded by [lock]. */
         var tailBranches: List<TailBranch> = emptyList()
         var tailBranchesHistory: String? = null
-        /** True only after an authoritative (non-fallback) latest page or catch-up committed. Guarded by [lock]. */
-        var anchored = false
+        /** True only after an authoritative (non-fallback) latest page or catch-up committed. Written under [lock]. */
+        @Volatile var anchored = false
+        /** True when disk cache restore populated non-empty items for this entry. Guarded by [lock]. */
+        var restoredFromCache = false
         /** True when displayed items came from a degraded `fallback: true` page. Guarded by [lock]. */
         var partial = false
         /** Tail `/items` load failure shown when empty or unanchored (#22336). Guarded by [lock]. */
@@ -149,19 +151,63 @@ class HubChatRepository(
         val pendingPageMeta = mutableMapOf<Long, PendingPageMeta>()
         val pendingBacklogFallbacks = mutableMapOf<Long, Boolean>()
         val pendingLivePushItems = mutableSetOf<Long>()
+        val pendingUnanchoredIncremental = mutableSetOf<Long>()
+        /** Source-authoritative timeline metadata keyed by entry ID, replaced on latest/reload and merged on older pages. */
+        val timelineEntries = LinkedHashMap<String, persona.core.contracts.generated.TimelineEntryMeta>()
     }
 
     private data class PendingPageMeta(
-        val fallback: Boolean,
+        val fallback: Boolean = false,
         val moreAfter: Boolean = false,
         val reloadOrLatest: Boolean = false,
+        val after: Boolean = false,
         val hasItems: Boolean = false,
+        val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta>? = null,
+        val replaceTimelineEntries: Boolean = false,
     )
 
     private val entries = LinkedHashMap<SessionKey, Entry>(64, 0.75f, true)
     private val images = ImageBytesCache()
     private val backgroundSlots = Semaphore(3)
     private var closes = 0L
+
+    /**
+     * Session-level background-fold request policy (#35466, #37328), set by the chat UI for main and direction
+     * conversations. Kept outside [entries] so a released/evicted entry keeps the policy for the next cold open.
+     */
+    private val backgroundFoldPolicy =
+        java.util.concurrent.ConcurrentHashMap<SessionKey, persona.core.contracts.api.BackgroundFoldRequest>()
+
+    override suspend fun setBackgroundFoldRequest(session: SessionKey, enabled: Boolean) =
+        setBackgroundFoldPolicy(session, persona.core.contracts.api.BackgroundFoldRequest.Legacy(enabled))
+
+    override suspend fun setBackgroundFoldPolicy(
+        session: SessionKey,
+        policy: persona.core.contracts.api.BackgroundFoldRequest,
+    ) {
+        val previous = backgroundFoldPolicy.put(session, policy)
+            ?: persona.core.contracts.api.BackgroundFoldRequest.Legacy(false)
+        // Any real policy change re-reads with the new hint so the snapshot and server fold placeholders rebuild
+        // cleanly in every direction (Legacy <-> Timeline, fold_classes changes, on <-> off). Repeated same values
+        // are no-ops.
+        if (previous != policy) {
+            val entry = existing(session) ?: return
+            dispatch(entry, listOf(Action.FetchLatest()))
+        }
+    }
+
+    /** Latest / `before_seq` list query carrying the session's background-fold policy; never used for after_seq/range. */
+    private fun listQuery(session: SessionKey, beforeSeq: Int? = null): ItemsQuery =
+        when (val policy = backgroundFoldPolicy[session]) {
+            is persona.core.contracts.api.BackgroundFoldRequest.Timeline ->
+                ItemsQuery(beforeSeq = beforeSeq, timelineMeta = true, foldClasses = policy.foldClasses)
+            is persona.core.contracts.api.BackgroundFoldRequest.Legacy ->
+                ItemsQuery(beforeSeq = beforeSeq, foldBackground = policy.enabled)
+            null -> ItemsQuery(beforeSeq = beforeSeq, foldBackground = false)
+        }
+
+    override suspend fun loadBackgroundFoldPage(session: SessionKey, fromSeq: Int, throughSeq: Int): ItemsResponse =
+        transport.items(session, ItemsQuery(fromSeq = fromSeq, throughSeq = throughSeq, foldWork = true))
 
     init {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -231,12 +277,13 @@ class HubChatRepository(
                                 }
                             }
                             is PushPlan.UnanchoredIncremental -> {
+                                // Unanchored incremental WS pushes carry only live tail updates, not the first page;
+                                // never call firstPageIn(entry), which would clear firstPagePending and cancel notLoadedWait (#32010).
                                 if (entry.continuity.asynchronous) {
-                                    acceptAsync(entry, pushPlan.input)
+                                    acceptAsync(entry, pushPlan.input, unanchoredIncremental = true)
                                 } else {
                                     entry.lock.withLock {
                                         entry.continuity.accept(pushPlan.input)
-                                        firstPageIn(entry)
                                         publish(entry, verified = false)
                                     }
                                 }
@@ -459,11 +506,18 @@ class HubChatRepository(
         override suspend fun sendQueuedNow(session: Session) = delegate.sendQueuedNow(session)
         override suspend fun retryUndelivered(session: Session, messageId: String) = delegate.retryUndelivered(session, messageId)
         override suspend fun deleteUndelivered(session: Session, messageId: String) = delegate.deleteUndelivered(session, messageId)
+        override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) =
+            delegate.stopBackgroundAndSendUndelivered(session, messageId)
         override suspend fun info(session: Session) = delegate.info(session)
+        override suspend fun lookupLink(session: Session) = delegate.lookupLink(session)
         override suspend fun completeRow(session: Session) = delegate.completeRow(session)
+        override suspend fun completeRow(session: Session, includeArchived: Boolean) =
+            delegate.completeRow(session, includeArchived)
         override suspend fun childRows(session: Session) = delegate.childRows(session)
         override suspend fun childPage(session: Session, since: String?) = delegate.childPage(session, since)
         override suspend fun interactionHistory(session: Session) = delegate.interactionHistory(session)
+        override suspend fun standingAuthorizations(session: Session) = delegate.standingAuthorizations(session)
+        override suspend fun revokeStandingAuthorization(session: Session, id: String) = delegate.revokeStandingAuthorization(session, id)
         override suspend fun restoreModel(session: Session) = delegate.restoreModel(session)
         override suspend fun catalogPrices(ids: List<String>) = delegate.catalogPrices(ids)
         override suspend fun fork(session: Session, atItemId: String): String {
@@ -471,6 +525,8 @@ class HubChatRepository(
             val entry = existing(session.key)
             return delegate.fork(session, entry?.lock?.withLock { entry.realtime.canonicalId(atItemId) } ?: atItemId)
         }
+        override suspend fun privateOutbox(session: Session, command: OutboxCommand) =
+            delegate.privateOutbox(session, command)
         override suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore) = delegate.rewind(session, target, restore)
         override suspend fun sendEditedMessage(
             session: Session,
@@ -486,6 +542,9 @@ class HubChatRepository(
             delegate.startCodexContinuation(session, info, operationId)
         override suspend fun codexContinuationOperation(session: Session, operationId: String) =
             delegate.codexContinuationOperation(session, operationId)
+        override suspend fun questionReads(session: SessionKey) = delegate.questionReads(session)
+        override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>) =
+            delegate.markQuestionsRead(session, ids)
     }
 
     /** The composer shares interruption state with menu actions. Failed requests leave it unchanged. */
@@ -508,7 +567,7 @@ class HubChatRepository(
     private suspend fun recordAction(session: Session, action: ChatAction, result: ChatActionResult, verified: Boolean = false) {
         update(session.key) { entry ->
             if (entry.previousSession == null) entry.previousSession = session
-            if (result == ChatActionResult.Done) when (action) {
+            if (result.isDone) when (action) {
                 ChatAction.Interrupt -> entry.stopRequested = !verified
                 ChatAction.Close -> entry.closeConfirmed = true
                 else -> Unit
@@ -545,15 +604,21 @@ class HubChatRepository(
                 val entry = entry(session)
                 entry.references++
                 if (entry.references == 1) {
-                    // Reopened while still subscribed: live events kept it current, no cold open needed.
-                    val warm = entry.lingering && entry.subscribed
+                    // Reopened while still subscribed and anchored: live events kept it current, no cold open needed.
+                    val warm = entry.lingering && entry.subscribed && entry.anchored
                     entry.release?.cancel()
                     entry.release = null
                     entry.lingering = false
-                    if (!warm) entry.opening = entry.scope.launch {
+                    if (!warm && entry.opening?.isActive != true) entry.opening = entry.scope.launch {
                         entry.ready.await()
                         // Cold opens always verify against a folded latest page, including when cache exists.
-                        entry.lock.withLock { entry.reconnected = true }
+                        entry.lock.withLock {
+                            entry.reconnected = true
+                            if (!entry.anchored && !entry.restoredFromCache && entry.pageError == null && !entry.partial) {
+                                entry.firstPagePending = true
+                                publish(entry, verified = false)
+                            }
+                        }
                         latest(entry, initial = true)
                         dispatch(entry, if (entry.continuity.asynchronous) acceptAsync(entry, Input.Reconnect)?.requests.orEmpty()
                             else entry.lock.withLock { entry.continuity.accept(Input.Reconnect)!!.requests })
@@ -718,11 +783,14 @@ class HubChatRepository(
             }
             val fetch = action as? Action.FetchOlder ?: return
             try {
-                val page = transport.items(session, ItemsQuery(beforeSeq = fetch.beforeSeq))
+                val page = transport.items(session, listQuery(session, fetch.beforeSeq))
                 entry.lock.withLock {
                     if (history != entry.reducer.history || page.history != null && history != null && page.history != history) {
                         entry.continuity.accept(Input.OlderFailed)
-                    } else entry.continuity.accept(Input.Older(page.items, page.hasMore))
+                    } else {
+                        page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it }
+                        entry.continuity.accept(Input.Older(page.items, page.hasMore))
+                    }
                     publish(entry)
                 }
                 persist(entry)
@@ -754,10 +822,17 @@ class HubChatRepository(
                 val history = initial.second
                 val action = awaitActionsAsync(entry, Input.LoadOlder, generation)?.singleOrNull() as? Action.FetchOlder ?: return@withLock
                 entry.lock.withLock { entry.state.update { it.copy(loadingOlder = true, error = null) } }
-                val page = transport.items(entry.key, ItemsQuery(beforeSeq = action.beforeSeq))
+                val page = transport.items(entry.key, listQuery(entry.key, action.beforeSeq))
                 currentCoroutineContext().ensureActive()
                 val stale = page.history != null && history != null && page.history != history
-                if (!stale) awaitActionsAsync(entry, Input.Older(page.items, page.hasMore), generation)
+                if (!stale) {
+                    awaitActionsAsync(
+                        entry,
+                        Input.Older(page.items, page.hasMore),
+                        generation,
+                        pageMeta = PendingPageMeta(timelineEntries = page.timelineEntries),
+                    )
+                }
                 entry.lock.withLock { publish(entry) }
                 persist(entry)
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -875,6 +950,12 @@ class HubChatRepository(
         val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
         return images.get("${session.path}:$canonical") { transport.image(session, canonical) }
     }
+    override suspend fun loadVisualization(session: SessionKey, itemId: String): String {
+        val entry = existing(session)
+        val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
+        return images.get("${session.path}:$canonical/visualization") { transport.visualization(session, canonical).encodeToByteArray() }
+            .decodeToString()
+    }
     override suspend fun fullText(session: SessionKey, itemId: String): String {
         val entry = existing(session)
         val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
@@ -925,9 +1006,13 @@ class HubChatRepository(
                     val input = Input.Restore(ContinuityAdapter.State(cached.items, cached.history, cached.covered, cached.hasMore))
                     if (entry.continuity.asynchronous) {
                         acceptAsync(entry, input)
-                        entry.lock.withLock { publish(entry, verified = false) }
+                        entry.lock.withLock {
+                            entry.restoredFromCache = cached.items.isNotEmpty()
+                            publish(entry, verified = false)
+                        }
                     } else entry.lock.withLock {
                         entry.continuity.accept(input)
+                        entry.restoredFromCache = cached.items.isNotEmpty()
                         publish(entry, verified = false)
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -1109,6 +1194,9 @@ class HubChatRepository(
                 var hasLivePushItems = false
                 var hasMoreAfterPage = false
                 var hasFallbackPage = false
+                var timelineEntriesChanged = false
+                var timelineUpdates: MutableList<PendingPageMeta>? = null
+                val unanchoredOpIds = mutableSetOf<Long>()
                 synchronized(entry.operations) {
                     result.operations.forEach { op ->
                         entry.pendingPageMeta.remove(op.id)?.let { meta ->
@@ -1117,10 +1205,13 @@ class HubChatRepository(
                             } else {
                                 if (meta.moreAfter) hasMoreAfterPage = true
                                 if (meta.reloadOrLatest) hasAuthoritativeReload = true
-                                else {
+                                else if (meta.after) {
                                     hasNonFallbackAfter = true
                                     if (meta.hasItems) hasNonFallbackAfterItems = true
                                 }
+                            }
+                            if (meta.timelineEntries != null) {
+                                (timelineUpdates ?: mutableListOf<PendingPageMeta>().also { timelineUpdates = it }).add(meta)
                             }
                         }
                         entry.pendingBacklogFallbacks.remove(op.id)?.let { fb ->
@@ -1128,6 +1219,21 @@ class HubChatRepository(
                         }
                         if (entry.pendingLivePushItems.remove(op.id)) {
                             hasLivePushItems = true
+                        }
+                        if (entry.pendingUnanchoredIncremental.remove(op.id)) {
+                            unanchoredOpIds.add(op.id)
+                        }
+                    }
+                }
+                timelineUpdates?.forEach { meta ->
+                    val entries = meta.timelineEntries ?: return@forEach
+                    if (meta.replaceTimelineEntries) {
+                        if (entry.timelineEntries.values.toList() != entries) timelineEntriesChanged = true
+                        entry.timelineEntries.clear()
+                        entries.forEach { entry.timelineEntries[it.id.raw] = it }
+                    } else {
+                        entries.forEach {
+                            if (entry.timelineEntries.put(it.id.raw, it) != it) timelineEntriesChanged = true
                         }
                     }
                 }
@@ -1157,7 +1263,9 @@ class HubChatRepository(
                 } else if (result.contentApplied && entry.pageError == null) {
                     if (result.operations.any { it.content && it.id > entry.errorAfterOperation }) entry.eventError = null
                 }
-                if (result.contentApplied || hasAuthoritativePage || hasFallbackPage) firstPageIn(entry)
+                val hasNonUnanchoredContent = if (result.operations.isEmpty()) result.contentApplied && unanchoredOpIds.isEmpty()
+                    else result.operations.any { it.content && it.id !in unanchoredOpIds }
+                if (hasAuthoritativePage || hasFallbackPage || hasNonUnanchoredContent) firstPageIn(entry)
                 val settled = result.afterApplied || result.reloadApplied
                 val follow = settled && !hasFill && (overtaken || entry.continuity.behind) &&
                     entry.followupPages < 8 && (entry.followupCoverage == null || result.state.covered > entry.followupCoverage!!)
@@ -1166,7 +1274,7 @@ class HubChatRepository(
                     contentApplied = result.contentApplied && !hasFallbackPage,
                     gap = result.gap, follow = follow,
                     zeroOriginComplete = result.afterApplied && result.verified)
-                if (result.stateChanged || result.contentApplied || hasAuthoritativePage || hasFallbackPage)
+                if (result.stateChanged || result.contentApplied || hasAuthoritativePage || hasFallbackPage || timelineEntriesChanged)
                     publish(entry, verified = entry.anchored && !entry.partial && result.verified && entry.eventError == null && entry.pageError == null)
                 if (!settled) return@withLock false
                 if (follow) { entry.followupPages++; entry.followupCoverage = result.state.covered }
@@ -1218,8 +1326,17 @@ class HubChatRepository(
         pageMeta: PendingPageMeta? = null,
         backlogFallback: Boolean? = null,
         livePushItems: Boolean = false,
+        unanchoredIncremental: Boolean = false,
     ) = entry.inputs.withLock {
-        acceptAsyncLocked(entry, input, operation, pageMeta = pageMeta, backlogFallback = backlogFallback, livePushItems = livePushItems)
+        acceptAsyncLocked(
+            entry,
+            input,
+            operation,
+            pageMeta = pageMeta,
+            backlogFallback = backlogFallback,
+            livePushItems = livePushItems,
+            unanchoredIncremental = unanchoredIncremental,
+        )
     }
 
     /** Holding inputs. Commit metadata only after queue success. */
@@ -1231,12 +1348,14 @@ class HubChatRepository(
         pageMeta: PendingPageMeta? = null,
         backlogFallback: Boolean? = null,
         livePushItems: Boolean = false,
+        unanchoredIncremental: Boolean = false,
     ): ContinuityAdapter.Applied? {
         val id = operation ?: synchronized(entry.operations) { ++entry.nextOperation }
         synchronized(entry.operations) {
             if (pageMeta != null) entry.pendingPageMeta[id] = pageMeta
             if (backlogFallback != null) entry.pendingBacklogFallbacks[id] = backlogFallback
             if (livePushItems) entry.pendingLivePushItems.add(id)
+            if (unanchoredIncremental) entry.pendingUnanchoredIncremental.add(id)
         }
         val result = entry.continuity.accept(input, id)
         if (result != null) {
@@ -1244,6 +1363,7 @@ class HubChatRepository(
                 entry.pendingPageMeta.remove(id)
                 entry.pendingBacklogFallbacks.remove(id)
                 entry.pendingLivePushItems.remove(id)
+                entry.pendingUnanchoredIncremental.remove(id)
             }
         }
         onAccepted()
@@ -1262,7 +1382,12 @@ class HubChatRepository(
         return result
     }
 
-    private suspend fun awaitActionsAsync(entry: Entry, input: Input, generation: Long? = null): List<Action>? {
+    private suspend fun awaitActionsAsync(
+        entry: Entry,
+        input: Input,
+        generation: Long? = null,
+        pageMeta: PendingPageMeta? = null,
+    ): List<Action>? {
         val ready = CompletableDeferred<List<Action>>()
         val id = synchronized(entry.operations) { (++entry.nextOperation).also { entry.operations[it] = ready } }
         return try {
@@ -1270,7 +1395,7 @@ class HubChatRepository(
                 var stale = false
                 val result = entry.inputs.withLock {
                     if (generation != null && generation != entry.historyGeneration) { stale = true; null }
-                    else acceptAsyncLocked(entry, input, id)
+                    else acceptAsyncLocked(entry, input, id, pageMeta = pageMeta)
                 }
                 if (stale) null else result?.requests ?: ready.await()
             }
@@ -1325,7 +1450,10 @@ class HubChatRepository(
             fallback = page.fallback,
             moreAfter = page.moreAfter,
             reloadOrLatest = reloadOrLatest,
+            after = !reloadOrLatest,
             hasItems = page.items.isNotEmpty(),
+            timelineEntries = if (reloadOrLatest) page.timelineEntries else null,
+            replaceTimelineEntries = reloadOrLatest,
         )
         val result = acceptAsyncLocked(entry, input, null, handedOff, pageMeta = meta)
         PageApplication(true, result?.requests)
@@ -1336,6 +1464,27 @@ class HubChatRepository(
         initial: Boolean = false,
         allowWatchOnNotLoaded: Boolean = initial,
     ) = latestPage(entry, initial = initial, allowWatchOnNotLoaded = allowWatchOnNotLoaded, silentOnError = false)
+
+    /**
+     * When cold-opening a session restored from disk cache, background fold grouping may differ between the cached
+     * snapshot and the first network page (for example, legacy fold vs adopted timeline `fold_classes`, or a policy
+     * updated while offline). In that case replace the whole window cleanly via [Input.Reload] once the first network
+     * page arrives so two groupings are never merged, while keeping the cached snapshot visible until then.
+     */
+    private fun shouldReplaceRestoredCache(entry: Entry, page: ItemsResponse): Boolean {
+        if (!entry.restoredFromCache) return false
+        val policyFolds = when (val policy = backgroundFoldPolicy[entry.key]) {
+            is persona.core.contracts.api.BackgroundFoldRequest.Timeline -> true
+            is persona.core.contracts.api.BackgroundFoldRequest.Legacy -> policy.enabled
+            null -> false
+        }
+        val cachedHasBackgroundFold = entry.reducer.items.any {
+            it.kind == "fold" && it.fold?.scope == "background"
+        }
+        val pageHasTimelineOrBackgroundFold = page.timelineEntries.isNotEmpty() ||
+            page.items.any { it.kind == "fold" && it.fold?.scope == "background" }
+        return policyFolds || cachedHasBackgroundFold || pageHasTimelineOrBackgroundFold
+    }
 
     private suspend fun latestPage(
         entry: Entry,
@@ -1350,7 +1499,7 @@ class HubChatRepository(
         entry.requests.withLock {
             try {
                 val history = entry.lock.withLock { entry.reducer.history }
-                val page = transport.items(entry.key, ItemsQuery())
+                val page = transport.items(entry.key, listQuery(entry.key))
                 var shouldPersist = false
                 entry.lock.withLock {
                     if (history != entry.reducer.history && page.history != entry.reducer.history) {
@@ -1374,7 +1523,8 @@ class HubChatRepository(
                         publish(entry, verified = false)
                     } else {
                         val previousHistory = entry.reducer.history
-                        val result = if (initial) entry.continuity.accept(Input.Latest(Batch(page.items, page.history,
+                        val replaceCache = initial && shouldReplaceRestoredCache(entry, page)
+                        val result = if (initial && !replaceCache) entry.continuity.accept(Input.Latest(Batch(page.items, page.history,
                             toSeq = page.toSeq, hasMore = page.hasMore, committedToSeq = page.committedToSeq)))!!
                         else entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore,
                             committedToSeq = page.committedToSeq))!!
@@ -1384,6 +1534,8 @@ class HubChatRepository(
                         }
                         entry.pageEpoch++
                         entry.liveUpdatedAfterPage = false
+                        entry.timelineEntries.clear()
+                        page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it }
                         entry.eventError = null
                         shouldPersist = true
                         updateReplacing(entry, previousHistory, result.state, emptyList(), released = true,
@@ -1417,7 +1569,7 @@ class HubChatRepository(
         var queued = false
         try {
             val stamp = fillStampAsync(entry)
-            val page = transport.items(entry.key, ItemsQuery())
+            val page = transport.items(entry.key, listQuery(entry.key))
             currentCoroutineContext().ensureActive()
             if (page.fallback) {
                 val effectiveHasMore = entry.lock.withLock { entry.reducer.hasMore != false || page.hasMore }
@@ -1434,7 +1586,8 @@ class HubChatRepository(
                 }
                 return@withLock false
             }
-            val input = if (initial) Input.Latest(Batch(page.items, page.history, toSeq = page.toSeq,
+            val replaceCache = initial && entry.lock.withLock { shouldReplaceRestoredCache(entry, page) }
+            val input = if (initial && !replaceCache) Input.Latest(Batch(page.items, page.history, toSeq = page.toSeq,
                 hasMore = page.hasMore, committedToSeq = page.committedToSeq))
                 else Input.Reload(page.items, page.history, page.toSeq, page.hasMore, committedToSeq = page.committedToSeq)
             val result = queuePageAsync(entry, stamp, page, input, reloadOrLatest = true) { ownsTransfer = false }
@@ -1696,7 +1849,7 @@ class HubChatRepository(
                         }
                         is Action.FetchLatest -> {
                             val history = entry.lock.withLock { entry.reducer.history }
-                            val page = transport.items(entry.key, ItemsQuery())
+                            val page = transport.items(entry.key, listQuery(entry.key))
                             entry.lock.withLock {
                                 if (history != entry.reducer.history && page.history != entry.reducer.history) {
                                     return@withLock listOf(Action.FetchLatest())
@@ -1724,6 +1877,8 @@ class HubChatRepository(
                                     }
                                     entry.pageEpoch++
                                     entry.liveUpdatedAfterPage = false
+                                    entry.timelineEntries.clear()
+                                    page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it }
                                     updateReplacing(entry, previousHistory, result.state, emptyList(), released = true,
                                         contentApplied = true, gap = result.gap)
                                     publish(entry, verified = settledTail)
@@ -1756,7 +1911,7 @@ class HubChatRepository(
                 val stamp = fillStampAsync(entry)
                 val page = when (action) {
                     is Action.FetchAfter -> transport.items(entry.key, ItemsQuery(afterSeq = action.afterSeq))
-                    is Action.FetchLatest -> transport.items(entry.key, ItemsQuery())
+                    is Action.FetchLatest -> transport.items(entry.key, listQuery(entry.key))
                     else -> error("Unexpected catch-up action: $action")
                 }
                 currentCoroutineContext().ensureActive()
@@ -1932,8 +2087,10 @@ class HubChatRepository(
         }
         val items = entry.realtime.structuralItems(recorded)
         entry.realtime.publishLiveText(recorded)
-        // Loading only while nothing is shown and the hub has not answered for the chat yet: an empty chat is one it said is empty.
-        entry.state.update { it.copy(items = items, loading = entry.firstPagePending && items.isEmpty(),
+        // Loading while the hub has not answered for the chat yet and nothing was restored from disk cache:
+        // an unanchored incremental push or live draft arriving before the first page must not hide initial loading (#32010).
+        val initialLoading = entry.firstPagePending && (items.isEmpty() || (!entry.anchored && !entry.restoredFromCache))
+        entry.state.update { it.copy(items = items, loading = initialLoading,
             history = entry.reducer.history,
             streamingItemIds = entry.realtime.streamingItemIds(),
             liveText = entry.realtime.liveText(),
@@ -1952,7 +2109,8 @@ class HubChatRepository(
             retrying = entry.retrying,
             autoRetryPending = entry.autoRetryPending,
             pageEpoch = entry.pageEpoch,
-            liveUpdatedAfterPage = entry.liveUpdatedAfterPage) }
+            liveUpdatedAfterPage = entry.liveUpdatedAfterPage,
+            timelineEntries = entry.timelineEntries.values.toList()) }
         // However the items came (an event, a page, a catch-up), a message sent from here that is in them is shown.
         val observed = recorded
         if (transcript != null && observed.isNotEmpty() && observed != entry.observedTranscript) {

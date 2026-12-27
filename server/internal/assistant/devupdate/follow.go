@@ -18,26 +18,32 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/managerupdate"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
-const managerPackagePoll = 10 * time.Second
+var managerPackagePoll = 10 * time.Second // var: tests shorten it
 
 // Follow marks the running build ready when it is the manager's development target, and otherwise stages the target's
 // manager program once the manager may stop and returns the staged image; nil when ctx ends, at once where this
 // platform or channel does not update this way. Only the independent assistant uses this loop. The Hub restarts its
-// own child.
+// own child. With keep_own_build in manager.json nothing is staged.
 func Follow(ctx context.Context, dir, hostDataDir string, build update.Build, d *devices.Devices,
 	idle func(context.Context) idleness.Report, logf func(string, ...any), active *db.DB) *managerupdate.DevelopmentImage {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || build.Channel == update.Docker {
 		return nil
 	}
+	keepOwn, err := managerconf.KeepOwnBuild(dir)
+	if err != nil {
+		logf("development manager update: %v", err)
+	}
 	tick := time.NewTicker(managerPackagePoll)
 	defer tick.Stop()
 	var lastError string
 	var lastHeld string
+	var lastKept string
 	var ready bool
 	// Report readiness immediately. Give a restarted worker one interval before it checks packages.
 	for checkPackages := false; ; checkPackages = true {
@@ -49,6 +55,11 @@ func Follow(ctx context.Context, dir, hostDataDir string, build update.Build, d 
 				} else {
 					ready = true
 				}
+			}
+		} else if t != nil && keepOwn {
+			if t.Version != lastKept {
+				lastKept = t.Version
+				logf("development manager update: keep_own_build keeps this manager on %s; the Hub offers %s", build.Version, t.Version)
 			}
 		} else if t != nil && checkPackages {
 			// The service's own watcher handles an installed replacement. A
@@ -62,12 +73,6 @@ func Follow(ctx context.Context, dir, hostDataDir string, build update.Build, d 
 				}
 				return automatic || nodeInstalledAt(ctx, hostDataDir, *t, build.Edition)
 			}
-			check := func(image *managerupdate.DevelopmentImage) (bool, error) {
-				if image.FromGeneration == 0 || active == nil {
-					return true, nil
-				}
-				return image.PreflightStandalone(ctx, dir, active)
-			}
 			held := func(r idleness.Report) {
 				// Log the reason once per change, not on every poll.
 				if reason := r.Reason(); reason != lastHeld {
@@ -75,7 +80,7 @@ func Follow(ctx context.Context, dir, hostDataDir string, build update.Build, d 
 					logf("development manager update waits: %s", reason)
 				}
 			}
-			image, err := prepareDevelopmentManager(ctx, dir, *t, d, idle, eligible, check, held)
+			image, err := prepareDevelopmentManager(ctx, dir, *t, d, idle, eligible, active, held)
 			if err != nil && err.Error() != lastError {
 				lastError = err.Error()
 				logf("development manager update: %v", err)
@@ -96,7 +101,7 @@ func Follow(ctx context.Context, dir, hostDataDir string, build update.Build, d 
 // refuses, held gets the full report (nil: nobody listens), so the reason is kept and can be reported.
 func prepareDevelopmentManager(ctx context.Context, dir string, t devicewire.DevelopmentTarget, d *devices.Devices,
 	idle func(context.Context) idleness.Report, local func(bool) bool,
-	check func(*managerupdate.DevelopmentImage) (bool, error), held func(idleness.Report),
+	active *db.DB, held func(idleness.Report),
 ) (*managerupdate.DevelopmentImage, error) {
 	tried, err := managerupdate.DevelopmentTried(dir, t)
 	if err != nil || tried {
@@ -139,8 +144,10 @@ func prepareDevelopmentManager(ctx context.Context, dir string, t devicewire.Dev
 	if err != nil {
 		return nil, err
 	}
-	if check != nil {
-		if ok, err := check(image); !ok || err != nil {
+	// The Hub owns the built-in Manager's database. Independent workers
+	// must finish standalone preflight before the final idle and target checks.
+	if active != nil && image.FromGeneration != 0 {
+		if ok, err := image.PreflightStandalone(ctx, dir, active); !ok || err != nil {
 			return nil, err
 		}
 	}

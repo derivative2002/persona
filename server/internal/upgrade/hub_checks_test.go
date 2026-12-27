@@ -24,7 +24,8 @@ func TestMain(main *testing.M) {
 		if len(os.Args) != 4 || os.Args[2] != "preflight" || os.Args[3] != upgrade.PreflightDatabaseLedgerArg {
 			os.Exit(1)
 		}
-		if err := upgrade.ServeHubPreflight(context.Background(), os.Stdin, os.Stdout, 10); err != nil {
+		if err := upgrade.ServeHubPreflightWithRegistry(context.Background(), os.Stdin, os.Stdout, 10,
+			[]byte(`{"format":1}`), upgrade.Registry{}, db.CurrentCompatibility); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -33,8 +34,8 @@ func TestMain(main *testing.M) {
 }
 
 func TestCandidatePreflightLegacyWebDevManifest(t *testing.T) {
-	manifest, err := update.ParseManifest([]byte(`{"version":"web-dev-legacy","build":10,
-		"files":{"linux-amd64":{}},"hub_preflight":{"format":1}}`))
+	manifest, err := update.ParseManifest([]byte(fmt.Sprintf(`{"version":"web-dev-legacy","build":10,
+		"files":{"linux-amd64":{}},"min_client_protocol":%d,"hub_preflight":{"format":1}}`, proto.MinClientProtocol)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,13 +50,21 @@ func TestCandidatePreflightLegacyWebDevManifest(t *testing.T) {
 	}
 }
 
-func publishedCandidateRequest(t *testing.T, facts string) string {
+func publishedCandidateRequest(t *testing.T, protocol int, facts string) string {
 	t.Helper()
 	declaration, err := upgrade.PublishedHubPolicy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, declaration, proto.Protocol, facts)
+	// An empty installation reports one false predicate per declared rule.
+	var rules struct{ Config, Retired []json.RawMessage }
+	if err := json.Unmarshal(declaration, &rules); err != nil {
+		t.Fatal(err)
+	}
+	config, _ := json.Marshal(make([]bool, len(rules.Config)))
+	references, _ := json.Marshal(make([]bool, len(rules.Retired)))
+	return fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d,"config":%s,"references":%s%s}}`,
+		declaration, protocol, config, references, facts)
 }
 
 func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
@@ -85,9 +94,13 @@ func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
 		{"legacy generation-only caller", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := publishedCandidateRequest(t, generations+tc.facts)
+			// The embedded declaration passed for compilation stays raw; the
+			// request policy mirrors what a release manifest injects.
+			const rawSource = `{"format":1,"hub_from_generation":1}`
+			policy := fmt.Sprintf(`{"format":1,"hub_from_generation":1,"client":{"min_client_protocol":%d}}`, proto.MinClientProtocol)
+			request := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, policy, proto.Protocol, generations+tc.facts)
 			var out bytes.Buffer
-			err := upgrade.ServeHubPreflightWithChecks(t.Context(), strings.NewReader(request), &out, 10, upgrade.Registry{}, compatibility, nil)
+			err := upgrade.ServeHubPreflightWithRegistry(t.Context(), strings.NewReader(request), &out, 10, []byte(rawSource), upgrade.HubMigrationRegistry(), compatibility)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,6 +160,86 @@ printf '%s\n' '{"format":1,"checks":[],"checked_database_writes":true}'
 	}
 }
 
+// TestCandidatePreflightLegacyFallbackDoesNotLeakBuildUnits captures both
+// request attempts: a legacy CLI rejects --database-ledger with exit 2, and
+// the retry must strip not only ledgers but the new platform/channel fields
+// that strict legacy decoders reject.
+func TestCandidatePreflightLegacyFallbackDoesNotLeakBuildUnits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell candidate fixture")
+	}
+	policy := hubPolicy(t, `{"format":1}`)
+	snapshot := policy.NewSnapshot(10, 1)
+	snapshot.AddClient(upgrade.NewClientIdentity("ios-app", "", 900, 2, 1), true, false)
+	snapshot.AddClient(upgrade.NewClientIdentity("android", "beta", 200001, 2, 1), false, true)
+	snapshot.RequireDatabaseStartup(db.HubMigrationTrack(), 2,
+		db.MigrationCompatibilitySnapshot{Generation: 1, LatestMigration: 419})
+
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first.json"), filepath.Join(dir, "second.json")
+	bin := filepath.Join(dir, "candidate")
+	script := `#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$3" = "--database-ledger" ]; then
+	/bin/cat > ` + first + `
+	exit 2
+fi
+/bin/cat > ` + second + `
+printf '%s\n' '{"format":1,"checks":[],"checked_database_writes":true}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	checks, err := upgrade.RunHubPreflight(t.Context(), bin, policy, snapshot)
+	if err != nil || len(checks) != 0 {
+		t.Fatalf("legacy fallback preflight: checks=%v err=%v", checks, err)
+	}
+	for name, path := range map[string]string{"ledger attempt": first, "legacy retry": second} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"platform"`)) || bytes.Contains(raw, []byte(`"channel"`)) {
+			t.Fatalf("%s leaked build-unit fields: %s", name, raw)
+		}
+	}
+
+	retry, err := os.ReadFile(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(retry, []byte(`"database_ledgers"`)) {
+		t.Fatalf("legacy retry still carries ledgers: %s", retry)
+	}
+	var legacy struct {
+		Format   int             `json:"format"`
+		Policy   json.RawMessage `json:"policy"`
+		Snapshot struct {
+			Build    int64 `json:"build"`
+			Protocol int   `json:"protocol"`
+			Clients  []struct {
+				Build          int  `json:"build,omitempty"`
+				Protocol       int  `json:"protocol,omitempty"`
+				MinHubProtocol int  `json:"min_hub_protocol,omitempty"`
+				Active         bool `json:"active,omitempty"`
+				Initiating     bool `json:"initiating,omitempty"`
+			} `json:"clients"`
+			DatabaseGenerations *struct {
+				Hub     int64 `json:"hub"`
+				Manager int   `json:"manager,omitempty"`
+			} `json:"database_generations"`
+		} `json:"snapshot"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(retry))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&legacy); err != nil {
+		t.Fatalf("legacy strict decode rejected retry: %v\n%s", err, retry)
+	}
+	if len(legacy.Snapshot.Clients) != 2 {
+		t.Fatalf("legacy clients = %+v", legacy.Snapshot.Clients)
+	}
+}
+
 func hubPolicy(t *testing.T, declaration string) upgrade.HubPolicy {
 	t.Helper()
 	policy, err := upgrade.ParseHubPolicy([]byte(declaration))
@@ -159,7 +252,7 @@ func hubPolicy(t *testing.T, declaration string) upgrade.HubPolicy {
 func TestReferenceHubChecksAreOptIn(t *testing.T) {
 	policy := hubPolicy(t, "{}")
 	snapshot := policy.NewSnapshot(202612011300, 1)
-	snapshot.AddClient(1, 1, 500, true, true)
+	snapshot.AddClient(upgrade.NewClientIdentity("ios", "", 1, 1, 500), true, true)
 	if policy.ReadsClients() || policy.ReadsExtensions() || policy.ReadsHubConfig() {
 		t.Fatal("empty declaration requested an inventory")
 	}
@@ -182,9 +275,9 @@ func TestPublishedPolicyAndCandidateAgree(t *testing.T) {
 		t.Fatalf("unexpected preflight or client inventory requirement: %s", declaration)
 	}
 	for _, protocol := range []int{0, proto.Protocol} {
-		payload := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d,"clients":[
-			{"initiating":true},{"active":true,"build":%d,"protocol":%d,"min_hub_protocol":%d}]}}`,
-			declaration, protocol, proto.MinAppBuild, proto.MinClientProtocol, proto.Protocol)
+		clients := fmt.Sprintf(`,"clients":[{"initiating":true},{"active":true,"build":%d,"protocol":%d,"min_hub_protocol":%d}]`,
+			proto.MinAppBuild, proto.MinClientProtocol, proto.Protocol)
+		payload := publishedCandidateRequest(t, protocol, clients)
 		var output bytes.Buffer
 		if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10); err != nil ||
 			strings.Contains(output.String(), "initiating_client") != enabled || strings.Contains(output.String(), "active_clients") {
@@ -210,7 +303,7 @@ func TestCandidateRejectsInconsistentDeclarations(t *testing.T) {
 		{"different build floor", fmt.Sprintf(`{"format":1,"client":{"min_app_build":%d}}`, proto.MinAppBuild+1), proto.Protocol},
 		{"different protocol floor", fmt.Sprintf(`{"format":1,"client":{"min_client_protocol":%d}}`, proto.MinClientProtocol+1), proto.Protocol},
 		{"different reverse check", `{"format":1,"client":{"check_client_hub_floor":true}}`, proto.Protocol},
-		{"different extension check", `{"format":1,"extensions":true}`, proto.Protocol},
+		{"different extension check", fmt.Sprintf(`{"format":1,"extensions":%t}`, !hubPolicy(t, string(declaration)).ReadsExtensions()), proto.Protocol},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			payload := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d}}`, test.policy, test.protocol)
@@ -250,14 +343,35 @@ func TestReferenceInstalledExtensionConflicts(t *testing.T) {
 func TestReferenceClientFloorsInBothDirections(t *testing.T) {
 	policy := hubPolicy(t, `{"format":1,"client":{"min_app_build":10,"min_client_protocol":2}}`)
 	snapshot := policy.NewSnapshot(202612011300, 1)
-	snapshot.AddClient(10, 2, 2, true, true)   // the app needs a newer Hub
-	snapshot.AddClient(9, 2, 1, true, false)   // the Hub needs a newer app build
-	snapshot.AddClient(50, 1, 1, false, false) // an offline app speaks an older protocol
-	snapshot.AddClient(10, 2, 1, true, false)  // matching floors pass
+	snapshot.AddClient(upgrade.NewClientIdentity("ios", "", 10, 2, 2), true, true)       // the app needs a newer Hub
+	snapshot.AddClient(upgrade.NewClientIdentity("ios", "", 9, 2, 1), true, false)       // the Hub needs a newer app build
+	snapshot.AddClient(upgrade.NewClientIdentity("android", "", 50, 1, 1), false, false) // an offline app speaks an older protocol
+	snapshot.AddClient(upgrade.NewClientIdentity("ios", "", 10, 2, 1), true, false)      // matching floors pass
 	assertHubChecks(t, policy, snapshot,
 		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityBlocking, proto.HubUpgradeAffectedInitiatingClient},
 		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityBlocking, proto.HubUpgradeAffectedActiveClients},
 		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityBlocking, proto.HubUpgradeAffectedOfflineClients})
+}
+
+// TestSnapshotEvaluationAppliesPerUnitBuildFloors proves the snapshot evaluation path carries the
+// platform/channel recorded by AddClient instead of an empty identity, including Apple "-app" suffixes.
+func TestSnapshotEvaluationAppliesPerUnitBuildFloors(t *testing.T) {
+	policy := hubPolicy(t, `{"format":1,"client":{"build_floors":{"ios":1000,"android/beta":200001}}}`)
+	snapshot := policy.NewSnapshot(1, 1)
+	snapshot.AddClient(upgrade.NewClientIdentity("ios-app", "", 900, 2, 1), true, false)        // below ios floor; suffix normalized
+	snapshot.AddClient(upgrade.NewClientIdentity("ios", "", 1000, 2, 1), true, false)           // exactly at the ios floor
+	snapshot.AddClient(upgrade.NewClientIdentity("android", "beta", 200000, 2, 1), true, false) // below android/beta floor
+	snapshot.AddClient(upgrade.NewClientIdentity("web", "", 999999999999, 2, 1), true, false)   // web is exempt from build floors
+	var affected []proto.HubUpgradeAffected
+	for _, check := range policy.Evaluate(snapshot) {
+		if upgrade.IsClientIncompatibility(check) {
+			affected = append(affected, check.Affected...)
+		}
+	}
+	// The two rejected clients are active, so checkClients emits one grouped active-clients check.
+	if len(affected) != 1 || affected[0] != proto.HubUpgradeAffectedActiveClients {
+		t.Fatalf("affected = %v, want only active clients group", affected)
+	}
 }
 
 func TestHubUpgradeDecision(t *testing.T) {
@@ -297,28 +411,70 @@ func TestHubUpgradeDecision(t *testing.T) {
 }
 
 func TestCheckClientCompatibility(t *testing.T) {
-	var noFloors upgrade.HubPolicy
-	if noFloors.CheckClient(1, 0, 0, 0) != upgrade.ClientCompatible() || noFloors.CheckClient(1, 0, 0, 2) != upgrade.HubTooOld() {
-		t.Fatal("disabled client floors must not reject a legacy app or hide its Hub requirement")
-	}
-	policy := noFloors.WithClientFloors(10, 2)
+	compatible, old, hub := upgrade.ClientCompatible(), upgrade.ClientTooOld(), upgrade.HubTooOld()
 	for _, test := range []struct {
 		name                    string
-		build, protocol, minHub int
+		minProtocol, minBuild   int
+		protocol, minHub, build int
+		platform                string
 		want                    upgrade.ClientCompatibility
 	}{
-		{"matching floors", 10, 2, 1, upgrade.ClientCompatible()},
-		{"newer client", 11, 3, 1, upgrade.ClientCompatible()},
-		{"missing protocol", 10, 0, 1, upgrade.ClientTooOld()},
-		{"old protocol", 10, 1, 1, upgrade.ClientTooOld()},
-		{"missing build", 0, 2, 1, upgrade.ClientTooOld()},
-		{"old build", 9, 2, 1, upgrade.ClientTooOld()},
-		{"old Hub", 10, 2, 2, upgrade.HubTooOld()},
-		{"both too old", 9, 1, 2, upgrade.ClientTooOld()},
+		{"legacy", 0, 0, 0, 0, 0, "ios", compatible},
+		{"legacy partial", 0, 0, 2, 0, 0, "ios", compatible},
+		{"legacy needs newer Hub", 0, 0, 0, 2, 0, "ios", hub},
+		{"first protocol", 1, 0, 1, 1, 0, "ios", compatible},
+		{"missing Hub requirement", 2, 0, 2, 0, 0, "ios", old},
+		{"invalid Hub requirement", 2, 0, 2, -1, 0, "ios", old},
+		{"missing protocol", 0, 10, 0, 1, 10, "ios", old},
+		{"invalid protocol", 0, 10, -1, 2, 10, "ios", old},
+		{"old protocol", 2, 10, 1, 1, 10, "ios", old},
+		{"matching floors", 2, 10, 2, 1, 10, "ios", compatible},
+		{"newer client", 2, 10, 3, 1, 11, "ios", compatible},
+		{"missing build", 2, 10, 2, 1, 0, "ios", old},
+		{"old build", 0, 10, 2, 1, 9, "ios", old},
+		{"old Hub", 2, 10, 2, 2, 10, "ios", hub},
+		{"build precedes Hub", 2, 10, 2, 2, 9, "ios", old},
+		{"CLI", 2, 0, 2, 1, 0, "cli", compatible},
+		{"future floor", 3, 0, 2, 2, 0, "ios", old},
+		{"web without build", 0, 10, 2, 1, 0, "web", compatible},
+		{"web partial", 0, 10, 2, 0, 0, "web", old},
+		{"web missing protocol", 0, 10, 0, 1, 0, "web", old},
+		{"web old protocol", 2, 10, 1, 1, 0, "web", old},
+		{"web old Hub", 2, 10, 2, 2, 0, "web", hub},
 	} {
-		if got := policy.CheckClient(1, test.build, test.protocol, test.minHub); got != test.want {
+		policy := upgrade.HubPolicy{}.WithClientFloors(test.minBuild, test.minProtocol)
+		if got := policy.CheckClientIdentity(1, upgrade.NewClientIdentity(test.platform, "", int64(test.build), test.protocol, test.minHub)); got != test.want {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
 		}
+	}
+}
+
+// TestMinAppBuildSingleIntegerGuard prevents the latent P0 lockout behind the
+// single MinAppBuild integer. The native platforms number builds on
+// incompatible scales: iOS uses a 12-digit UTC timestamp, HarmonyOS a 7-digit
+// value and Android a 6-digit version code. A positive single floor would
+// reject every platform whose numbers sit on a smaller scale, and the CLI and
+// Web report no comparable native build. Keep the floor at zero until
+// per-platform build floors replace the single integer; update this guard in
+// that change.
+func TestMinAppBuildSingleIntegerGuard(t *testing.T) {
+	if proto.MinAppBuild != 0 {
+		t.Fatalf("proto.MinAppBuild = %d; the single cross-platform build floor must stay 0 until per-platform build floors exist", proto.MinAppBuild)
+	}
+}
+
+// TestCheckClientBuildFloorExemptsWebAndCLI verifies the server-side half of
+// the CLI unblock: with a positive build floor, a CLI/Web client that declares
+// the required protocols is still compatible while native clients are gated.
+func TestCheckClientBuildFloorExemptsWebAndCLI(t *testing.T) {
+	policy := upgrade.HubPolicy{}.WithClientFloors(10, 2)
+	for _, platform := range []string{"cli", "CLI", "web", "Web"} {
+		if got := policy.CheckClientIdentity(proto.Protocol, upgrade.NewClientIdentity(platform, "", int64(0), 2, 1)); got != upgrade.ClientCompatible() {
+			t.Errorf("%s without a native build: got %v, want compatible", platform, got)
+		}
+	}
+	if got := policy.CheckClientIdentity(proto.Protocol, upgrade.NewClientIdentity("ios", "", int64(9), 2, 1)); got != upgrade.ClientTooOld() {
+		t.Fatalf("native build below floor: got %v, want app_too_old", got)
 	}
 }
 
@@ -370,7 +526,7 @@ func assertHubChecks(t *testing.T, policy upgrade.HubPolicy, snapshot upgrade.Hu
 }
 
 func TestCandidatePreflightProtocolIsReadOnlyAndBounded(t *testing.T) {
-	payload := publishedCandidateRequest(t, "")
+	payload := publishedCandidateRequest(t, proto.Protocol, "")
 	var output bytes.Buffer
 	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10); err != nil ||
 		!strings.Contains(output.String(), `"checks":[]`) {
@@ -418,8 +574,7 @@ printf '%s' '{"format":1,"checks":[]}'`, true, false},
 }
 
 func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
-	const payload = `{"format":1,"policy":{"format":1,"client":{}},"snapshot":{"build":10,"protocol":0,
-		"database_generations":{"hub":1,"manager":2}}}`
+	payload := publishedCandidateRequest(t, proto.Protocol, `,"database_generations":{"hub":2,"manager":2}`)
 	var out bytes.Buffer
 	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &out, 10); err != nil {
 		t.Fatal(err)
@@ -464,7 +619,7 @@ func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
 }
 
 func TestCandidatePreflightBlocksContractMigrationDDL(t *testing.T) {
-	payload := publishedCandidateRequest(t, `,"database_generations":{"hub":1,"manager":1}`)
+	payload := publishedCandidateRequest(t, proto.Protocol, `,"database_generations":{"hub":1,"manager":1}`)
 	contractCheck := func(track db.MigrationTrack) ([]db.MigrationContractViolation, error) {
 		if track == db.ManagerMigrationTrack() {
 			return []db.MigrationContractViolation{{
@@ -478,7 +633,7 @@ func TestCandidatePreflightBlocksContractMigrationDDL(t *testing.T) {
 	}
 	var out bytes.Buffer
 	if err := upgrade.ServeHubPreflightWithChecks(
-		t.Context(), strings.NewReader(payload), &out, 10, upgrade.Registry{}, db.CurrentCompatibility, contractCheck,
+		t.Context(), strings.NewReader(payload), &out, 10, upgrade.HubMigrationRegistry(), db.CurrentCompatibility, contractCheck,
 	); err != nil {
 		t.Fatal(err)
 	}

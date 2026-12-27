@@ -13,7 +13,7 @@ export const WEB_PUBLISH_TOOL_NAME = 'web_publish';
 
 export type WebPublishEffectiveStatus = 'active' | 'expired' | 'revoked';
 export type WebPublishNetworkLevel = 'offline' | 'standard' | 'open' | 'unknown';
-export type WebPublishLifetime = '1d' | '7d' | '30d' | 'long_term';
+export type WebPublishLifetime = 'keep' | '1d' | '7d' | '30d' | 'long_term';
 export type WebPublishSourceKind = 'owner_upload' | 'assistant_tool' | 'agent_session' | 'unknown';
 export type WebPublishDraftStatus = 'pending' | 'published' | 'declined' | 'withdrawn' | 'expired' | 'unknown';
 
@@ -55,6 +55,7 @@ export interface WebPublishArtifact {
   readonly status: 'active' | 'revoked' | 'unknown';
   readonly expired: boolean;
   readonly effectiveStatus: WebPublishEffectiveStatus;
+  readonly currentVersion: number;
   readonly revokedByKind: 'owner' | 'admin' | '';
   readonly revision: number;
   readonly url: string;
@@ -88,6 +89,9 @@ export interface WebPublishDraft {
   readonly warnings: readonly WebPublishWarning[];
   readonly targetArtifactId: string;
   readonly targetArtifactTitle: string;
+  readonly suggestedExpiryDays: number;
+  readonly currentExpiresAt: string;
+  readonly currentExpiryLongTerm: boolean;
   readonly previewUrl: string;
   readonly origin: WebPublishOrigin;
 }
@@ -201,6 +205,7 @@ export function parseWebPublishArtifact(raw: Object | undefined | null): WebPubl
     status,
     expired,
     effectiveStatus,
+    currentVersion: readNumber(rec, 'current_version'),
     revokedByKind: revokedRaw === 'owner' || revokedRaw === 'admin' ? revokedRaw : '',
     revision: readNumber(rec, 'revision', 1),
     url: readText(rec, 'url'),
@@ -266,6 +271,9 @@ export function parseWebPublishDraft(raw: Object | undefined | null, previewUrl:
     warnings,
     targetArtifactId: readText(rec, 'target_artifact_id'),
     targetArtifactTitle: readText(rec, 'target_artifact_title'),
+    suggestedExpiryDays: readNumber(rec, 'suggested_expiry_days', -1),
+    currentExpiresAt: readMeaningfulIso(rec, 'current_expires_at', true),
+    currentExpiryLongTerm: readBool(rec, 'current_expiry_long_term'),
     previewUrl: previewUrl || readText(rec, 'preview_url'),
     origin: parseWebPublishOrigin(rec)
   };
@@ -273,7 +281,7 @@ export function parseWebPublishDraft(raw: Object | undefined | null, previewUrl:
 
 export function parseWebPublishVersion(raw: Object | undefined | null): WebPublishVersion {
   const rec = asRecord(raw);
-  const k = readText(rec, 'by_kind', readText(rec, 'kind', 'owner')).toLowerCase();
+  const k = readText(rec, 'by_kind', readText(rec, 'kind', 'unknown')).toLowerCase();
   const kind: WebPublishVersion['kind'] =
     ['owner', 'restore', 'assistant_confirmed', 'assistant_auto', 'agent_confirmed', 'agent_auto'].includes(k)
       ? (k as WebPublishVersion['kind'])
@@ -296,28 +304,123 @@ interface ParsedOriginParts {
   readonly path: string;
 }
 
+function stripTrailingDots(host: string): string {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === '.') end--;
+  return host.slice(0, end);
+}
+
+function isIpv4Loopback(name: string): boolean {
+  const parts = name.split('.');
+  if (parts.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    if (!/^\d{1,3}$/.test(parts[i])) return false;
+    const n = Number(parts[i]);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+  }
+  return Number(parts[0]) === 127;
+}
+
+function isIpv6Loopback(inner: string): boolean {
+  if (inner === '::1') return true;
+  if (/^0{1,4}(?::0{1,4}){6}:0{0,3}1$/.test(inner)) return true;
+  if (inner.startsWith('::ffff:')) return isIpv4Loopback(inner.slice(7));
+  if (/^0{1,4}(?::0{1,4}){4}:ffff:/.test(inner)) {
+    const tail = inner.slice(inner.lastIndexOf(':') + 1);
+    return isIpv4Loopback(tail);
+  }
+  return false;
+}
+
+function isLoopbackHost(host: string): boolean {
+  if (host.startsWith('[') && host.endsWith(']')) {
+    return isIpv6Loopback(host.slice(1, -1));
+  }
+  const name = stripTrailingDots(host);
+  if (!name) return false;
+  return name === 'localhost' || name.endsWith('.localhost') || isIpv4Loopback(name);
+}
+
+function parseAppHost(rawUrl: string): string | undefined {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\s\\<>]/.test(trimmed)) return undefined;
+  const match = /^https?:\/\/(?:[^/?#@]*@)?(\[[0-9a-fA-F:.]+\]|[^/?#:@]+)(?::\d+)?(?:[/?#]|$)/i.exec(trimmed);
+  if (!match) return undefined;
+  const host = match[1].toLowerCase();
+  if (!host || host.includes('%')) return undefined;
+  return stripTrailingDots(host);
+}
+
 function parseOriginParts(rawUrl: string): ParsedOriginParts | undefined {
   const trimmed = (rawUrl || '').trim();
-  if (!trimmed || /[\s\\<>]/.test(trimmed)) return undefined;
-  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(\[[0-9a-fA-F:]+\]|[^/?#:]+)(?::(\d+))?([^?#]*)?(?:\?[^#]*)?(?:#.*)?$/.exec(trimmed);
+  if (!trimmed || /[\u0000-\u001f\u007f\s\\<>?#]/.test(trimmed)) return undefined;
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(\[[0-9a-fA-F:.]+\]|[^/?#:@]+)(?::(\d+))?([^?#]*)?$/.exec(trimmed);
   if (!match) return undefined;
   const scheme = match[1].toLowerCase();
   if (scheme !== 'https' && scheme !== 'http') return undefined;
   const host = match[2].toLowerCase();
+  if (!host || host.includes('%')) return undefined;
   const defaultPort = scheme === 'https' ? 443 : 80;
   const port = match[3] ? Number(match[3]) : defaultPort;
-  if (!Number.isFinite(port) || port <= 0) return undefined;
-  const path = match[4] || '/';
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+  if (scheme === 'http' && !isLoopbackHost(host)) return undefined;
+  const path = match[4] || '';
   return { scheme, host, port, path };
 }
 
 export function webPublishLifetimeDays(lifetime: WebPublishLifetime): number {
   switch (lifetime) {
+    case 'keep': return -1;
     case '1d': return 1;
     case '7d': return 7;
     case '30d': return 30;
     case 'long_term': return 0;
   }
+}
+
+export function initialWebPublishLifetime(draft: WebPublishDraft): WebPublishLifetime {
+  switch (draft.suggestedExpiryDays) {
+    case 0: return 'long_term';
+    case 1: return '1d';
+    case 7: return '7d';
+    case 30: return '30d';
+    default: return draft.targetArtifactId ? 'keep' : '7d';
+  }
+}
+
+export function canUpdateWebPage(artifact: WebPublishArtifact, now: number = Date.now()): boolean {
+  return !!artifact.id && artifact.status === 'active' && artifact.effectiveStatus === 'active' &&
+    (!artifact.expiresAt || Date.parse(artifact.expiresAt) > now);
+}
+
+export interface WebPublishUpload {
+  readonly title: string;
+  readonly summary: string;
+  readonly targetId: string;
+  readonly draftId: string;
+}
+
+// The upload endpoint accepts the same metadata in the query for files and the body for pasted HTML.
+// An explicitly cleared summary is distinct from inheriting the existing page's summary.
+function webPublishUploadFields(upload: WebPublishUpload): Record<string, string> {
+  const fields: Record<string, string> = {};
+  if (upload.targetId) fields['target_artifact_id'] = upload.targetId;
+  if (upload.draftId) fields['draft_id'] = upload.draftId;
+  if (upload.title.trim()) fields['title'] = upload.title.trim();
+  if (upload.targetId || upload.summary.trim()) fields['summary'] = upload.summary.trim();
+  return fields;
+}
+
+export function webPublishUploadPath(upload: WebPublishUpload): string {
+  const fields = webPublishUploadFields(upload);
+  const query = Object.keys(fields).map((key: string): string => key + '=' + encodeURIComponent(fields[key]));
+  return '/api/v1/artifact-drafts' + (query.length ? '?' + query.join('&') : '');
+}
+
+export function webPublishHtmlBody(upload: WebPublishUpload, html: string): Record<string, string> {
+  const fields = webPublishUploadFields(upload);
+  fields['html'] = html;
+  return fields;
 }
 
 function validateOriginUrl(
@@ -328,16 +431,19 @@ function validateOriginUrl(
 ): string | undefined {
   if (!config.enabled) return undefined;
   const origin = parseOriginParts(config.publicOrigin);
+  if (!origin || (origin.path !== '' && origin.path !== '/')) return undefined;
   const target = parseOriginParts(rawUrl);
-  if (!origin || !target) return undefined;
+  if (!target) return undefined;
   if (origin.scheme !== target.scheme || origin.host !== target.host || origin.port !== target.port) {
     return undefined;
   }
-  const appOrigin = parseOriginParts(appUrl);
-  if (appOrigin && appOrigin.scheme === target.scheme && appOrigin.host === target.host && appOrigin.port === target.port) {
-    return undefined;
+  if ((appUrl || '').trim()) {
+    const appHost = parseAppHost(appUrl);
+    if (!appHost || stripTrailingDots(target.host) === appHost) {
+      return undefined;
+    }
   }
-  const segments = target.path.split('/');
+  const segments = (target.path || '/').split('/');
   if (segments.length !== 4 || segments[0] !== '' || segments[1] !== prefix || !segments[2] || segments[3] !== '') {
     return undefined;
   }
@@ -372,6 +478,8 @@ export function mapWebPublishConflict(rawError: Object | undefined | null): stri
   const status = readNumber(rec, 'status');
   if (status === 403 && readText(rec, 'code') === 'owner_enrollment_required') return 'web_publish_owner_enrollment';
   const code = readText(rec, 'code', readText(rec, 'message')).toLowerCase();
+  if (status === 409 && code === 'not_active') return 'web_publish_not_active';
+  if (status === 413 || code === 'request_too_large') return 'web_publish_too_large';
   if (code === 'draft_changed') return 'web_publish_draft_changed';
   if (code === 'revision_conflict' || (status === 409 && code.includes('revision'))) return 'web_publish_revision_conflict';
   if (code === 'link_key_unavailable') return 'web_publish_link_key_unavailable';

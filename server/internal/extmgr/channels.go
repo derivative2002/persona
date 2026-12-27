@@ -240,7 +240,7 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 		out.State, out.Error = channel.StateError, v.Error
 	case !v.Enabled:
 		out.State = channel.StateDisabled
-	case !v.HasSecret:
+	case !v.Configured:
 		out.State, out.Error = channel.StateNotConnected, i18n.T(l, "hub-channels.no_credentials")
 	case v.Owner == nil:
 		out.State, out.Error = channel.StateNotConnected, i18n.T(l, "hub-channels.not_paired")
@@ -260,7 +260,7 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	}
 	f := v.Features
 	out.Features = []channel.Feature{
-		{ID: "main", On: f.Main}, {ID: "cards", On: f.Cards}, {ID: "all_cards", On: f.AllCards},
+		{ID: "main", On: f.Main}, {ID: "cards", On: f.Cards}, {ID: "persona_cards", On: f.PersonaCards}, {ID: "all_cards", On: f.AllCards},
 		{ID: "pushes", On: f.Pushes}, {ID: "sync", On: f.Sync}, {ID: "agents", On: f.Agents},
 		{ID: "reports", On: f.Reports}, {ID: "board", On: f.Board}, {ID: "only_conclusions", On: f.OnlyConclusions},
 		{ID: "report_steps", On: f.ReportSteps}, {ID: "answer_new_card", On: f.AnswerNewCard},
@@ -313,7 +313,8 @@ func (h *Manager) extensionChannelView(ctx context.Context, pc extensionChannel)
 	it, p := pc.item, pc.extension
 	caps := it.Capabilities.Normalized()
 	out := channel.View{ID: it.ID, Name: it.Name, Kind: it.Kind, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
-		Description: firstNonEmpty(it.Description, p.Manifest.Description), Capabilities: caps, Bind: channel.BindNone}
+		Description: firstNonEmpty(it.Description, p.Manifest.Description), OwnerReply: it.OwnerReply,
+		DefaultPurpose: it.DefaultPurpose, SendTools: slices.Clone(it.SendTools), Capabilities: caps, Bind: channel.BindNone}
 	on := p.Record.Enabled && p.Problem == ""
 	var st connector.Status
 	if it.Connector != "" {
@@ -509,7 +510,7 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 		patch := make(map[string]bool, len(features)+1)
 		for id, on := range features {
 			switch id {
-			case "main", "cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
+			case "main", "cards", "persona_cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
 				"only_conclusions", "report_steps", "answer_new_card", "topic_cot", "dm_cot", "cot_answer",
 				"read_group", "read_group_direct", "agent_done", "meetings":
 				patch[id] = on
@@ -517,8 +518,8 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 				return errors.New(i18n.T(h.botLang(ctx), "hub-channels.no_feature", i18n.Args{"feature": id}))
 			}
 		}
-		// Enabling all cards also enables cards; disabling it leaves cards unchanged.
-		if patch["all_cards"] {
+		// Enabling persona_cards or all_cards also enables cards; disabling either leaves cards unchanged.
+		if patch["all_cards"] || patch["persona_cards"] {
 			patch["cards"] = true
 		}
 		raw, err := json.Marshal(patch)
@@ -649,7 +650,7 @@ func (h *Manager) bindFeishuStep(ctx context.Context, step string, values map[st
 		step = ""
 	}
 	v := h.botView(ctx)
-	if !v.HasSecret {
+	if !v.Configured {
 		// No app yet: create one in a single authorization (bots_register.go); typing the credentials is the way
 		// when the accounts site cannot be reached, and on the Lark bot's settings page.
 		// A private deployment has no accounts site of ours to ask.

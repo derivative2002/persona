@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -22,7 +23,7 @@ func TestHealthTellReceiptBeforeModelWork(t *testing.T) {
 	if time.Since(start) >= time.Second || r.Status != "received" {
 		t.Fatalf("slow or incorrect receipt: %+v", r)
 	}
-	if got := st.row(t, r.ID); got.Text != "private note\n\tkept" || got.Source != "shortcut" {
+	if got := st.Row(t, r.ID); got.Text != "private note\n\tkept" || got.Source != "shortcut" {
 		t.Fatalf("stored: %+v", got)
 	}
 	f.mu.Lock()
@@ -57,11 +58,14 @@ func TestHealthTellRoles(t *testing.T) {
 		})
 	}
 	s, _, st := healthTellService(t)
-	st.fail = true
+	st.FailWrites = true
 	if w := intakeHTTP(s, "POST", "/api/v1/assistant/health/tell", `{"client_id":"fail-client","text":"note"}`, "answer"); w.Code != 500 {
 		t.Fatalf("write failure: %d", w.Code)
 	}
 	s2 := newServiceOn(t, healthHub(), &memStore{})
+	ext2 := newClaimedHealthExt(s2)
+	ext2.TellMux = http.NewServeMux()
+	s2.healthTell().RoutesOn(platformtest.RoutesMux(ext2.TellMux))
 	if w := intakeHTTP(s2, "POST", "/api/v1/assistant/health/tell", `{"client_id":"no-store","text":"note"}`, "answer"); w.Code != 503 {
 		t.Fatalf("no store: %d", w.Code)
 	}
@@ -70,7 +74,7 @@ func TestHealthTellRetryReceipt(t *testing.T) {
 	s, _, st := healthTellService(t)
 	a := tellHealth(t, s, "retry-client", "first")
 	b := tellHealth(t, s, "retry-client", "different")
-	if a.ID != b.ID || a.Duplicate || !b.Duplicate || len(st.rows) != 1 || st.row(t, a.ID).Text != "first" {
+	if a.ID != b.ID || a.Duplicate || !b.Duplicate || len(st.Rows) != 1 || st.Row(t, a.ID).Text != "first" {
 		t.Fatalf("receipts: %+v %+v", a, b)
 	}
 }

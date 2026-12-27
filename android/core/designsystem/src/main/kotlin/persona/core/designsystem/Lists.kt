@@ -49,6 +49,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import persona.core.designsystem.icons.PhIcon
@@ -92,11 +94,19 @@ fun JSectionHeader(
     open: Boolean? = null,
     /** The [count] in a capsule of this state's tone (the To-dos list's sections, #3712, as iOS `CountBadge`); none: quiet digits. */
     countTone: Status? = null,
+    /** Semantic tone for the heading title and (when [countTone] is null) its count capsule, e.g. [Tone.Danger] for Overdue (#23786). */
+    tone: Tone? = null,
     /** [trailing] is the fold's own action word ("Expand" / "Collapse"): while the header folds ([onClick] and [open]),
      *  TalkBack hears it from the state and click label, so the visible word is not read a second time (#4120). */
     trailingIsFoldAction: Boolean = false,
     /** Actions to move into an overflow menu only when the full title, count and ordinary actions do not fit. */
     overflowActions: List<JAction> = emptyList(),
+    /**
+     * Let the title and the ordinary [action] share a line when they fit and flow onto separate lines on a narrow screen
+     * or with a long title (#36013), instead of the single measured row. Only the ordinary-action path uses it; the
+     * overflow path keeps its measured layout. Defaults off so every existing header keeps its render tree.
+     */
+    wrapAction: Boolean = false,
     // Last, so a caller can pass it as a trailing lambda: `JSectionHeader(title) { … }`.
     action: (@Composable RowScope.() -> Unit)? = null,
 ) {
@@ -112,6 +122,14 @@ fun JSectionHeader(
             start = if (style == AppStyle.Brief) 0.dp else 4.dp.dense, end = if (style == AppStyle.Brief) 0.dp else 4.dp.dense)
         .heightIn(min = if (leading != null) 48.dp else 0.dp)
         .semantics { heading(); fold?.let { stateDescription = it.state } }
+    val headerTone = tone?.let { palette.tone(it) }
+    val capsuleTone = countTone?.let { palette.status(it) } ?: headerTone
+    val titleColor = when {
+        muted -> palette.ink3
+        headerTone != null -> headerTone.text
+        sub || style == AppStyle.Glass -> palette.ink2
+        else -> palette.ink
+    }
     @Composable
     fun leadingContent() {
         leading?.let { it(); Spacer(Modifier.width(Tokens.Space.xs)) }
@@ -119,8 +137,9 @@ fun JSectionHeader(
             JIcon(PhIcons.CaretRight, null, size = Tokens.Space.m, tint = palette.ink3, modifier = Modifier.rotate(if (open) 90f else 0f))
             Spacer(Modifier.width(Tokens.Space.xs))
         }
-        if (status != null && style == AppStyle.Board) {
-            Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(palette.status(status).dot))
+        val markerDot = status?.let { palette.status(it).dot } ?: headerTone?.dot
+        if (markerDot != null && style == AppStyle.Board) {
+            Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(markerDot))
             Spacer(Modifier.width(8.dp.dense))
         }
     }
@@ -129,30 +148,81 @@ fun JSectionHeader(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 title, style = titleStyle,
-                color = if (muted) palette.ink3 else if (sub || style == AppStyle.Glass) palette.ink2 else palette.ink,
+                color = titleColor,
                 maxLines = if (wrap) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
             count?.let {
                 Spacer(Modifier.width(Tokens.Space.sm))
-                if (countTone == null) Text("$it", style = PersonaTheme.type.micro, color = palette.ink3)
+                if (capsuleTone == null) Text("$it", style = PersonaTheme.type.micro, color = palette.ink3)
                 else {
-                    val tone = palette.status(countTone)
-                    Text("$it", style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold), color = tone.text, maxLines = 1,
-                        modifier = Modifier.clip(CircleShape).background(tone.tint)
+                    Text("$it", style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold), color = capsuleTone.text, maxLines = 1,
+                        modifier = Modifier.clip(CircleShape).background(capsuleTone.tint)
                             .padding(horizontal = SectionHeaderTokens.countPadding, vertical = SectionHeaderTokens.countPaddingVertical))
                 }
             }
         }
     }
     @Composable
-    fun ordinaryActions() {
-        if (trailing != null || action != null) Spacer(Modifier.width(Tokens.Space.s))
+    fun ordinaryActions(leadingSpacer: Boolean = true) {
+        // The row layout keeps a fixed gap here; a flow layout already arranges spaced gaps between its children.
+        if (leadingSpacer && (trailing != null || action != null)) Spacer(Modifier.width(Tokens.Space.s))
         trailing?.let {
             Text(it, style = PersonaTheme.type.caption, color = palette.ink3, maxLines = 1,
                 modifier = if (trailingIsFoldAction && fold != null) Modifier.clearAndSetSemantics {} else Modifier)
         }
         if (action != null) Row { action.invoke(this) }
+    }
+    if (wrapAction && overflowActions.isEmpty()) {
+        // The title group is one atomic child, so a leading marker or count can never be split from the title by wrapping.
+        // When the title and action fit, the action hugs the row's right edge like the ordinary header; otherwise the action
+        // folds onto a second line. Measuring loose keeps the weighted title text safe while its max width stays bounded.
+        Layout(
+            modifier = headerModifier(),
+            content = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    leadingContent()
+                    titleGroup(false)
+                }
+                if (trailing != null || action != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ordinaryActions(leadingSpacer = false)
+                    }
+                }
+            },
+        ) { measurables, constraints ->
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val titlePlaceable = measurables[0].measure(loose)
+            val actionPlaceable = measurables.getOrNull(1)?.measure(loose)
+            val gapPx = Tokens.Space.s.roundToPx()
+            val rowGapPx = Tokens.Space.xs.roundToPx()
+            if (actionPlaceable == null) {
+                val width = constraints.constrainWidth(titlePlaceable.width)
+                val height = constraints.constrainHeight(titlePlaceable.height)
+                layout(width, height) {
+                    titlePlaceable.placeRelative(0, (height - titlePlaceable.height) / 2)
+                }
+            } else {
+                val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth
+                else titlePlaceable.width + gapPx + actionPlaceable.width
+                if (titlePlaceable.width + gapPx + actionPlaceable.width <= maxWidth) {
+                    val width = constraints.constrainWidth(maxWidth)
+                    val height = constraints.constrainHeight(maxOf(titlePlaceable.height, actionPlaceable.height))
+                    layout(width, height) {
+                        titlePlaceable.placeRelative(0, (height - titlePlaceable.height) / 2)
+                        actionPlaceable.placeRelative(width - actionPlaceable.width, (height - actionPlaceable.height) / 2)
+                    }
+                } else {
+                    val width = constraints.constrainWidth(maxOf(titlePlaceable.width, actionPlaceable.width))
+                    val height = constraints.constrainHeight(titlePlaceable.height + rowGapPx + actionPlaceable.height)
+                    layout(width, height) {
+                        titlePlaceable.placeRelative(0, 0)
+                        actionPlaceable.placeRelative(0, titlePlaceable.height + rowGapPx)
+                    }
+                }
+            }
+        }
+        return
     }
     if (overflowActions.isEmpty()) {
         Row(
@@ -185,7 +255,7 @@ fun JSectionHeader(
         fun Dp.toPxInt() = with(density) { this@toPxInt.toPx() }.roundToInt()
         val fullTitleWidth = textWidth(title, titleStyle) + (count?.let {
             Tokens.Space.sm.toPxInt() + textWidth("$it", countStyle) +
-                if (countTone != null) SectionHeaderTokens.countPadding.toPxInt() * 2 else 0
+                if (capsuleTone != null) SectionHeaderTokens.countPadding.toPxInt() * 2 else 0
         } ?: 0)
         val ordinaryWidth = (if (trailing != null || action != null) Tokens.Space.s.toPxInt() else 0) +
             (trailing?.let { textWidth(it, trailingStyle) } ?: 0) +
@@ -721,7 +791,7 @@ fun JAvatar(
         ) {
             if (image != null) Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             else if (icon != null) JIcon(icon, null, size = size * 0.5f, tint = palette.ink2)
-            else Text(text.trim().take(1), style = PersonaTheme.type.label.copy(fontSize = androidx.compose.ui.unit.TextUnit(size.value * 0.4f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.ink2)
+            else Text(firstCharacter(text), style = PersonaTheme.type.label.copy(fontSize = androidx.compose.ui.unit.TextUnit(size.value * 0.4f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.ink2)
         }
         badge?.let {
             val color = badgeColor ?: if (style == AppStyle.Brief) palette.ink else palette.accent
@@ -771,7 +841,8 @@ fun JCodeBlock(code: String, modifier: Modifier = Modifier, maxLines: Int = Int.
     JCodeBlock(androidx.compose.ui.text.AnnotatedString(code), modifier, maxLines, small)
 
 /** Rich code text (links, search highlights); [onTextLayout] lets readers locate matches. [header]: a title bar drawn
- *  inside the block, above the code (a reply's code block: its language and Copy, #2984). */
+ *  inside the block, above the code (a reply's code block: its language and Copy, #2984). [onTap]: a tap on the code
+ *  that no link, scroll, selection or long press took (a reply's block copies itself, #34241, [onUntakenTap]). */
 @Composable
 fun JCodeBlock(
     code: androidx.compose.ui.text.AnnotatedString,
@@ -781,6 +852,7 @@ fun JCodeBlock(
     scrollHorizontally: Boolean = false,
     onTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
+    onTap: (() -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
     val shape = RoundedCornerShape(when (PersonaTheme.style) {
@@ -792,12 +864,14 @@ fun JCodeBlock(
         .then(if (palette.codeBorder.alpha > 0f) Modifier.border(RichTextTokens.codeBorder, palette.codeBorder, shape) else Modifier)
     val inset = 14.dp.dense
     val scroll = if (scrollHorizontally) Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier
+    val latestTap by rememberUpdatedState(onTap)
+    val tap = if (onTap != null) Modifier.onUntakenTap { latestTap?.invoke() } else Modifier
     val text: @Composable (Modifier) -> Unit = { m ->
         SelectableOnItsOwn {
             Text(
                 code, style = if (small) PersonaTheme.type.codeSmall else PersonaTheme.type.code, color = palette.ink,
                 maxLines = maxLines, softWrap = !scrollHorizontally, overflow = TextOverflow.Ellipsis,
-                onTextLayout = onTextLayout, modifier = m.then(scroll).padding(inset),
+                onTextLayout = onTextLayout, modifier = m.then(tap).then(scroll).padding(inset),
             )
         }
     }

@@ -11,7 +11,9 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 const calls = vi.hoisted(() => [] as { path: string; body: Record<string, unknown> }[]);
-vi.mock("../../lib/ops", () => ({
+// the rest of lib/ops stays real: pages that loadPages() loads read its constants as they load
+vi.mock("../../lib/ops", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/ops")>(),
   apiOp: vi.fn(async (path: string, init: { json: Record<string, unknown> }) => {
     calls.push({ path, body: init.json });
     return {};
@@ -167,6 +169,7 @@ describe("a card answering from the keyboard", () => {
 
   it("Enter allows a permission: the main action, never a deny", async () => {
     act(() => root.render(<InteractionCard ix={permission} />));
+    expect(Array.from(cardRoot().classList)).toEqual(expect.arrayContaining(["dark:border", "dark:border-line"]));
     act(() => cardRoot().focus());
     await press("Enter");
     await flush();
@@ -190,6 +193,26 @@ describe("a card answering from the keyboard", () => {
     expect(picked.getAttribute("aria-pressed")).toBe("true");
     await flush();
     expect(calls).toEqual([{ path: "/interactions/q_1/resolve", body: { answers: { "哪个框架？": "Swift Testing" } } }]);
+  });
+
+  it.each(["preview", "link"])("does not answer a waiting question with a digit from the composer %s", async (from) => {
+    // Exercise the window listener on its own, even if it runs before the chat can move focus.
+    act(() => root.render(<>
+      <InteractionCard ix={question} />
+      <div data-composer-input="" role="region" tabIndex={0}><a href="#map">Map</a></div>
+    </>));
+    const preview = host.querySelector<HTMLElement>("[data-composer-input]")!;
+    const target = from === "link" ? preview.querySelector("a")! : preview;
+    const key = new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true });
+    act(() => {
+      target.focus();
+      target.dispatchEvent(key);
+    });
+    await flush();
+    expect(calls).toEqual([]);
+    expect(key.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(target);
+    expect(host.querySelector('button[aria-pressed="true"]')).toBeNull();
   });
 
   it("Enter approves a plan with edits", async () => {

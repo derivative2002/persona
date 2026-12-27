@@ -2,14 +2,19 @@ import argparse
 import concurrent.futures
 import gzip
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-import android_apk_atomic as atomic
-import publish_android_apk as publisher
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
+
+import android_apk_atomic as atomic  # noqa: E402
+import publish_android_apk as publisher  # noqa: E402
 
 CERT = "a" * 64
 BADGING = "package: name='test.persona' versionCode='42' versionName='1.2'\nsdkVersion:'26'\n"
@@ -147,6 +152,27 @@ class AtomicPublicationTests(unittest.TestCase):
             with self.subTest(malformed=malformed), self.assertRaises(ValueError):
                 atomic.validate_release(malformed)
 
+    def test_republish_treats_corrupt_deflate_gzip_stream_as_corrupt_not_zlib_crash(self):
+        stage, published = self.stage(42)
+        atomic.publish(self.directory, stage)
+        gz_path = self.directory / (published["sha256"] + ".apk.gz")
+        # Valid 10-byte gzip header followed by invalid deflate block triggers zlib.error in gzip.open().read().
+        gz_path.write_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff\xff\xff\xff\xff\xff\xff")
+        self.assertFalse(atomic.gzip_matches_apk(gz_path, published["sha256"]))
+        retry_stage, _ = self.stage(42)
+        with self.assertRaisesRegex(ValueError, "corrupt"):
+            atomic.publish(self.directory, retry_stage)
+
+    def test_staged_symlink_apk_is_rejected(self):
+        stage, release = self.stage(42, b"apk-42")
+        outside = stage.parent / "outside.apk"
+        outside.write_bytes(b"apk-42")
+        staged_apk = stage / (release["sha256"] + ".apk")
+        staged_apk.unlink()
+        staged_apk.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "staged APK"):
+            atomic.publish(self.directory, stage)
+
 
 class ApkValidationTests(unittest.TestCase):
     def setUp(self):
@@ -257,6 +283,35 @@ class ApkValidationTests(unittest.TestCase):
             self.args.hub_ssh = bad_target
             with self.subTest(hub_ssh=bad_target), self.assertRaises(ValueError):
                 publisher.destination(self.args)
+
+    def test_tool_selects_newest_stable_build_tools_numerically(self):
+        def make_sdk(root, versions, non_exec=()):
+            for version in versions:
+                tool_path = root / "build-tools" / version / "apksigner"
+                tool_path.parent.mkdir(parents=True, exist_ok=True)
+                fake_exe.write(tool_path, "#!/bin/sh\n", mode=0o644 if version in non_exec else 0o755)
+            return root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = make_sdk(
+                Path(tmp),
+                ("9.0.0", "35.0.2", "35.0.10", "36.0.0-rc2", "36.0.0-rc10", "36.0.0", "VanillaIceCream"),
+            )
+            with mock.patch.object(publisher.shutil, "which", return_value=None), \
+                    mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False):
+                self.assertEqual(Path(publisher.tool("apksigner")).parent.name, "36.0.0")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = make_sdk(Path(tmp), ("36.0.0-rc2", "36.0.0-rc10", "36.0.0"), non_exec=("36.0.0",))
+            with mock.patch.object(publisher.shutil, "which", return_value=None), \
+                    mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False):
+                self.assertEqual(Path(publisher.tool("apksigner")).parent.name, "36.0.0-rc10")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = make_sdk(Path(tmp), ("35.0.2", "35.0.10"))
+            with mock.patch.object(publisher.shutil, "which", return_value=None), \
+                    mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False):
+                self.assertEqual(Path(publisher.tool("apksigner")).parent.name, "35.0.10")
 
 
 if __name__ == "__main__":

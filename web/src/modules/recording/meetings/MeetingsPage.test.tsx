@@ -8,27 +8,22 @@ import type { DesktopBridge, DesktopMeetingTranscriptionEvent } from "../../../l
 
 const apiMock = vi.hoisted(() => ({
   ready: false as boolean | undefined,
+  explainerSupported: true,
   uploads: [] as Array<{ path: string; body: Record<string, unknown> }>,
   livePosts: [] as Array<{ path: string; body: Record<string, unknown> }>,
-  /** The hub's speech setup answer (#23457); null: a hub without the route. */
-  setup: null as Record<string, unknown> | null,
-  setupPosts: [] as Array<Record<string, unknown>>,
-  /** What the setup route answers a post: the next answer, or a refusal's words. */
-  setupAnswer: null as Record<string, unknown> | string | null,
+  /** Every API path the page asked for, so tests can pin what it no longer fetches. */
+  paths: [] as string[],
 }));
 
 vi.mock("../../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../../lib/api")>()),
   api: vi.fn(async (path: string, init?: { method?: string; json?: Record<string, unknown> }) => {
-    if (path === "/assistant") return { meeting_transcription_ready: apiMock.ready };
-    if (path === "/extensions/-/speech-setup") {
-      if (!apiMock.setup) throw new Error("404 page not found");
-      return apiMock.setup;
-    }
-    if (path === "/extensions/-/speech-setup/meetings" && init?.method === "POST") {
-      apiMock.setupPosts.push(init.json ?? {});
-      if (typeof apiMock.setupAnswer === "string") throw new Error(apiMock.setupAnswer);
-      return apiMock.setupAnswer;
+    apiMock.paths.push(path);
+    if (path === "/assistant") {
+      return {
+        meeting_transcription_ready: apiMock.ready,
+        ...(apiMock.explainerSupported ? { meeting_live_explainer: false } : {}),
+      };
     }
     if (path === "/kb/recordings") return { items: [] };
     if (path === "/recordings") return { now: [] };
@@ -85,11 +80,10 @@ beforeEach(() => {
   vi.resetModules();
   localStorage.clear();
   apiMock.ready = false;
+  apiMock.explainerSupported = true;
   apiMock.uploads = [];
   apiMock.livePosts = [];
-  apiMock.setup = null;
-  apiMock.setupPosts = [];
-  apiMock.setupAnswer = null;
+  apiMock.paths = [];
   delete (window as { personaDesktop?: unknown }).personaDesktop;
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -250,76 +244,238 @@ describe("MeetingsPage on-device transcription gating and UI", () => {
   });
 });
 
-// The hub's offer while it can't transcribe (#23457): its words, steps and console links; the button asks for the key
-// here and posts it, and the hub's next answer takes the offer away and lets the meeting start. A refused key stays in
-// the dialog with the hub's words.
-const OFFER = {
-  extension: "volc", name: "Volcengine Speech", title: "Transcribe meetings with Volcengine", summary: "Add one key.",
-  steps: [
-    { title: "Turn on the speech service", description: "In the console.", url: "https://console.example.com/speech", link_label: "Open console" },
-    { title: "Copy the API key", description: "On the keys page.", url: "https://console.example.com/keys", link_label: "Open" },
-    { title: "Paste it into Persona", description: "Paste and save." },
-  ],
-  action: "Add API Key", asks_key: true, key_title: "Volcengine API Key", note: "Audio goes to Volcengine.",
-};
-
-describe("MeetingsPage speech setup offer", () => {
-  async function open() {
-    apiMock.setup = { meetings: { ready: false, offer: OFFER }, calls: { ready: false } };
+describe("MeetingsPage hub readiness without Core speech guidance", () => {
+  it("reads readiness from /assistant only and never fetches or renders a speech setup offer (#41174)", async () => {
+    apiMock.ready = false;
     const { MeetingsPage } = await import("./MeetingsPage");
     await act(async () => root.render(<MeetingsPage />));
     await act(async () => {});
-  }
-  const typeKey = async (value: string) => {
-    const input = document.querySelector('[data-testid="speech-setup-key"]') as HTMLInputElement;
-    expect(input).not.toBeNull();
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    await act(async () => {
-      set.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    expect(apiMock.paths).not.toContain("/extensions/-/speech-setup");
+    expect(apiMock.paths.filter((p) => p.startsWith("/extensions/-/speech-setup"))).toHaveLength(0);
+    expect(host.querySelector('[data-testid="speech-setup-offer"]')).toBeNull();
+    expect(host.querySelector('[data-testid="speech-setup-other-service"]')).toBeNull();
+    const startBtn = host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+  });
+});
+
+describe("MeetingsPage hub recorder failure rollback and unmount completion", () => {
+  it("exits live view with an error alert when audio.start fails, then starts normally on retry", async () => {
+    apiMock.ready = true;
+    localStorage.setItem("persona.meetings.consented.hub", "1");
+
+    const { MeetingsPage } = await import("./MeetingsPage");
+    const recorder = await import("./recorder");
+
+    let failStart = true;
+    const closeSpy = vi.fn();
+    const sock = {
+      binaryType: "",
+      readyState: 1,
+      onopen: null as ((e: unknown) => void) | null,
+      onmessage: null as ((e: { data: unknown }) => void) | null,
+      onclose: null as ((e: unknown) => void) | null,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    const emptyKept = {
+      save: async () => {},
+      add: async () => {},
+      read: async () => [],
+      bounds: async () => null,
+      drop: async () => {},
+      remove: async () => {},
+      forget: async () => {},
+      meetings: async () => [],
+    };
+    recorder.setRecorderDeps({
+      openAudio: async () => ({
+        shared: false,
+        start: async () => {
+          if (failStart) throw new Error("audio_worklet_failed");
+        },
+        pause: () => {},
+        onShareEnded: () => {},
+        close: closeSpy,
+      }),
+      openSocket: () => sock,
+      upload: async () => ({ transcription: "hub" }),
+      kept: emptyKept,
+      locks: null,
+      setTimer: () => 0,
+      clearTimer: () => {},
     });
-    await act(async () => (document.querySelector('[data-testid="speech-setup-save"]') as HTMLButtonElement).click());
+
+    await act(async () => root.render(<MeetingsPage />));
     await act(async () => {});
-  };
 
-  it("shows the hub's steps and links, and a key saved through it lets the meeting start", async () => {
-    await open();
-    const offer = host.querySelector('[data-testid="speech-setup-offer"]')!;
-    expect(offer.textContent).toContain(OFFER.title);
-    expect(offer.querySelectorAll("li")).toHaveLength(3);
-    // each link twice: under the words on a phone, beside them on a wider screen
-    expect([...new Set([...offer.querySelectorAll("a")].map((a) => a.getAttribute("href")))]).toEqual([OFFER.steps[0].url, OFFER.steps[1].url]);
-    expect((host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).disabled).toBe(true);
+    // Attempt 1: audio.start rejects -> must return to QuickStart with alert, never stay in fake live view.
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {});
 
-    apiMock.setupAnswer = { meetings: { ready: true }, calls: { ready: false } };
-    await act(async () => (host.querySelector('[data-testid="speech-setup-action"]') as HTMLButtonElement).click());
-    expect(document.body.textContent).toContain(OFFER.note);
-    await typeKey("test-key-0123");
-    expect(apiMock.setupPosts).toEqual([{ key: "test-key-0123" }]);
-    expect(host.querySelector('[data-testid="speech-setup-offer"]')).toBeNull();
-    expect(document.querySelector('[data-testid="speech-setup-key"]')).toBeNull();
-    expect((host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).disabled).toBe(false);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="meeting-live"]')).toBeNull();
+    expect(host.querySelector('[data-testid="meeting-quick-start"]')).not.toBeNull();
+    const alert = host.querySelector('[data-testid="meeting-failed"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent?.trim().length).toBeGreaterThan(0);
+
+    // Attempt 2: audio.start succeeds -> transitions cleanly to LiveMeeting in recording phase.
+    failStart = false;
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {});
+
+    const live = host.querySelector('[data-testid="meeting-live"]');
+    expect(live).not.toBeNull();
+    expect(live?.getAttribute("data-phase")).toBe("recording");
+    expect(host.querySelector('[data-testid="meeting-failed"]')).toBeNull();
+
+    await act(async () => {
+      await recorder.stopRecording();
+      recorder.clearRecording();
+    });
+    await act(async () => {});
   });
 
-  it("keeps a refused key in the dialog with the hub's words", async () => {
-    await open();
-    apiMock.setupAnswer = "Volcengine refused this key.";
-    await act(async () => (host.querySelector('[data-testid="speech-setup-action"]') as HTMLButtonElement).click());
-    await typeKey("wrong-key");
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Volcengine refused this key.");
-    expect((document.querySelector('[data-testid="speech-setup-key"]') as HTMLInputElement).value).toBe("wrong-key");
-    expect(host.querySelector('[data-testid="speech-setup-offer"]')).not.toBeNull();
+  it("keeps finishing state intact when MeetingsPage unmounts while a complete upload is in flight", async () => {
+    apiMock.ready = true;
+    localStorage.setItem("persona.meetings.consented.hub", "1");
+
+    const { MeetingsPage } = await import("./MeetingsPage");
+    const recorder = await import("./recorder");
+
+    const rows = new Map<string, unknown>();
+    const forgetSpy = vi.fn(async (id: string) => void rows.delete(id));
+    let resolveComplete!: (v: { transcription: string }) => void;
+    let completeStarted = false;
+    const sock = {
+      binaryType: "",
+      readyState: 1,
+      onopen: null as ((e: unknown) => void) | null,
+      onmessage: null as ((e: { data: unknown }) => void) | null,
+      onclose: null as ((e: unknown) => void) | null,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    recorder.setRecorderDeps({
+      openAudio: async () => ({
+        shared: false,
+        start: async () => {},
+        pause: () => {},
+        onShareEnded: () => {},
+        close: () => {},
+      }),
+      openSocket: () => sock,
+      upload: async (_id, body) => {
+        if (body.complete) {
+          completeStarted = true;
+          return await new Promise((res) => (resolveComplete = res));
+        }
+        return { transcription: "hub" };
+      },
+      uploadAudio: async () => ({ gaps: [] }),
+      kept: {
+        save: async (m) => void rows.set(m.id, m),
+        add: async () => {},
+        read: async () => [],
+        bounds: async () => null,
+        drop: async () => {},
+        remove: async () => {},
+        forget: forgetSpy,
+        meetings: async () => [...rows.values()] as never,
+      },
+      locks: null,
+      setTimer: () => 0,
+      clearTimer: () => {},
+    });
+
+    await act(async () => root.render(<MeetingsPage />));
+    await act(async () => {});
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {});
+    expect(recorder.recording()?.phase).toBe("recording");
+
+    let stopping!: Promise<void>;
+    await act(async () => {
+      stopping = recorder.stopRecording();
+    });
+    expect(completeStarted).toBe(true);
+    expect(forgetSpy).not.toHaveBeenCalled();
+
+    // Switching pages unmounts MeetingsPage while complete upload is still pending.
+    act(() => root.unmount());
+    root = createRoot(host);
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(rows.size).toBe(1);
+
+    resolveComplete({ transcription: "hub" });
+    await stopping;
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(rows.size).toBe(0);
+    expect(recorder.recording()?.phase).toBe("ended");
+    recorder.clearRecording();
   });
 
-  it("asks for nothing when the key is already saved, and keeps the old words on a hub without the offer", async () => {
-    apiMock.setup = { meetings: { ready: false, offer: { ...OFFER, steps: [], asks_key: false, action: "Turn On" } }, calls: { ready: false } };
-    apiMock.setupAnswer = { meetings: { ready: true }, calls: { ready: false } };
+  it("defaults pre-recording explainer to off, remembers optional context in localStorage, and sends initial explainer config", async () => {
+    stubDesktopBridge(true);
+    localStorage.setItem("persona.meetings.consented.device", "1");
     const { MeetingsPage } = await import("./MeetingsPage");
     await act(async () => root.render(<MeetingsPage />));
     await act(async () => {});
-    await act(async () => (host.querySelector('[data-testid="speech-setup-action"]') as HTMLButtonElement).click());
+
+    const toggle = host.querySelector('[data-testid="meeting-quickstart-explainer-toggle"]') as HTMLButtonElement;
+    const ctxInput = host.querySelector('[data-testid="meeting-quickstart-explainer-context"]') as HTMLInputElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(ctxInput.value).toBe("");
+
+    await act(async () => {
+      toggle.click();
+    });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(ctxInput, "Distributed consensus & inference");
+      ctxInput.dispatchEvent(new Event("input", { bubbles: true }));
+      ctxInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(localStorage.getItem("persona.meetings.explainer_context")).toBe("Distributed consensus & inference");
+
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).click();
+    });
     await act(async () => {});
-    expect(apiMock.setupPosts).toEqual([{}]);
-    expect(host.querySelector('[data-testid="speech-setup-offer"]')).toBeNull();
+
+    expect(apiMock.uploads).toHaveLength(1);
+    expect(apiMock.uploads[0].body).toMatchObject({
+      explainer: { enabled: true, context: "Distributed consensus & inference" },
+    });
+  });
+
+  it("hides pre-recording explainer controls and omits explainer payload on older managers", async () => {
+    apiMock.explainerSupported = false;
+    stubDesktopBridge(true);
+    localStorage.setItem("persona.meetings.consented.device", "1");
+    const { MeetingsPage } = await import("./MeetingsPage");
+    await act(async () => root.render(<MeetingsPage />));
+    await act(async () => {});
+
+    expect(host.querySelector('[data-testid="meeting-quickstart-explainer-toggle"]')).toBeNull();
+    expect(host.querySelector('[data-testid="meeting-quickstart-explainer-context"]')).toBeNull();
+
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {});
+
+    expect(apiMock.uploads).toHaveLength(1);
+    expect(apiMock.uploads[0].body).not.toHaveProperty("explainer");
   });
 });

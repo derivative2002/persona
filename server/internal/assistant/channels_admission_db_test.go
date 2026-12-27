@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,48 @@ func TestPluginChannelRecoversCommittedAdmission(t *testing.T) {
 		t.Fatalf("recovered receipt state %q, sent %d", row.State, f.sent())
 	}
 	requireChannelTags(t, after, boundThread(after, "topic"), "recovered")
+}
+
+// While its plugin reloads, a private chat's message waits and is delivered after; one whose conversation depends on how
+// the plugin splits chats is handed back, and can be sent again.
+func TestPluginChannelKeepsAMessageWhileItsPluginReloads(t *testing.T) {
+	s, f, node := admissionChannelService(t, true, openChannelDB(t, newMigratedDatabase(t, db.ManagerSet)))
+	close(node.release)
+	view, _, err := s.pluginChannelNow(t.Context(), "examplechat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed atomic.Bool
+	var looked atomic.Int32
+	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
+		looked.Add(1)
+		if listed.Load() {
+			return map[string]any{"channels": []channel.View{view}}, nil
+		}
+		return map[string]any{"channels": []channel.View{}}, nil
+	})
+	delivered := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.sends) + len(f.sentOnce) }
+	relistChannels(s)
+	owner := true
+	receiveDBAdmission(t, s, channel.Message{ID: "private", Text: "First"})
+	receiveDBAdmission(t, s, channel.Message{ID: "attested", Owner: &owner, ChatKind: channel.ChatKindDirect, Text: "Second"})
+	var refused *rpc.Error
+	if err := s.ChannelReceive(t.Context(), ChannelReceive{Channel: "examplechat", Message: json.RawMessage(`{"id":"topic","thread":"topic","text":"Third"}`)}); !errors.As(err, &refused) || refused.Code != CodeTryAgain {
+		t.Fatalf("a topic's message with no plugin to route it: %v", err)
+	}
+	looked.Store(0)
+	relistChannels(s)
+	waitFor(t, "a delivery that finds no plugin", func() bool { return looked.Load() != 0 })
+	if delivered() != 0 {
+		t.Fatal("a message went on without its plugin")
+	}
+	listed.Store(true)
+	relistChannels(s)
+	receiveDBAdmission(t, s, channel.Message{ID: "topic", Thread: "topic", Text: "Third"})
+	waitFor(t, "the waiting messages are delivered", func() bool { s.chans.mu.Lock(); defer s.chans.mu.Unlock(); return s.chans.bindings.PendingCount() == 0 })
+	if delivered() != 3 || boundThread(s, "topic") == "" {
+		t.Fatalf("%d of 3 messages were delivered, topic bound to %q", delivered(), boundThread(s, "topic"))
+	}
 }
 
 func TestPluginChannelReplyRecoversLatestAnchorPostgres(t *testing.T) {
@@ -292,7 +335,7 @@ func TestPluginChannelReplaysDeliveryCheckpoint(t *testing.T) {
 			close(node.release)
 			hub := &channelReceiptTestHub{threadAdmissionHub: node, results: make(map[string]json.RawMessage)}
 			service := func(st Store) *Service {
-				return withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return st }, Logf: testLogf(t)}))
+				return withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: hub.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
 			}
 			registerAssistantSession(f, "prior")
 			if err := store.PutSetting(t.Context(), channelsKey, map[string]channelPrefs{
@@ -373,13 +416,13 @@ func (s *blockedChannelSettlement) UpdateChannelAdmission(ctx context.Context, r
 // The node/hub survive an assistant restart and return the authoritative
 // response only when the same execution identity is reused.
 type channelReceiptTestHub struct {
-	*threadAdmissionHub
-	mu      sync.Mutex
-	results map[string]json.RawMessage
-	replays int
+	threadAdmissionHub *threadAdmissionHub
+	mu                 sync.Mutex
+	results            map[string]json.RawMessage
+	replays            int
 }
 
-func (h *channelReceiptTestHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (h *channelReceiptTestHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	var key string
 	switch call.Method {
 	case assistantwire.DeviceChannelStart:
@@ -396,7 +439,7 @@ func (h *channelReceiptTestHub) DeviceCall(ctx context.Context, call DeviceCall)
 		key = p.ID
 	}
 	if key == "" {
-		return h.threadAdmissionHub.DeviceCall(ctx, call)
+		return h.threadAdmissionHub.deviceCall(ctx, call)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -405,7 +448,7 @@ func (h *channelReceiptTestHub) DeviceCall(ctx context.Context, call DeviceCall)
 		h.replays++
 		return raw, nil
 	}
-	raw, err := h.threadAdmissionHub.DeviceCall(ctx, call)
+	raw, err := h.threadAdmissionHub.deviceCall(ctx, call)
 	if err == nil {
 		h.results[key] = raw
 	}
@@ -435,7 +478,7 @@ func channelManagerForGroups(t *testing.T, gate *grouptest.AdmissionGate, aliase
 		if err != nil || a == nil {
 			t.Fatalf("admit %q: %v", id, err)
 		}
-		d := &channelDelivery{store: a.store, sequence: a.seq, key: a.reservation.key}
+		d := &channelDelivery{store: a.store, sequence: a.seq, key: a.reservation.Key()}
 		return grouptest.PendingTurn{Sequence: a.seq, Settle: func() error { return s.deliverChannelAdmission(t.Context(), d) }, Dispatch: func() {
 			d.row = channelReceipt(t, gate, d.sequence)
 			run, err := s.executeChannelAdmission(t.Context(), s.storedThreadBindingForTest("examplechat", thread), d)

@@ -5,10 +5,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,7 +108,7 @@ class PublishDownloadVerificationTests(unittest.TestCase):
         }
         if fail_get:
             env["FAIL_GET"] = fail_get
-        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+        result = subprocess.run([host_bash.bash(), "-c", script], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(list((self.root / "tmp").iterdir()), [], "the check left temporary download files")
         return result
 
@@ -329,7 +334,7 @@ class SiteOnlyCorePreservationTests(unittest.TestCase):
             "TEST_DEPLOYED": str(self.deployed_marker),
         }
         return subprocess.run(
-            ["bash", str(self.repo / "scripts/release/publish.sh")],
+            [host_bash.bash(), str(self.repo / "scripts/release/publish.sh")],
             cwd=self.repo, env=env, capture_output=True, text=True, timeout=30,
         )
 
@@ -381,12 +386,21 @@ def full_publish_probe_helpers():
     return text[start:end]
 
 
+# publish.sh finds its supersedes helper next to itself (#41563). A block run through bash -c has no BASH_SOURCE, and
+# under set -u that line stops the block, so the block sources the helper by its path in this checkout instead.
+SUPERSEDES_SOURCE = '. "$(dirname "${BASH_SOURCE[0]}")/supersedes_args.sh"'
+SUPERSEDES_HELPER = ROOT / "scripts/release/supersedes_args.sh"
+
+
 def full_publish_manifest_probe_block():
     """The dl/latest.json probe executed before release check-next in publish.sh."""
     text = PUBLISHER.read_text()
     start = text.index("# Releases only move forward:")
     end = text.index("RETRY_SAME_BUILD=0", start)
-    return text[start:end]
+    block = text[start:end]
+    if block.count(SUPERSEDES_SOURCE) != 1:
+        raise AssertionError("publish.sh's manifest probe no longer sources the supersedes helper as this test expects")
+    return block.replace(SUPERSEDES_SOURCE, ". " + shlex.quote(str(SUPERSEDES_HELPER)))
 
 
 def full_publish_slot_probe_block():
@@ -465,8 +479,11 @@ class FullPublishServedStateProbeTests(unittest.TestCase):
             "PERSONA_PUBLISH_URL": url or self.url,
             "OUT": str(self.out),
             "TMPDIR": str(self.tmpdir),
+            "VERSION": "0.26.0",  # the candidate the supersedes helper is loaded for; no supersedes list is set
         }
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+        env.pop("PERSONA_RELEASE_SUPERSEDES", None)
+        env.pop("PERSONA_RELEASE_PLAN", None)
+        return subprocess.run([host_bash.bash(), "-c", script], env=env, capture_output=True, text=True, timeout=30)
 
     def run_slot_probe(self, url=None, with_exit_trap=False):
         lines = [
@@ -483,7 +500,7 @@ class FullPublishServedStateProbeTests(unittest.TestCase):
             "OUT": str(self.out),
             "TMPDIR": str(self.tmpdir),
         }
-        return subprocess.run(["bash", "-c", "\n".join(lines)], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run([host_bash.bash(), "-c", "\n".join(lines)], env=env, capture_output=True, text=True, timeout=30)
 
     def test_served_manifest_probe_accepts_200_and_404(self):
         manifest = b'{"build":202612010000,"commit":"abc123"}\n'

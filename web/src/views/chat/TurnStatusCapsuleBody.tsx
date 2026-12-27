@@ -4,7 +4,7 @@ import { liveActivity } from "../../lib/live-action";
 import { useStore } from "../../lib/store";
 import { resolveTurnLoadingIcon, useTurnLoadingIcon, useTurnLoadingSurface, type TurnLoadingIcon } from "../../lib/turn-loading-style";
 import { workDuration } from "../../lib/work-groups";
-import { cx, PixelGrid, Spinner, useNow } from "../../ui/atoms";
+import { cx, PixelGrid, ShimmerBand, Spinner, useNow } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { prefersReducedMotion } from "../../ui/stream/motion";
 import { t } from "../../i18n";
@@ -84,9 +84,9 @@ export function TurnStatusVerb({ label, shimmer = true, className }: { label: st
   return (
     <span ref={boxRef} className="turn-verb-box" data-rolling={verb.outgoing !== null ? "true" : undefined}>
       {verb.outgoing !== null && (
-        <span key={`o${verb.seq}`} aria-hidden="true" className={cx(tone, "turn-verb-exit pointer-events-none absolute top-0 left-0")}>{verb.outgoing}</span>
+        <span key={`o${verb.seq}`} aria-hidden="true" className={cx(tone, "turn-verb-exit pointer-events-none absolute top-0 left-0")}>{verb.outgoing}{shimmer && <ShimmerBand text={verb.outgoing} />}</span>
       )}
-      <span key={`i${verb.seq}`} className={cx(tone, verb.seq > 0 && "turn-verb-enter")}>{verb.current}</span>
+      <span key={`i${verb.seq}`} className={cx(tone, verb.seq > 0 && "turn-verb-enter")}>{verb.current}{shimmer && <ShimmerBand text={verb.current} />}</span>
     </span>
   );
 }
@@ -108,7 +108,7 @@ function Elapsed({ since }: { since: number }) {
 /** Full turn status capsule loaded lazily off the first screen via TurnStatusCapsule. */
 export function TurnStatusCapsuleBody({
   mode, phase, label, tone = phase === "working" ? "warm" : "neutral", shimmer = true, meta, metaDivider = false, metaOpen = Boolean(meta),
-  disclosure, opens = false, open = false, onClick, title, liveGroup, breathSignal = 0, iconOverride, surfaceOverride, className,
+  metaYields = false, disclosure, trailing, opens = false, open = false, onClick, title, liveGroup, breathSignal = 0, iconOverride, surfaceOverride, className,
 }: TurnStatusCapsuleProps) {
   const storedIcon = useTurnLoadingIcon();
   const storedSurface = useTurnLoadingSurface();
@@ -160,7 +160,7 @@ export function TurnStatusCapsuleBody({
       </span>
       <TurnStatusVerb label={displayLabel} shimmer={shimmer} />
       {(meta !== undefined || timed || completed > 0) && (
-        <span className={cx("turn-slot-h", plain ? "ml-1.5" : "ml-2")} data-slot="meta" data-open={showMeta ? "true" : "false"} aria-hidden={!showMeta || undefined}>
+        <span className={cx("turn-slot-h", plain ? "ml-1.5" : "ml-2")} data-slot="meta" data-open={showMeta ? "true" : "false"} data-yield={metaYields ? "narrow" : undefined} aria-hidden={!showMeta || undefined}>
           <span className={cx("flex min-w-0 items-center overflow-hidden", plain ? "gap-1.5" : "gap-2")}>
             {metaDivider && (plain
               ? <span aria-hidden="true" className="turn-capsule-line h-[1lh] shrink-0 text-label text-ink-3">·</span>
@@ -177,6 +177,7 @@ export function TurnStatusCapsuleBody({
           <span className="flex min-w-0 items-center overflow-hidden">{disclosure}</span>
         </span>
       )}
+      {trailing}
     </>
   );
 

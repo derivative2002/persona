@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
@@ -170,7 +171,7 @@ type fakeHub struct {
 	infoTagModelDelay         time.Duration
 	outboundPrivacyModelDelay time.Duration
 	infoTagAsked              []modelCall
-	// captureSort answers sorting a quick capture (capture_sort.go): it fails when empty.
+	// captureSort answers sorting a quick capture (captures/capture_sort.go): it fails when empty.
 	captureSort      string
 	captureSortAsked []modelCall
 	// The Progress row's paraphrase of a report (report_line.go): its answer (none: an error), and what was asked.
@@ -249,7 +250,8 @@ type modelCall struct{ System, User string }
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
-		offline: map[string]bool{}, tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
+		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true, IncompleteSessions: true},
+		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
 }
 
 // withMachine adds the assistant's machine "server" (no sessions yet).
@@ -521,6 +523,8 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	var a map[string]any
 	_ = json.Unmarshal(p.Params, &a)
 	switch p.Method {
+	case devicewire.MethodResumeSessionOnce:
+		return nil, &rpc.Error{Code: "unknown_method", Message: "unknown method " + p.Method}
 	case proto.MethodWatchCheck:
 		return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 	case "fs.stat":
@@ -789,7 +793,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		return json.Marshal(map[string]any{"session": sess, "instead": instead})
 	case "session.interrupt": // a node whose agent's turn ended (settled); tests answer otherwise through f.nodes
 		return json.RawMessage(`{"ok":true,"settled":true}`), nil
-	case DeviceSessionSend:
+	case DeviceSessionSend, proto.MethodSessionSendUnseen:
 		if f.failSend != nil {
 			return nil, f.failSend
 		}
@@ -1213,7 +1217,7 @@ var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRe
 
 // memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	platformtest.ChannelStore
+	meetingbooktest.ChannelStore
 	noPlanHistory
 	mu      sync.Mutex
 	outside map[string]db.OutsideDirection
@@ -1270,10 +1274,8 @@ func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine,
 	return true, nil
 }
 
-// noPlanHistory is noPlans' answer to the two plan and feed reads platformtest.MemStore lacks. memStore cannot embed
-// noPlans beside platformtest.MemStore, as the methods both have would cancel out; embedding this keeps the two
-// methods one level deep in memStore, as they were with noPlans, so a store embedding both a memStore and another
-// noPlans store still resolves them (ownerActionAttributionStore).
+// noPlanHistory supplies the plan and feed reads platformtest.MemStore lacks. memStore cannot embed noPlans beside
+// MemStore because the duplicate methods cancel; this keeps them one level deep for stores that also embed noPlans.
 type noPlanHistory struct{}
 
 func (noPlanHistory) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
@@ -1360,6 +1362,22 @@ func (noPlans) FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, 
 // FeedConversations: none, as no item is ever written here (what an extension is shown of a to-do, todo_scope.go).
 func (noPlans) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
 	return map[string][]string{}, nil
+}
+
+// logCounter keeps s's log lines and answers how many contain part.
+func logCounter(s *Service) func(part string) int {
+	var mu sync.Mutex
+	var lines []string
+	s.logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	return func(part string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return !strings.Contains(l, part) }))
+	}
 }
 
 // newTestService is an assistant on f with an in-memory store.
@@ -1456,6 +1474,8 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
+	bindRelayTimings(t, &s.relays)
+	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
 	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal(); todosFlush.Delete(s) })
 	last := new(sync.Map)                                         // under 0, the push still settling: todosPushSoon arms one at a time
 	if s.tpush.SetAfterIfNil(func(d time.Duration, send func()) { // a cleanup's todosTold sends it sooner
@@ -1467,6 +1487,9 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	}
 	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
+	if briefingCompiled() && !s.moduleRuntime.Current().SwitchedOff("briefing") {
+		s.backgroundComponents.briefing = s.newBriefing(testBriefing)
+	}
 	f.fakeModel(t)
 	// These tests are about what a plan does once it exists; what task_plan requires of a brief is task_brief_test.go's,
 	// which turns this off.
@@ -1766,7 +1789,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			if strings.Contains(in.System, "proposed for delivery outside Persona") {
 				delay = f.outboundPrivacyModelDelay
 			}
-		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (capture_sort.go)
+		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (captures/capture_sort.go)
 			f.captureSortAsked = append(f.captureSortAsked, modelCall{in.System, user})
 			reply, fail = f.captureSort, f.captureSort == ""
 		case strings.Contains(in.System, "起一个待办标题"): // a task's todo (todo_titles.go): none unless the test gives one

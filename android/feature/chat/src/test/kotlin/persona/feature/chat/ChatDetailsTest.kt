@@ -6,9 +6,12 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -169,10 +172,10 @@ class ChatDetailsTest {
     @Test fun thePlanSheetSaysHowFarAlong() {
         val plan = listOf(TodoEntry("读代码", "completed", null), TodoEntry("改重试", "in_progress", "正在改重试"),
             TodoEntry("跑测试", "pending", null))
-        assertEquals("第 2 步，共 3 步", planStepText(res, plan))
-        assertEquals("第 2 步，共 3 步 · 改重试", planSummary(res, plan))
+        assertEquals("第 2 / 3 步", planStepText(res, plan))
+        assertEquals("第 2 / 3 步 · 改重试", planSummary(res, plan))
         // Nothing in progress: the next step to do.
-        assertEquals("第 3 步，共 3 步 · 跑测试", planSummary(res, plan.map { if (it.status == "in_progress") it.copy(status = "completed") else it }))
+        assertEquals("第 3 / 3 步 · 跑测试", planSummary(res, plan.map { if (it.status == "in_progress") it.copy(status = "completed") else it }))
         val done = plan.map { it.copy(status = "completed") }
         assertEquals("3 步全部完成", planStepText(res, done))
         assertEquals("3 步全部完成", planSummary(res, done))
@@ -197,6 +200,13 @@ class ChatDetailsTest {
             Thread.sleep(20)
         }
     }
+
+    private fun popupItem(label: String) = rule.onNode(hasText(label) and hasAnyAncestor(isPopup()))
+    private fun hasPopupItem(label: String) =
+        rule.onAllNodes(hasText(label) and hasAnyAncestor(isPopup())).fetchSemanticsNodes().isNotEmpty()
+    private fun hasOpenPopup() = rule.onAllNodes(isPopup()).fetchSemanticsNodes().isNotEmpty()
+    private fun inlineRowItem(id: String, label: String) =
+        rule.onNode(hasText(label) and hasAnyAncestor(hasTestTag("undelivered-$id")))
 
     private fun page(style: AppStyle, items: List<Item>, session: Session, outbox: List<OutboxMessage> = emptyList(),
                      composer: ChatComposerState = ChatComposerState(), expanded: Set<String> = emptySet(),
@@ -273,26 +283,33 @@ class ChatDetailsTest {
                 "Not delivered: The computer is away" in texts
         }
         assertTrue(shown.toString(), shown.none { it == "Sends when connected" })
+        // Glass gives a terminal failed bubble inline Retry/Delete as well as the mark menu (#38509),
+        // while an active waiting row stays menu-only.
+        inlineRowItem("kept-failed", "Retry").assertExists()
+        inlineRowItem("kept-failed", "Delete").assertExists()
+        inlineRowItem("kept-waiting", "Retry").assertDoesNotExist()
+        inlineRowItem("kept-waiting", "Delete").assertDoesNotExist()
 
         val waitingMark = rule.onNodeWithContentDescription("Not delivered yet. It will be sent automatically.")
         waitingMark.performClick()
-        waitFor("the waiting message's actions") { "Delete" in it }
-        rule.onNodeWithText("Retry").assertDoesNotExist()
-        rule.onNodeWithText("Delete").performClick()
+        waitFor("the waiting message's actions") { hasPopupItem("Delete") }
+        popupItem("Retry").assertDoesNotExist()
+        popupItem("Delete").performClick()
         waitFor("the waiting message's Delete") { "delete:s1:kept-waiting" in calls }
-        waitFor("the waiting row and menu to leave") { "Keep this waiting" !in it && "Delete" !in it }
+        waitFor("the waiting row and menu to leave") { "Keep this waiting" !in it && !hasOpenPopup() }
 
         val failedMark = rule.onNodeWithContentDescription("Not delivered. Retry or delete.")
         failedMark.performClick()
-        waitFor("the failed message's actions") { "Retry" in it && "Delete" in it }
-        rule.onNodeWithText("Retry").performClick()
+        waitFor("the failed message's actions") { hasPopupItem("Retry") && hasPopupItem("Delete") }
+        popupItem("Retry").performClick()
         waitFor("the failed message's Retry") { "retry:s1:kept-failed" in calls }
         waitFor("Retry to show the waiting row") { "Not delivered: The assistant could not start. It will be sent automatically." in it }
         failedMark.assertDoesNotExist()
+        inlineRowItem("kept-failed", "Retry").assertDoesNotExist()
         val retriedMark = rule.onNodeWithContentDescription("Not delivered yet. It will be sent automatically.")
         retriedMark.performClick()
-        waitFor("the failed message's Delete action") { "Delete" in it }
-        rule.onNodeWithText("Delete").performClick()
+        waitFor("the failed message's Delete action") { hasPopupItem("Delete") }
+        popupItem("Delete").performClick()
         waitFor("the failed message's Delete") { "delete:s1:kept-failed" in calls }
         waitFor("the deleted row to leave") { "Retry this one" !in it }
         assertEquals(listOf("delete:s1:kept-waiting", "retry:s1:kept-failed", "delete:s1:kept-failed"), calls)
@@ -342,8 +359,8 @@ class ChatDetailsTest {
             renderStyle = ChatRenderStyle.Assistant, sessionFlow = rows)
         val failedMark = rule.onNodeWithContentDescription("Not delivered. Retry or delete.")
         failedMark.performClick()
-        waitFor("the failed message's actions") { "Retry" in it }
-        rule.onNodeWithText("Retry").performClick()
+        waitFor("the failed message's actions") { hasPopupItem("Retry") }
+        popupItem("Retry").performClick()
         waitFor("the optimistic waiting row") {
             "Not delivered: The assistant could not start. It will be sent automatically." in it
         }
@@ -389,8 +406,8 @@ class ChatDetailsTest {
         waitFor("the initial failed row") { "Retry this one" in it }
         val failedMark = rule.onNodeWithContentDescription("Not delivered. Retry or delete.")
         failedMark.performClick()
-        waitFor("the failed message's actions") { "Retry" in it }
-        rule.onNodeWithText("Retry").performClick()
+        waitFor("the failed message's actions") { hasPopupItem("Retry") }
+        popupItem("Retry").performClick()
         waitFor("Retry's authoritative waiting row") {
             "Not delivered: The computer is away. It will be sent automatically." in it
         }
@@ -398,8 +415,8 @@ class ChatDetailsTest {
 
         val waitingMark = rule.onNodeWithContentDescription("Not delivered yet. It will be sent automatically.")
         waitingMark.performClick()
-        waitFor("the waiting message's actions") { "Delete" in it }
-        rule.onNodeWithText("Delete").performClick()
+        waitFor("the waiting message's actions") { hasPopupItem("Delete") }
+        popupItem("Delete").performClick()
         waitFor("Delete's authoritative empty row") { "Retry this one" !in it }
         assertEquals(3, reads)
     }
@@ -455,19 +472,19 @@ class ChatDetailsTest {
 
     @Test fun glassPlanPillOpensTheWholePlan() {
         page(AppStyle.Glass, planned, session(), expanded = setOf("w-u1"))
-        waitFor("the plan pill") { "第 2 步，共 3 步" in it }
-        rule.onNodeWithContentDescription("第 2 步，共 3 步").performClick()
+        waitFor("the plan pill") { "第 2 / 3 步" in it }
+        rule.onNodeWithContentDescription("第 2 / 3 步").performClick()
         val sheet = waitFor("the plan sheet") { "计划" in it }
-        assertTrue(sheet.toString(), "第 2 步，共 3 步 · 改重试" in sheet)
+        assertTrue(sheet.toString(), "第 2 / 3 步 · 改重试" in sheet)
     }
 
     @Test fun glassPlanPillShowsWhenWorkLineIsCollapsedAndHidesTopTaskBar() {
         page(AppStyle.Glass, planned, session(), expanded = emptySet())
-        val shown = waitFor("the collapsed glass plan pill") { "第 2 步，共 3 步" in it }
+        val shown = waitFor("the collapsed glass plan pill") { "第 2 / 3 步" in it }
         assertFalse("Glass agent chat should not render the top TaskProgressBar", shown.any { "已完成" in it && "进行中" in it })
-        rule.onNodeWithContentDescription("第 2 步，共 3 步").performClick()
+        rule.onNodeWithContentDescription("第 2 / 3 步").performClick()
         val sheet = waitFor("the plan sheet") { "计划" in it }
-        assertTrue(sheet.toString(), "第 2 步，共 3 步 · 改重试" in sheet)
+        assertTrue(sheet.toString(), "第 2 / 3 步 · 改重试" in sheet)
     }
 
     @Test fun latestChatPlanReadsFoldedTodoSnapshotAndSkipsFailedTodoWrite() {
@@ -493,10 +510,10 @@ class ChatDetailsTest {
 
     @Test fun briefPlanPillOpensThePlanSheetAndHidesTopTaskBar() {
         page(AppStyle.Brief, planned, session(), expanded = emptySet())
-        val shown = waitFor("the collapsed brief plan pill") { "第 2 步，共 3 步" in it }
+        val shown = waitFor("the collapsed brief plan pill") { "第 2 / 3 步" in it }
         assertFalse("Brief agent chat should not render the top TaskProgressBar", shown.any { "已完成" in it && "进行中" in it })
-        rule.onNodeWithContentDescription("第 2 步，共 3 步").performClick()
+        rule.onNodeWithContentDescription("第 2 / 3 步").performClick()
         val sheet = waitFor("the plan sheet") { "计划" in it }
-        assertTrue(sheet.toString(), "第 2 步，共 3 步 · 改重试" in sheet)
+        assertTrue(sheet.toString(), "第 2 / 3 步 · 改重试" in sheet)
     }
 }

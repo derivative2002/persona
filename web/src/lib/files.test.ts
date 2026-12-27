@@ -3,36 +3,23 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dirName, fileName, isMachineRef, joinPath, parseDiff, resolveRef, toolFile, type FileContent, type GitFile, type GitStatus } from "./files";
+import { below, linkLine } from "./file-links";
+import { inlineHTML, markdownChunks, simplifyHTML } from "./markdown-doc";
 import {
-  below,
   columns,
   diffTotals,
-  dirName,
-  fileName,
   gitLetter,
   gitMark,
   gitTone,
-  glyphOf,
   hasUnstaged,
-  inlineHTML,
-  isMachineRef,
   isStaged,
-  joinPath,
-  linkLine,
-  markdownChunks,
-  parseDiff,
   prettyJSON,
   refNames,
-  resolveRef,
-  simplifyHTML,
   splitDiff,
   splitLines,
-  toolFile,
   viewKind,
-  type FileContent,
-  type GitFile,
-  type GitStatus,
-} from "./files";
+} from "./file-panels";
 import { extendStates, languageOf, lexLine, type LexState, type Token } from "./files-syntax";
 
 const f = (path: string, index: string, worktree: string, added = 0, deleted = 0): GitFile => ({ path, index, worktree, added, deleted });
@@ -54,6 +41,24 @@ describe("paths", () => {
     expect(below("/u/code/weather", "/u/code/weather/Sources/App")).toEqual(["Sources", "App"]);
     expect(below("/u/code/weather", "/u/code/weather/")).toEqual([]);
     expect(below("/u/code/weather", "/u/code/weatherman")).toBeNull();
+    expect(below("/home/me", "/home/me/odd\\name")).toEqual(["odd\\name"]);
+    expect(below("C:\\Users\\me\\repo", "C:\\Users\\me\\repo\\Sources\\App")).toEqual(["Sources", "App"]);
+    expect(below("c:/Users/me/repo/", "C:\\Users\\me\\repo\\Sources\\App")).toEqual(["Sources", "App"]);
+    expect(below("C:\\", "C:\\Sources\\App")).toEqual(["Sources", "App"]);
+    expect(below("C:\\", "c:/")).toEqual([]);
+    expect(below("C:\\Users\\me\\repo", "C:\\Users\\me\\repo2\\App")).toBeNull();
+    expect(below("C:\\Users\\me\\repo", "D:\\Users\\me\\repo\\App")).toBeNull();
+    expect(below("C:\\Code\\App", "c:\\code\\app\\Src\\Main.ts")).toEqual(["Src", "Main.ts"]);
+    expect(below("C:\\Code\\App", "c:/code/app/")).toEqual([]);
+    expect(below("\\\\server\\share\\repo", "\\\\SERVER\\SHARE\\repo\\src\\a.ts")).toEqual(["src", "a.ts"]);
+    expect(below("\\\\server\\share\\Code\\App", "\\\\SERVER\\SHARE\\code\\app\\Src\\a.ts")).toEqual(["Src", "a.ts"]);
+    expect(below("//server/share/repo", "\\\\SERVER\\SHARE\\Repo\\src\\a.ts")).toEqual(["src", "a.ts"]);
+    expect(below("\\\\server\\share\\repo", "//server/share/repo/src/a.ts")).toEqual(["src", "a.ts"]);
+    expect(below("//server/share", "//SERVER/SHARE/")).toEqual([]);
+    expect(below("//server/share", "//server/share2/a.ts")).toBeNull();
+    expect(below("\\\\server\\share", "\\\\server\\share2\\a.ts")).toBeNull();
+    expect(below("///var/repo", "///VAR/repo/a.ts")).toBeNull();
+    expect(below("/u/Code/App", "/u/code/app/a.ts")).toBeNull();
   });
 
   it("resolves what a Markdown file refers to against its folder", () => {
@@ -79,6 +84,7 @@ describe("paths", () => {
     ["file:///C:/", "C:\\"],
     ["/workspace/src/example.cs:28:5", "/workspace/src/example.cs"],
     ["./src/example.cs:28", "/workspace/src/example.cs"],
+    ["./src/example.cs:28-35,42-45", "/workspace/src/example.cs"],
     ["./images/example%3A28.png", "/workspace/images/example:28.png"],
   ])("resolves source reference %s without joining an absolute path to cwd", (ref, path) => {
     expect(isMachineRef(ref)).toBe(true);
@@ -90,6 +96,7 @@ describe("paths", () => {
     ["C:/workspace/src/example.cs:28:5", 28],
     ["file:///C:/workspace/src/example.cs:28:5", 28],
     ["/workspace/src/example.cs:28?raw=1", 28],
+    ["/workspace/src/example.cs:28-35,42-45", 28],
     ["/workspace/src/example.cs:28#L42-L45", 42],
     ["/workspace/src/example.cs#L28", 28],
     ["C:/workspace/src/example.cs", undefined],
@@ -229,18 +236,34 @@ describe("diff", () => {
     expect(parseDiff(parts[path]).filter((line) => line.kind === "add")).toEqual([{ kind: "add", text: "after", new: 1 }]);
   });
 
-  it("maps an actual Git-produced quoted new-file header", () => {
+  /** What `git diff --no-index` prints for `path` as a new file. core.autocrlf is pinned: Git for Windows installs it
+   *  on, and it then warns on stderr that the new file's LF would become CRLF (#32592). */
+  const newFileDiff = (path: string, quotepath: "on" | "off") => {
     const dir = mkdtempSync(join(tmpdir(), "persona-quoted-diff-"));
     try {
-      const path = 'say"hello.ts';
       writeFileSync(join(dir, path), "new content\n");
-      const result = spawnSync("git", ["-c", "core.quotepath=off", "diff", "--no-index", "--", "/dev/null", path], { cwd: dir, encoding: "utf8", timeout: 10_000 });
+      const result = spawnSync("git", ["-c", `core.quotepath=${quotepath}`, "-c", "core.autocrlf=false", "diff", "--no-index", "--", "/dev/null", path], { cwd: dir, encoding: "utf8", timeout: 10_000 });
       expect(result.status).toBe(1); // git diff reports a difference
       expect(result.stderr).toBe("");
-      expect(splitDiff(result.stdout)[path]).toBe(result.stdout);
+      return result.stdout;
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  };
+
+  // Windows refuses `"` in a file name, so no Git there writes this header (#32592); the case below runs everywhere.
+  it.skipIf(process.platform === "win32")("maps an actual Git-produced quoted new-file header", () => {
+    const path = 'say"hello.ts';
+    const diff = newFileDiff(path, "off");
+    expect(diff).toContain('+++ "b/say\\"hello.ts"');
+    expect(splitDiff(diff)[path]).toBe(diff);
+  });
+
+  it("maps an actual Git-produced quoted new-file header for a name every OS allows", () => {
+    const path = "café.ts"; // quoted as octal escapes with core.quotepath on
+    const diff = newFileDiff(path, "on");
+    expect(diff).toContain('+++ "b/caf\\303\\251.ts"');
+    expect(splitDiff(diff)[path]).toBe(diff);
   });
 
   it.each([
@@ -314,6 +337,12 @@ describe("viewer", () => {
     expect(viewKind(file("a.csv", { text: "a,b", mime: "text/csv" }))).toBe("sheet");
     expect(viewKind(file("a.tsv", { text: "a\tb" }))).toBe("sheet");
     expect(viewKind(file("export", { text: "a,b", mime: "text/csv" }))).toBe("sheet");
+    expect(viewKind(file("export", { text: "a,b", mime: "text/csv; charset=utf-8" }))).toBe("sheet");
+    expect(viewKind(file("export", { text: "a\tb", mime: "TEXT/TAB-SEPARATED-VALUES; charset=utf-8" }))).toBe("sheet");
+    expect(viewKind(file("notes.txt", { text: "# hi", mime: "text/markdown; charset=utf-8" }))).toBe("markdown");
+    expect(viewKind(file("report", { data: "AA==", mime: "application/pdf; name=report.pdf" }))).toBe("pdf");
+    expect(viewKind(file("events", { text: "{}\n{}", mime: "application/x-ndjson; charset=utf-8" }))).toBe("code");
+    expect(viewKind(file("payload", { text: "{}", mime: "application/json; charset=utf-8" }))).toBe("json");
     expect(viewKind(file("Book.xlsx", { stream: true, mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }))).toBe("workbook");
     expect(viewKind(file("old.xls", { data: "AA==" }))).toBe("workbook");
     expect(viewKind(file("clip.mp4", { stream: true, mime: "video/mp4" }))).toBe("video");
@@ -332,14 +361,6 @@ describe("viewer", () => {
     expect(viewKind(file("clip.ts", { stream: true, mime: "video/mp2t" }))).toBe("video");
     expect(viewKind(file("Talk.key", { stream: true }))).toBe("office");
     expect(viewKind(file("docs", { is_dir: true, entries: ["icon.png"] }))).toBe("directory");
-    expect(glyphOf("icon.png")).toBe("image");
-    expect(glyphOf("Package.swift")).toBe("code");
-    expect(glyphOf("config.yaml")).toBe("data");
-    expect(glyphOf("export.csv")).toBe("sheet");
-    expect(glyphOf("Budget.xlsx")).toBe("sheet");
-    expect(glyphOf("Report.docx")).toBe("doc");
-    expect(glyphOf("build-log.zip")).toBe("file");
-    expect(glyphOf("App.dmg")).toBe("file");
   });
 
   it("counts columns with wide characters taking two", () => {
@@ -500,6 +521,79 @@ describe("markdown", () => {
       expect((c.match(/\\\[/g) ?? []).length).toBe((c.match(/\\\]/g) ?? []).length);
     }
     expect(chunks.some((c) => c.includes("$$\na\n\nb\n\nc\n$$"))).toBe(true);
+  });
+
+  it("ignores inline backtick spans and 4-space indented fences in simplifyHTML and markdownChunks", () => {
+    const inlineSpan = "```inline```\n<p><b>after</b></p>";
+    expect(simplifyHTML(inlineSpan)).toBe("```inline```\nafter");
+
+    const indentedOpener = "    ```html\n<p><b>after</b></p>";
+    expect(simplifyHTML(indentedOpener)).toBe("    ```html\nafter");
+
+    const indentedCloser = "```html\n    ```\n<b>keep</b>\n```\n<p><b>outside</b></p>";
+    expect(simplifyHTML(indentedCloser)).toBe("```html\n    ```\n<b>keep</b>\n```\noutside");
+
+    const para = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
+    const longInline = `\`\`\`inline\`\`\`\n\n${para(5)}\n\n${para(5)}`;
+    expect(markdownChunks(longInline, 4).length).toBeGreaterThan(1);
+
+    const longIndented = `    \`\`\`\n\n${para(5)}\n\n${para(5)}`;
+    expect(markdownChunks(longIndented, 4).length).toBeGreaterThan(1);
+
+    const fencedIndentedClose = `${para(5)}\n\n\`\`\`\n    \`\`\`\n\n${para(5)}\n\`\`\`\n\n${para(5)}`;
+    const chunks = markdownChunks(fencedIndentedClose, 4);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) {
+      expect((c.match(/^ {0,3}```/gm) ?? []).length % 2).toBe(0);
+    }
+  });
+
+  it("preserves fenced code blocks nested inside list items with column >= 4", () => {
+    const ordered = "10. item\n\n    ```html\n    <b>keep</b>\n    ```\n\n<p><b>after</b></p>";
+    expect(simplifyHTML(ordered)).toBe("10. item\n\n    ```html\n    <b>keep</b>\n    ```\n\nafter");
+
+    const tightOrdered = "10. item\n    ```html\n        ```\n    <b>keep</b>\n    ```\n<p><b>after</b></p>";
+    expect(simplifyHTML(tightOrdered)).toBe("10. item\n    ```html\n        ```\n    <b>keep</b>\n    ```\nafter");
+
+    const onMarkerLine = "10. ```html\n    <b>keep</b>\n    ```\n<p><b>after</b></p>";
+    expect(simplifyHTML(onMarkerLine)).toBe("10. ```html\n    <b>keep</b>\n    ```\nafter");
+
+    const nestedBullets = "- outer\n  - inner\n    ```html\n    <b>keep</b>\n    ```\n<p><b>after</b></p>";
+    expect(simplifyHTML(nestedBullets)).toBe("- outer\n  - inner\n    ```html\n    <b>keep</b>\n    ```\nafter");
+
+    const outdentedClose = "10. item\n\n    ```html\n    <b>keep</b>\n\n<p><b>outside</b></p>";
+    expect(simplifyHTML(outdentedClose)).toBe("10. item\n\n    ```html\n    <b>keep</b>\n\noutside");
+
+    const listIndentedCode = "10. item\n\n        ```html\n\n<p><b>after</b></p>";
+    expect(simplifyHTML(listIndentedCode)).toBe("10. item\n\n        ```html\n\nafter");
+
+    const thematicBreak = "- - -\n\n    ```html\n<p><b>after</b></p>";
+    expect(simplifyHTML(thematicBreak)).toBe("- - -\n\n    ```html\nafter");
+
+    const para = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
+    const longListFence = `${para(5)}\n\n10. item\n\n    \`\`\`md\n    [fenced]: https://example.com/fenced\n\n    still fenced\n    \`\`\`\n\n${para(5)}\n\n[real]: https://example.com/real`;
+    const chunks = markdownChunks(longListFence, 4);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.some((c) => c.includes("    ```md\n    [fenced]: https://example.com/fenced\n\n    still fenced\n    ```"))).toBe(true);
+    for (const c of chunks) {
+      expect(c.endsWith("[real]: https://example.com/real")).toBe(true);
+      expect(c.split("\n\n").at(-1)).not.toContain("[fenced]:");
+    }
+  });
+
+  it("pairs quotes and ignores prefixed attributes in inlineHTML, and skips fenced link defs in markdownChunks", () => {
+    expect(inlineHTML('<img data-src="lazy.png" src="real.png" alt="User\'s guide">')).toBe("![User's guide](real.png)");
+    expect(inlineHTML(`<img src='real.png' alt='Say "hi"'>`)).toBe('![Say "hi"](real.png)');
+    expect(inlineHTML('<a data-href="wrong.example" href="https://example.com">link</a>')).toBe("[link](https://example.com)");
+
+    const para = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
+    const md = `${para(5)}\n\n\`\`\`md\n[fenced]: https://example.com/fenced\n\`\`\`\n\n${para(5)}\n\n[real]: https://example.com/real`;
+    const chunks = markdownChunks(md, 4);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) {
+      expect(c.endsWith("[real]: https://example.com/real")).toBe(true);
+      expect(c.split("\n\n").at(-1)).not.toContain("[fenced]:");
+    }
   });
 });
 

@@ -248,7 +248,7 @@ describe("direction tree", () => {
     // hello, the sidebar's names and a screen drawing the tree all at once: one GET
     const [a, b, c] = await Promise.all([readDirectionTreeOnce(), readDirectionTreeOnce(), readDirectionTreeOnce()]);
     const requestUrl = new URL(String(fetch.mock.lastCall?.[0]), window.location.href);
-    expect(requestUrl.searchParams.has("conversation_homes")).toBe(false);
+    expect(requestUrl.searchParams.get("conversation_homes")).toBe("1");
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(String((fetch.mock.calls[0] as unknown[])[0])).toContain("/api/v1/assistant/directions/tree");
     expect(a).toBe(b);
@@ -275,31 +275,32 @@ describe("direction tree", () => {
 
     const first = readDirectionTreeOnce();
     await vi.waitFor(() => expect(requests).toHaveLength(1));
-    expect(requests[0].url.searchParams.has("conversation_homes")).toBe(false);
-    requests[0].respond(TREE);
-    const classic = await first;
-
-    writeSidebarConversationTreeEnabled(true);
-    await vi.waitFor(() => expect(requests).toHaveLength(2));
-    expect(requests[1].url.searchParams.get("conversation_homes")).toBe("1");
-    expect(directionTreeNow()).toBe(classic);
-    expect(hasConversationHomes(directionTreeNow())).toBe(false);
-    requests[1].respond(modern);
-    await vi.waitFor(() => expect(hasConversationHomes(directionTreeNow())).toBe(true));
+    expect(requests[0].url.searchParams.get("conversation_homes")).toBe("1");
+    requests[0].respond(modern);
+    const initial = await first;
+    expect(hasConversationHomes(directionTreeNow())).toBe(true);
     expect(conversationDirections(directionTreeNow()).map((d) => d.id)).toEqual(["garden"]);
+
+    writeSidebarConversationTreeEnabled(false);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].url.searchParams.has("conversation_homes")).toBe(false);
+    expect(directionTreeNow()).toBe(initial);
+    requests[1].respond(TREE);
+    await vi.waitFor(() => expect(conversationDirections(directionTreeNow())).toEqual([]));
+    expect(hasConversationHomes(directionTreeNow())).toBe(false);
 
     const stale = refreshDirectionTree();
     await vi.waitFor(() => expect(requests).toHaveLength(3));
-    writeSidebarConversationTreeEnabled(false);
+    writeSidebarConversationTreeEnabled(true);
     await vi.waitFor(() => expect(requests).toHaveLength(4));
-    expect(requests[3].url.searchParams.has("conversation_homes")).toBe(false);
+    expect(requests[3].url.searchParams.get("conversation_homes")).toBe("1");
     const latest = readDirectionTreeOnce();
-    requests[3].respond(TREE);
+    requests[3].respond(modern);
     await latest;
-    requests[2].respond(modern);
+    requests[2].respond(TREE);
     await stale;
-    expect(hasConversationHomes(directionTreeNow())).toBe(false);
-    expect(conversationDirections(directionTreeNow())).toEqual([]);
+    expect(hasConversationHomes(directionTreeNow())).toBe(true);
+    expect(conversationDirections(directionTreeNow()).map((d) => d.id)).toEqual(["garden"]);
   });
 
   it("serves a hello with a read sent since the socket opened, and reads again for one sent before", async () => {
@@ -398,5 +399,39 @@ describe("direction tree", () => {
     answers[0](new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: { "Content-Type": "application/json" } }));
     await older;
     expect(groupsByDirection(directionTreeNow())).toBe(true);
+  });
+});
+
+describe("space supervisor projection compatibility", () => {
+  const row = {
+    id: "lead-space-1", name: "Travel", scope: "space", space_slug: "travel-space", running: true,
+    counts: { working: 2, needs_you: 1, stuck: 0, review: 0, planned: 3 },
+    tasks: [{ id: "task-space", title: "Book train", state: "planned", reason: "queued", agents: [{ machine_id: "computer-1", session_id: "worker-1", title: "Compare", state: "working" }] }],
+    progress: { doing: "Comparing routes", at: "2026-12-14T10:00:00Z" },
+  };
+
+  it("keeps spaces separate from all existing direction and conversation consumers", () => {
+    const tree = normalizeTree({ ...TREE, space_supervisors: [row] });
+    expect(tree.directions).toEqual(normalizeTree(TREE).directions);
+    expect(leaderDirections(tree).map((d) => d.id)).toEqual(["lead-a", "lead-b"]);
+    expect(conversationDirections(tree)).toEqual([]);
+    expect(tree.space_supervisors?.[0]).toMatchObject({ id: "lead-space-1", space_slug: "travel-space", scope: "space", counts: row.counts, running: true, progress: row.progress });
+    expect(tree.space_supervisors?.[0].tasks[0].state).toBe("queued");
+  });
+
+  it("accepts legacy absent/empty fields, rejects malformed rows and never guesses spaces from directions", () => {
+    expect(normalizeTree(TREE)).not.toHaveProperty("space_supervisors");
+    expect(normalizeTree({ ...TREE, space_supervisors: [] })).not.toHaveProperty("space_supervisors");
+    const tree = normalizeTree({ directions: [], space_supervisors: [null, {}, { ...row, scope: "direction" }, { ...row, id: "" }, { ...row, space_slug: 42 }, row] });
+    expect(tree.space_supervisors).toHaveLength(1);
+    expect(leaderDirections(tree)).toEqual([]);
+  });
+
+  it("drops private names, task titles, agents and progress while preserving authoritative counts/state", () => {
+    const tree = normalizeTree({ directions: [], space_supervisors: [{ ...row, private: true }] });
+    expect(tree.space_supervisors?.[0]).toMatchObject({ name: "", tasks: [], counts: row.counts, running: true });
+    expect(tree.space_supervisors?.[0].progress).toBeUndefined();
+    expect(JSON.stringify(tree)).not.toContain("Book train");
+    expect(JSON.stringify(tree)).not.toContain("Comparing routes");
   });
 });

@@ -1,4 +1,5 @@
 import { lazy, Suspense } from "react";
+import { countUse } from "../../lib/ui-placement-activation";
 import type { ReplyTranslation } from "../../lib/reply-translation";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -11,7 +12,7 @@ export function ReplyTranslationButton({ translation, touch }: { translation: Re
   const on = translation.shown;
   return (
     <>
-      {/* ui-placement-ok: renders the reply translation placement */}
+      {/* renders the reply translation placement */}
       <button
         type="button"
         data-testid="reply-translate"
@@ -21,6 +22,7 @@ export function ReplyTranslationButton({ translation, touch }: { translation: Re
         aria-busy={translation.pending || translation.streaming}
         disabled={translation.pending}
         onClick={() => {
+          if (!translation.pending) countUse("core/message.translate");
           if (!translation.entry) void loadTranslationView();
           translation.toggle();
         }}

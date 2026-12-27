@@ -19,7 +19,6 @@ func init() {
 		func(ctx context.Context, _ string) error { return voice.Run(ctx) })
 	builtinext.ProvideVoice(voice.Module{}.Info().ID, builtinext.Voice{
 		TranscriptionContribution: voice.TranscriptionContribution,
-		PackageVersion:            voice.OfficialPackageVersion(),
 		GatewayProvider: func(config json.RawMessage, name, key string) (json.RawMessage, bool) {
 			prov, ok := voice.GatewayProviderFromConfig(config, name, key)
 			if !ok {
@@ -37,9 +36,9 @@ func init() {
 			return b, true
 		},
 		State: func(s builtinext.VoiceSources) (string, []string, error) {
-			cfg, err := voice.Merge(voice.Sources{Form: s.Form, Key: s.Key, TTSKey: s.TTSKey, AvatarKey: s.AvatarKey,
+			cfg, err := voice.Merge(voice.Sources{Form: s.Form, Key: s.Key, STTKey: s.STTKey, TTSKey: s.TTSKey, AvatarKey: s.AvatarKey,
 				AvatarRoomAPIKey: s.AvatarRoomAPIKey, AvatarRoomAPISecret: s.AvatarRoomAPISecret, HubJSON: s.HubJSON,
-				Gateway: s.Gateway, Volc: s.Volc})
+				Gateway: s.Gateway, Volc: s.Volc, DeepSeek: s.DeepSeek})
 			if err != nil {
 				return "", nil, err
 			}

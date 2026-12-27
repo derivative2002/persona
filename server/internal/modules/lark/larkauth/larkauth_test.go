@@ -19,6 +19,16 @@ import (
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
+// Pin the historical HTTP contract independently of the protocol implementation.
+const (
+	authorizePath = "/open-apis/authen/v1/authorize"
+	tokenPath     = "/open-apis/authen/v2/oauth/token"
+	userInfoPath  = "/open-apis/authen/v1/user_info"
+	devicePath    = "/oauth/v1/device_authorization"
+)
+
+const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
+
 var testNow = time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
 
 var testApp = larksyncwire.App{AppID: "cli_test", AppSecret: "app-secret", Domain: "feishu"}
@@ -77,11 +87,10 @@ func (f *fakePlatform) count(call string) int {
 	return n
 }
 
-// auth is a UserAuth whose accounts site and open platform are the fake, with a fixed clock and no real waits.
+// auth is a UserAuth whose accounts site and open platform are the fake, with a fixed clock.
 func (f *fakePlatform) auth() *UserAuth {
 	u := NewUserAuth(f.srv.URL, f.srv.URL, nil)
 	u.now = func() time.Time { return testNow }
-	u.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	return u
 }
 
@@ -518,7 +527,7 @@ func configPlatform(t *testing.T, config, publish int) (*fakePlatform, *map[stri
 			t.Errorf("config: %s %q", r.Method, r.Header.Get("Authorization"))
 		}
 		_ = json.NewDecoder(r.Body).Decode(&sent)
-		writeJSON(w, http.StatusOK, map[string]any{"code": config, "msg": "config answer"})
+		writeJSON(w, http.StatusOK, map[string]any{"code": config, "msg": "config answer " + testApp.AppSecret})
 	})
 	f.handle("/open-apis/application/v7/applications/cli_test/publish", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"code": publish, "msg": "publish answer", "data": map[string]any{"version_id": "oav_1"}})
@@ -548,7 +557,7 @@ func TestConfigureRedirect(t *testing.T) {
 	for _, code := range []int{230002, 230003, 99991672, 99991676} {
 		f, _ = configPlatform(t, code, 0)
 		rep := f.auth().ConfigureRedirect(t.Context(), testApp, testRedirect, scopes)
-		if rep.Configured || rep.Published || !rep.MissingPatch || rep.ConsoleURL != consoleFeishu {
+		if rep.Configured || rep.Published || !rep.MissingPatch || rep.ConsoleURL != consoleFeishu || strings.Contains(rep.Detail, testApp.AppSecret) {
 			t.Fatalf("%d: %+v, want missing patch with the console's security page", code, rep)
 		}
 		if f.count("POST /open-apis/application/v7/applications/cli_test/publish") != 0 {
@@ -563,8 +572,20 @@ func TestConfigureRedirect(t *testing.T) {
 	}
 
 	f, _ = configPlatform(t, 210041, 0)
-	if rep := f.auth().ConfigureRedirect(t.Context(), testApp, testRedirect, scopes); rep.Configured || rep.MissingPatch || !strings.HasPrefix(rep.Detail, "bot_capability") {
+	if rep := f.auth().ConfigureRedirect(t.Context(), testApp, testRedirect, scopes); rep.Configured || rep.MissingPatch || rep.Transient || !strings.HasPrefix(rep.Detail, "bot_capability") {
 		t.Fatalf("other failure: %+v", rep)
+	}
+
+	// Unlisted 4xx/200 Feishu code is permanent (manual setup), logging the real code.
+	f, _ = configPlatform(t, 210035, 0)
+	if rep := f.auth().ConfigureRedirect(t.Context(), testApp, testRedirect, scopes); rep.Configured || rep.MissingPatch || rep.Transient || rep.Detail != "incompatible (210035)" {
+		t.Fatalf("permanent 210035: %+v, want Transient=false Detail='incompatible (210035)'", rep)
+	}
+
+	// 210033 (internal server error) marks Transient=true and logs the real code.
+	f, _ = configPlatform(t, 210033, 0)
+	if rep := f.auth().ConfigureRedirect(t.Context(), testApp, testRedirect, scopes); rep.Configured || rep.MissingPatch || !rep.Transient || rep.Detail != "unreachable (210033)" {
+		t.Fatalf("transient 210033: %+v, want Transient=true Detail='unreachable (210033)'", rep)
 	}
 
 	// A private deployment's console is not configured from here: nothing is called, and the caller falls back.
@@ -572,6 +593,69 @@ func TestConfigureRedirect(t *testing.T) {
 	private := larksyncwire.App{AppID: "cli_test", AppSecret: "app-secret", Domain: "https://open.example.internal"}
 	if rep := f.auth().ConfigureRedirect(t.Context(), private, testRedirect, scopes); !rep.MissingPatch || rep.ConsoleURL != "" || rep.Configured {
 		t.Fatalf("private: %+v", rep)
+	}
+}
+
+func TestConfigureRedirectTransientVsPermanentTable(t *testing.T) {
+	scopes := larksyncwire.ScopesFor(larksyncwire.TierDocs)
+	for _, tc := range []struct {
+		name      string
+		handle    func(w http.ResponseWriter)
+		transient bool
+		missing   bool
+		wantCode  string
+	}{
+		{"210035 Base app", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"code": 210035, "msg": "created via Base"})
+		}, false, false, "210035"},
+		{"210037 no permission", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"code": 210037, "msg": "no permission"})
+		}, false, false, "210037"},
+		{"210040 under review", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"code": 210040, "msg": "under review"})
+		}, false, false, "210040"},
+		{"210043 not dev platform", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"code": 210043, "msg": "not dev platform"})
+		}, false, false, "210043"},
+		{"non-JSON 404", func(w http.ResponseWriter) { http.Error(w, "404 page not found", http.StatusNotFound) }, false, false, "404"},
+		{"99991672 patch scope", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": 99991672, "msg": "missing patch"})
+		}, false, true, "99991672"},
+		{"210033 internal error", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"code": 210033, "msg": "internal"})
+		}, true, false, "210033"},
+		{"500 arbitrary JSON code", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"code": 1, "msg": "boom"})
+		}, true, false, "1"},
+		{"502 HTML gateway", func(w http.ResponseWriter) { http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway) }, true, false, "502"},
+		{"429 rate limit code", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": 99991400, "msg": "rate limited"})
+		}, true, false, "99991400"},
+		{"429 non-JSON", func(w http.ResponseWriter) { http.Error(w, "slow down", http.StatusTooManyRequests) }, true, false, "429"},
+		{"dropped connection", func(w http.ResponseWriter) {
+			if hj, ok := w.(http.Hijacker); ok {
+				if c, _, err := hj.Hijack(); err == nil {
+					_ = c.Close()
+				}
+			}
+		}, true, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakePlatform(t)
+			f.handle("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, http.StatusOK, map[string]any{"code": 0, "tenant_access_token": "t-tok", "expire": 7200})
+			})
+			f.handle("/open-apis/application/v7/applications/cli_test/config", func(w http.ResponseWriter, _ *http.Request) {
+				tc.handle(w)
+			})
+			rep := f.auth().ConfigureRedirect(t.Context(), testApp, testRedirect, scopes)
+			if rep.Configured || rep.Transient != tc.transient || rep.MissingPatch != tc.missing {
+				t.Fatalf("rep = %+v, want configured=false transient=%v missingPatch=%v", rep, tc.transient, tc.missing)
+			}
+			if tc.wantCode != "" && !strings.Contains(rep.Detail, tc.wantCode) {
+				t.Fatalf("Detail = %q, want code %s", rep.Detail, tc.wantCode)
+			}
+		})
 	}
 }
 
@@ -635,4 +719,22 @@ func TestDeviceBeginURLValidationAndRetryAfterHTTPDate(t *testing.T) {
 			t.Fatalf("error = %+v, want rate_limited with RetryAfter 9s", le)
 		}
 	})
+}
+
+func TestRefreshErrorsDoNotExposeGrant(t *testing.T) {
+	for _, body := range []string{
+		`{"code":20064,"msg":"refused synthetic-refresh","error_description":"app-secret"}`,
+		`{"refresh_token":"synthetic-refresh"`,
+	} {
+		f := newFakePlatform(t)
+		f.handle(tokenPath, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, body)
+		})
+		_, err := f.auth().Refresh(t.Context(), testApp, "synthetic-refresh")
+		e := errKind(t, err)
+		if strings.Contains(e.Error(), "synthetic-refresh") || strings.Contains(e.Error(), testApp.AppSecret) {
+			t.Error("credential in refresh diagnostic")
+		}
+	}
 }

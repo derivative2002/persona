@@ -1,9 +1,9 @@
 package node
 
 import (
-	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,29 +22,6 @@ func namesCodexThread(id, t string) bool {
 	return rolloutUUID(t) && runtimeIDRe.MatchString(id)
 }
 
-// runtimeCodexThreads reads the codex_thread of each session in a runtime.sessions push: session → thread.
-func runtimeCodexThreads(params json.RawMessage) map[string]string {
-	var p struct {
-		Sessions []struct {
-			SessionID   string `json:"session_id"`
-			CodexThread string `json:"codex_thread"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	var out map[string]string
-	for _, s := range p.Sessions {
-		if namesCodexThread(s.SessionID, s.CodexThread) {
-			if out == nil {
-				out = map[string]string{}
-			}
-			out[s.SessionID] = s.CodexThread
-		}
-	}
-	return out
-}
-
 // setCodexThreads replaces the Codex threads this runtime's sessions are (nil: none).
 func (h *runtimeConn) setCodexThreads(m map[string]string) {
 	h.mu.Lock()
@@ -56,6 +33,27 @@ func (h *runtimeConn) setCodexThreads(m map[string]string) {
 type codexClaim struct {
 	session string
 	live    bool
+}
+
+func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src codexSource, pass *codexListPass) {
+	path := src.path
+	if history := n.codexAppHistoryPath(src, pass); history != "" {
+		path = history
+	}
+	var rolloutAt time.Time
+	if path != "" {
+		if stat, err := pass.stat(path); err == nil {
+			meta := n.metaOfRow(path, stat, row)
+			meta.putQuietEnd(row)
+			rolloutAt = meta.codexPlanAt
+			if !rolloutAt.IsZero() && (row.Plan == nil || !row.Plan.At.After(rolloutAt)) {
+				row.Plan = meta.plan
+			}
+		}
+	}
+	if _, thread, err := n.codexOwner(sourceID); err == nil {
+		thread.checklist.apply(row, rolloutAt)
+	}
 }
 
 // codexThreads is the session each named Codex thread is, as the runtime answering for the session lists it:
@@ -84,7 +82,7 @@ func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
 					out, used = map[string]codexClaim{}, map[string]time.Time{}
 				}
 				c := codexClaim{session: s.SessionID, live: s.Status != proto.StatusOffline}
-				if p, ok := out[t]; !ok || runsThreadBefore(c, s.UpdatedAt, p, used[t]) {
+				if p, ok := out[t]; !ok || runtimereg.SelectCodexThread(c.session, c.live, s.UpdatedAt, p.session, p.live, used[t]) {
 					out[t], used[t] = c, s.UpdatedAt
 				}
 			}
@@ -92,15 +90,4 @@ func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
 		h.mu.Unlock()
 	}
 	return out
-}
-
-// runsThreadBefore: of two sessions naming one Codex thread, a (last used at) is the one the thread is listed as.
-func runsThreadBefore(a codexClaim, at time.Time, b codexClaim, bt time.Time) bool {
-	if a.live != b.live {
-		return a.live
-	}
-	if !at.Equal(bt) {
-		return at.After(bt)
-	}
-	return a.session < b.session
 }

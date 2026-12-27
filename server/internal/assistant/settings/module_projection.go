@@ -9,8 +9,27 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+// SetPublish installs the runtime publisher after the Service has allocated its module state.
+func (changes *ModuleChanges) SetPublish(publish func(context.Context, ModuleSwitch) error) {
+	changes.publish = publish
+}
+
+// HealthProjection resolves Health ownership and trusted installation state through the manager-owned projector.
+func (changes *ModuleChanges) HealthProjection(ctx context.Context, legacy bool, ext, store any, force bool) healthhost.Projection {
+	if changes == nil {
+		return healthhost.ProjectProvider(healthhost.ProviderStatus{Authority: healthhost.AuthorityLegacy}, legacy)
+	}
+	source, _ := ext.(healthhost.ProviderSource)
+	authority, _ := store.(healthhost.Authority)
+	return changes.health.Project(ctx, legacy, source, authority, force)
+}
+
+// InvalidateHealthProjection makes the next health gate reread ownership after an extension change.
+func (changes *ModuleChanges) InvalidateHealthProjection() { changes.health.Invalidate() }
 
 type ModuleSnapshot interface {
 	Kernel() *kernel.Kernel
@@ -27,8 +46,15 @@ type moduleSwitchHost interface {
 }
 
 func ManagerKey(key string) string {
-	if key == "assistant.modules" {
+	switch key {
+	case "assistant.modules":
 		return db.ModulesSettingKey
+	case "labs.sidebar_derived_nav":
+		return "assistant.sidebar_derived_nav"
+	case "labs.memory_dreaming":
+		return "assistant.memory_dreaming"
+	case "labs.sota_tool_surface":
+		return ToolSurfaceKey
 	}
 	return key
 }
@@ -45,7 +71,8 @@ func (changes *ModuleChanges) Features(ctx context.Context, features []string) [
 
 func (changes *ModuleChanges) PrepareSwitch(ctx context.Context, host moduleSwitchHost, raw json.RawMessage) (*ModuleReplacement, string, error) {
 	store, snapshot := host.Store(), host.ModuleSnapshot(ctx)
-	proposal, err := changes.Prepare(ctx, store, snapshot.Kernel(), raw)
+	catalog := snapshot.Kernel()
+	proposal, err := changes.Prepare(ctx, store, catalog, raw)
 	if err != nil {
 		return nil, "", err
 	}
@@ -54,6 +81,12 @@ func (changes *ModuleChanges) PrepareSwitch(ctx context.Context, host moduleSwit
 	}
 	if store == nil {
 		return nil, "", errors.New("no database on this hub")
+	}
+	if catalog != nil {
+		proposal.names = make(map[string]string)
+		for _, info := range catalog.Manifests() {
+			proposal.names[info.ID] = info.Title
+		}
 	}
 	return &proposal, "", nil
 }

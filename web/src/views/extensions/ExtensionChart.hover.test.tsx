@@ -11,6 +11,7 @@ const motion = vi.hoisted(() => {
   return state;
 });
 import type { UIItem } from "../../lib/extension-ui";
+import { labelWidth } from "../../lib/extension-ui-presentation";
 import { ExtensionChart } from "./ExtensionChart";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -96,14 +97,14 @@ describe("a line chart's hover read-out", () => {
     const card = tip()!;
     const cross = svg().querySelector<SVGLineElement>("g[pointer-events='none'] line")!;
     const before = cross.style.transform;
-    expect(card.style.transition).toContain("140ms");
-    expect(cross.style.transition).toContain("140ms");
+    expect(card.style.transition).toContain("90ms");
+    expect(cross.style.transition).toContain("90ms");
     hoverAt(xAt(2));
     // the same elements, moved: a transition can run between the two places
     expect(tip()).toBe(card);
     expect(svg().querySelector("g[pointer-events='none'] line")).toBe(cross);
     expect(cross.style.transform).not.toBe(before);
-    for (const dot of svg().querySelectorAll<SVGCircleElement>("g[pointer-events='none'] circle")) expect(dot.style.transition).toContain("140ms");
+    for (const dot of svg().querySelectorAll<SVGCircleElement>("g[pointer-events='none'] circle")) expect(dot.style.transition).toContain("90ms");
   });
 
   it("moves at once with reduced motion", () => {
@@ -131,5 +132,65 @@ describe("a line chart's hover read-out", () => {
     act(() => root.render(<ExtensionChart item={{ ...cpu, kind: "area", stacked: true }} />));
     hoverAt(xAt(1));
     expect([...tip()!.children].slice(1).map((r) => r.children[1]!.textContent)).toEqual(["alpha", "bravo", "charlie"]);
+  });
+
+  it("ellipsizes an x label wider than the plot instead of clipping its start", () => {
+    const long = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
+    const item: UIItem = { type: "chart", kind: "line", series: [{ name: "s", points: [{ label: "B", value: 3 }, { label: long, value: 4 }] }] };
+    act(() => root.render(<ExtensionChart item={item} />));
+    const shown = [...svg().querySelectorAll("text")].map((n) => n.textContent ?? "").find((t) => t.includes("…"));
+    expect(shown).toBeTruthy();
+    expect(labelWidth(shown!, 10.5)).toBeLessThanOrEqual(Number(hit().getAttribute("width")) - 12);
+  });
+
+  it("omits absent ragged points from line and stacked area hover crosshair markers", () => {
+    const raggedLine: UIItem = {
+      type: "chart",
+      kind: "line",
+      series: [
+        { name: "short", color: "blue", points: [{ label: "Jan", value: 10 }] },
+        {
+          name: "long",
+          color: "orange",
+          points: [
+            { label: "Jan", value: 20 },
+            { label: "Feb", value: 30 },
+            { label: "Mar", value: 40 },
+          ],
+        },
+      ],
+    };
+    act(() => root.render(<ExtensionChart item={raggedLine} />));
+    const plotW = Number(hit().getAttribute("width"));
+    hoverAt(6);
+    expect(svg().querySelectorAll("g[pointer-events='none'] circle")).toHaveLength(2);
+    expect([...tip()!.children].slice(1).map((r) => r.children[1]!.textContent)).toEqual(["long", "short"]);
+
+    // Trailing category where "short" has no point: only "long" gets a crosshair dot and tooltip row.
+    hoverAt(plotW - 6);
+    expect(svg().querySelectorAll("g[pointer-events='none'] circle")).toHaveLength(1);
+    expect([...tip()!.children].slice(1).map((r) => r.children[1]!.textContent)).toEqual(["long"]);
+
+    const raggedArea: UIItem = { ...raggedLine, kind: "area", stacked: true };
+    act(() => root.render(<ExtensionChart item={raggedArea} />));
+    hoverAt(plotW - 6);
+    expect(svg().querySelectorAll("g[pointer-events='none'] circle")).toHaveLength(1);
+    expect([...tip()!.children].slice(1).map((r) => r.children[1]!.textContent)).toEqual(["long"]);
+  });
+
+  it("handles single-category ragged series without crashing when an earlier series is empty", () => {
+    const raggedSingle: UIItem = {
+      type: "chart",
+      kind: "line",
+      series: [
+        { name: "empty", color: "blue", points: [] },
+        { name: "one", color: "orange", points: [{ label: "Jan", value: 25 }] },
+      ],
+    };
+    act(() => root.render(<ExtensionChart item={raggedSingle} />));
+    expect(svg().querySelectorAll("circle")).toHaveLength(1);
+
+    act(() => root.render(<ExtensionChart item={{ ...raggedSingle, kind: "area", stacked: true }} />));
+    expect(svg().querySelectorAll("circle")).toHaveLength(1);
   });
 });

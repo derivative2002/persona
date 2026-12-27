@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -63,7 +65,7 @@ func TestLookGitHubCLINone(t *testing.T) {
 func TestLookGitHubCLIRemembersUntilChanged(t *testing.T) {
 	dir := t.TempDir()
 	count := filepath.Join(t.TempDir(), "count")
-	p := writeGh(t, dir, "echo x >> "+count+"\n"+otherGh)
+	p := writeGh(t, dir, "echo x >> "+shellQuote(count)+"\n"+otherGh)
 	t.Setenv("PATH", dir)
 	for range 3 {
 		if _, err := lookGitHubCLI(); !errors.Is(err, errNotGitHubCLI) {
@@ -83,8 +85,12 @@ func TestLookGitHubCLIRemembersUntilChanged(t *testing.T) {
 func TestLookGitHubCLIKeepsOnlyAnswersFromARun(t *testing.T) {
 	ranDir, failedDir := t.TempDir(), t.TempDir()
 	ran := writeGh(t, ranDir, otherGh)
-	// Executable but neither a binary nor a script with #!: the exec itself fails (ENOEXEC).
+	// Executable but neither a binary nor a script with #!: the exec itself fails (ENOEXEC; on Windows, which finds only
+	// gh.exe, ERROR_BAD_EXE_FORMAT).
 	failed := filepath.Join(failedDir, "gh")
+	if runtime.GOOS == "windows" {
+		failed += ".exe"
+	}
 	if err := os.WriteFile(failed, []byte("not a program\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -109,13 +115,13 @@ func TestGhTokenSkipsAnotherGh(t *testing.T) {
 	ctx := context.Background()
 	other, real := t.TempDir(), t.TempDir()
 	ran := filepath.Join(t.TempDir(), "ran")
-	writeGh(t, other, `[ "$1" = auth ] && touch `+ran+"\n"+otherGh)
+	writeGh(t, other, `[ "$1" = auth ] && touch `+shellQuote(ran)+"\n"+otherGh)
 	t.Setenv("PATH", other)
 	var re *rpc.Error
 	if _, err := ghToken(ctx, ""); !errors.As(err, &re) || re.Code != proto.CodeNoGh {
 		t.Fatalf("only another gh: %v", err)
 	}
-	if _, err := ghRun(ctx, t.TempDir(), ghVersionTimeout, "pr", "view"); !errors.As(err, &re) || re.Code != proto.CodeNoGh {
+	if _, err := gitops.New(gitopsDeps{}).GhRun(ctx, t.TempDir(), ghVersionTimeout, "pr", "view"); !errors.As(err, &re) || re.Code != proto.CodeNoGh {
 		t.Fatalf("ghRun with only another gh: %v", err)
 	}
 	if _, err := os.Stat(ran); err == nil {

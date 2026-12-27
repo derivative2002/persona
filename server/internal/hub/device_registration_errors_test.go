@@ -59,8 +59,7 @@ func TestDeviceRegistrationSaveFailure(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		req := httptest.NewRequest("POST", "/api/v1/devices", strings.NewReader(body))
 		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		req.Header.Set("Accept-Language", string(lang))
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Accept-Language": {string(lang)}}
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 		var out map[string]any
@@ -101,8 +100,7 @@ func TestLiveActivityRegistrationSaveFailure(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		req := httptest.NewRequest("POST", "/api/v1/devices/phone/live-activity", strings.NewReader(body))
 		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		req.Header.Set("Accept-Language", string(lang))
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Accept-Language": {string(lang)}}
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 		var out map[string]any
@@ -140,8 +138,7 @@ func TestRetiredRegistrationAsksTheAppToRegisterAgain(t *testing.T) {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
 			req.RemoteAddr = "127.0.0.1:12345"
-			req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-			req.Header.Set("Accept-Language", string(lang))
+			req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Accept-Language": {string(lang)}}
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, req)
 			var out map[string]any
@@ -159,7 +156,7 @@ func TestLiveActivityRegistrationWriteContext(t *testing.T) {
 	for _, mode := range []string{"cancel", "request deadline", "store timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newTestHub(t)
-			h.live.storeTimeout = 20 * time.Millisecond
+			h.live.SetStoreTimeout(20 * time.Millisecond)
 			mux := http.NewServeMux()
 			h.live.routes(mux)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -244,11 +241,11 @@ func TestRegistrationBackgroundWritesKeepRunning(t *testing.T) {
 	}
 	deviceLogs := logs.Len()
 	h.live.update("phone", func(v *db.LiveActivity) { v.PushToStartToken = "new-token" })
-	if h.live.rows["phone"].PushToStartToken != "new-token" {
+	if r, _ := h.live.Row("phone"); r.PushToStartToken != "new-token" {
 		t.Fatal("background token update stopped")
 	}
 	select {
-	case <-h.live.signal:
+	case <-h.live.Signal():
 	default:
 		t.Fatal("background update did not signal")
 	}

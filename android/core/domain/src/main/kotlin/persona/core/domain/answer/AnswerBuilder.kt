@@ -75,7 +75,7 @@ object AnswerBuilder {
         action: AnswerAction,
         draft: AnswerDraft = AnswerDraft(),
         context: AnswerContext = AnswerContext(),
-    ): AnswerResult = if (interaction.answerLocked || interaction.isSupervisorHeld) AnswerResult(allowed = false, draft = draft)
+    ): AnswerResult = if (interaction.answerLocked || interaction.isSupervisorHeld || interaction.isTerminalOnly) AnswerResult(allowed = false, draft = draft)
         else AnswerAdapters.current().build(interaction, action, draft, context)
 }
 
@@ -254,6 +254,7 @@ internal object KotlinAnswerBuilder {
         } else null
         if (action == AnswerAction.Deny && draft.message.length > 4000) return blocked()
         if (context.entry == AnswerEntry.Notification && policyId == ApprovalAction.ChooseOption) {
+            if (interaction.hasOptionPreview) return blocked()
             val validOption = when (action) {
                 AnswerAction.PickOption -> draft.optionIndex in 0 until minOf(
                     policy.maxOptions!!, interaction.questions.orEmpty().single().options.size)

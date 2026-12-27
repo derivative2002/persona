@@ -61,6 +61,7 @@ func deletedConversationEvent(machine, id string) proto.ConversationDeletedEvent
 }
 
 func (h *Hub) conversationDeletedPush(m *Machine, id string) {
+	h.sessionCache.Invalidate(m.cfg.ID, id)
 	key := [2]string{m.cfg.ID, id}
 	owner := h.machineOwner(m.cfg.ID)
 	h.mu.Lock()
@@ -190,6 +191,7 @@ func (h *Hub) acceptConversationDeletionReply(manager string, r *http.Request, r
 	row := proto.Session{MachineID: m.cfg.ID, SessionID: id, Assistant: true, Status: proto.StatusOffline, Title: i18n.T(h.requestLang(r), "assistant-conversation_delete.deleted")}
 	row.SetDeleted(true)
 	m.rememberConversationDeleted(row)
+	h.listCache.RecentStarts().Forget(m.cfg.ID, id)
 	h.conversationDeletedPush(m, id)
 	h.broadcastSessions(m, m.keptSessions())
 	return nil

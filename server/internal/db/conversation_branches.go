@@ -10,7 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -59,6 +60,7 @@ type ConversationBranchSnapshot struct {
 	FeedIDs        []proto.FeedID
 	SourceHistory  string
 	Items          []proto.Item
+	Omitted        int // how many more there were in the middle of Items
 	CreatedAt      time.Time
 }
 
@@ -69,7 +71,7 @@ type ArchivedBranchItem struct {
 }
 
 // CreatePendingBranch writes a pre-rewind snapshot in state='pending', bounding item count to
-// MaxBranchSnapshotItems (head + tail with partial=true) and each item payload via conversationlog.Bound.
+// MaxBranchSnapshotItems (head + tail with partial=true) and each item payload via logread.Bound.
 func (d *DB) CreatePendingBranch(ctx context.Context, snap ConversationBranchSnapshot) (ConversationBranch, error) {
 	if snap.ID == "" || snap.GroupID == "" || snap.MachineID == "" || snap.SessionID == "" || snap.ReplacedItemID == "" {
 		return ConversationBranch{}, errors.New("invalid conversation branch snapshot")
@@ -86,8 +88,8 @@ func (d *DB) CreatePendingBranch(ctx context.Context, snap ConversationBranchSna
 	}
 
 	items := snap.Items
-	partial := false
-	totalCount := len(items)
+	partial := snap.Omitted > 0
+	totalCount := len(items) + snap.Omitted
 	if len(items) > MaxBranchSnapshotItems {
 		half := MaxBranchSnapshotItems / 2
 		trimmed := make([]proto.Item, 0, MaxBranchSnapshotItems)
@@ -97,7 +99,7 @@ func (d *DB) CreatePendingBranch(ctx context.Context, snap ConversationBranchSna
 		partial = true
 	}
 
-	bounded := make([]conversationlog.Item, 0, len(items))
+	bounded := make([]logwire.Item, 0, len(items))
 	nextSeq := 1
 	for _, it := range items {
 		if it.Fold != nil {
@@ -112,7 +114,7 @@ func (d *DB) CreatePendingBranch(ctx context.Context, snap ConversationBranchSna
 		if it.ID == "" {
 			continue
 		}
-		row, err := conversationlog.Bound(it)
+		row, err := logread.Bound(it)
 		if err != nil {
 			return ConversationBranch{}, err
 		}
@@ -225,6 +227,12 @@ func (d *DB) CommitBranch(ctx context.Context, branchID proto.BranchID) (Convers
 			if err := json.Unmarshal(feedRaw, &out.FeedIDs); err != nil {
 				return err
 			}
+		}
+		// A committed historical branch is an authoritative rewrite: advance the conversation's
+		// causal epoch in the same transaction so cards written for the replacement carry a newer
+		// epoch than the retracted tail.
+		if err := advanceFeedCausalRewriteTx(ctx, tx, sid, 0); err != nil {
+			return err
 		}
 		// Keep at most MaxConversationBranches committed branches per conversation (oldest pruned first; CASCADE deletes items).
 		if _, err := tx.Exec(ctx, `DELETE FROM conversation_branches
@@ -470,7 +478,7 @@ func (d *DB) FeedRowsByIDs(ctx context.Context, conversation string, ids []proto
 	if len(rawIDs) == 0 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT id, conversation, at, kind, ref, body
+	rows, err := d.pool.Query(ctx, `SELECT `+feedColumns+`
 		FROM assistant_feed
 		WHERE conversation = $1 AND id = ANY($2)
 		ORDER BY at ASC, id ASC`, conversation, rawIDs)

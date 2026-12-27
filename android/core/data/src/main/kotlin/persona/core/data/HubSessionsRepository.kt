@@ -258,7 +258,24 @@ class HubSessionsRepository(
         return transport.sessionCounts(filter)
     }
 
+    override suspend fun searchAgentSessions(
+        query: String,
+        limit: Int,
+        includeArchived: Boolean,
+    ): AgentSearchResult? = transport.searchAgentSessions(query, limit, includeArchived)?.let { rows ->
+        AgentSearchResult(sessions = rows, coveredNamespaces = setOf(null))
+    }
+
     override suspend fun refresh() = request { epoch, filter -> firstPage(epoch, filter) }
+
+    override fun requestSessionChanges() {
+        // Fold a return to a visible page into any pending list hints. Offline and initial loads
+        // already reconcile on connection, and legacy hubs push the full list.
+        if (connection.state.value == ConnectionState.Online && mutableListStatus.value.loaded &&
+            "sessions_list" in connection.lastHello?.features.orEmpty()) {
+            invalidations.trySend(ListInvalidation(""))
+        }
+    }
 
     private suspend fun firstPage(epoch: Long, filter: SessionListFilter) {
         if (filter.requiresCompleteMembership) {
@@ -659,7 +676,7 @@ class HubSessionsRepository(
         if (optimistic.isEmpty()) rows else rows.map(::applyOptimistic)
 
     private fun clearOptimisticForRow(row: Session, upToVersion: Long? = null): Boolean {
-        if (row.waiting != null) return false
+        if (row.unlisted || row.waiting != null) return false
         val existing = optimistic[row.key] ?: return false
         val authoritativeIds = row.undelivered.orEmpty().mapTo(HashSet()) { it.id.lowercase() }
         val remaining = existing.filterNot { entry ->
@@ -752,7 +769,7 @@ class HubSessionsRepository(
         lock.withLock {
             var changed = false
             for (row in rows) {
-                if (row.waiting != null) continue
+                if (row.unlisted || row.waiting != null) continue
                 val existing = optimistic[row.key] ?: continue
                 val authoritativeIds = row.undelivered.orEmpty().mapTo(HashSet()) { it.id.lowercase() }
                 val remaining = existing.filterNot { entry ->

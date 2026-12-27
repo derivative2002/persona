@@ -1,18 +1,12 @@
 package persona.feature.chat
 
 import androidx.annotation.StringRes
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
-import androidx.compose.runtime.remember
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementVisibility
-import persona.core.designsystem.LocalWindowLayout
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
-import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.UIPlacementRegion
 import persona.core.moduleapi.project
@@ -38,13 +32,14 @@ enum class ConversationHeaderAction(
     val id = UIPlacementID("core/conversation.$placementName")
 }
 
-private val conversationHeader = UIPlacementRegion(
+internal val conversationHeader = UIPlacementRegion(
     UIPlacementRegionID("core/conversation.header"),
-    ConversationHeaderAction.entries.mapTo(mutableSetOf()) { it.id },
+    ConversationHeaderAction.entries.mapTo(linkedSetOf()) { it.id },
+    nativeVisibility = ConversationHeaderAction.entries.associate { it.id to it.defaultVisibility },
 )
 
 /** Both Android window sizes pin New Chat and Topics. Each host supplies the actions it can offer. */
-class ConversationHeaderPlacement(
+class ConversationHeaderPlacement internal constructor(
     private val snapshot: UIPlacementSnapshot?,
     private val form: UIPlacementFormFactor,
 ) {
@@ -60,18 +55,10 @@ class ConversationHeaderPlacement(
     fun pinned(available: Set<ConversationHeaderAction>, room: Int = 4): Set<ConversationHeaderAction> {
         val byId = available.associateBy { it.id }
         val ordered = projection?.entries.orEmpty().mapNotNull { byId[it.id] } + available
-        return ordered.distinct().filter { choice(it) == UIPlacementVisibility.Pinned }
-            .take(minOf(projection?.limit?.coerceAtLeast(0) ?: room, room)).toSet()
+        val candidates = ordered.distinct().filter { choice(it) == UIPlacementVisibility.Pinned }
+        return (projection?.applyLimit(candidates, room) ?: candidates.take(room.coerceAtLeast(0))).toSet()
     }
 
     fun inMore(action: ConversationHeaderAction, pinned: Set<ConversationHeaderAction>): Boolean =
         choice(action) != UIPlacementVisibility.Hidden && action !in pinned
-}
-
-@Composable
-fun rememberConversationHeaderPlacement(): ConversationHeaderPlacement {
-    val source = LocalUIPlacementState.current
-    val snapshot = key(source) { source?.collectAsStateWithLifecycle()?.value?.snapshot }
-    val form = if (LocalWindowLayout.current.regular) UIPlacementFormFactor.Regular else UIPlacementFormFactor.Compact
-    return remember(snapshot, form) { ConversationHeaderPlacement(snapshot, form) }
 }

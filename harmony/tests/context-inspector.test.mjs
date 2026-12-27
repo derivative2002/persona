@@ -14,6 +14,8 @@ test('the client can attribute loaded payloads without asking for more history',
 });
 
 import {stripTypeScriptTypes} from 'node:module';
+import {projectTranscriptRows} from '../entry/src/main/ets/core/Domain.ts';
+import {collaborationCall} from '../entry/src/main/ets/core/CollaborationTranscript.ts';
 import {buildContextInspector,contextPayloadPreview,contextPreviewLimit,contextSegmentLimit,
   registerContextLine,ContextInspection,ContextSource} from '../entry/src/main/ets/core/ContextInspector.ts';
 import {legacyContextTag} from '../entry/src/main/ets/core/WireCompatibility.ts';
@@ -138,11 +140,11 @@ test('ambiguous or missing locators cannot jump, even if the payload is present'
 const conversation=src('components/Conversation.ets');
 const gauge=src('components/ContextUsageGauge.ets');
 const locate=gauge.slice(gauge.indexOf('export function contextLocations'),gauge.indexOf('@ComponentV2')).replace('export function','function');
-const jump=conversation.slice(conversation.indexOf('  private jumpToCardLine('),conversation.indexOf('  private toggleBubbleFold('));
+const jump=conversation.slice(conversation.indexOf('  private jumpToCardLine('),conversation.indexOf('  private openReplyCost('));
 const body=gauge.slice(gauge.indexOf('  private composerOwnerKey()'),gauge.indexOf('  @Builder contextInspectorBuilder()'))
   .replace(/^\s*@Monitor\(.*\)$/gm,'');
 const Host = new Function('ContextInspection','buildContextInspector','registerContextLine','Wire','ScrollAlign','hidesBotmuxSentinel',
-  stripTypeScriptTypes(locate+'class Host {\n'+body+jump+'\nonLocations(){return contextLocations(this.model,this.lines,this.hiddenProcessAnchors)}\nonLocate(id){this.jumpToCardLine(id)}\n}')+'\nreturn Host;')(ContextInspection,buildContextInspector,registerContextLine,
+  stripTypeScriptTypes(locate+'class Host {\n'+body+jump+'\nonLocations(){return contextLocations(this.model,this.lines,this.messages.hiddenProcessAnchors)}\nonLocate(id){this.jumpToCardLine(id)}\n}')+'\nreturn Host;')(ContextInspection,buildContextInspector,registerContextLine,
   {bool:(o,k)=>o[k]===true,number:(o,k)=>o[k]||0},{CENTER:'center'},s=>s==='hidden-marker');
 
 function host() {
@@ -157,12 +159,11 @@ function host() {
   c.model={selected,connected:true,transcriptVersion:1,revisionSessionRow:()=>selected,transcriptItems:()=>{reads++;return data;},
     messages,target:()=> 'thread',repo:()=>{throw new Error('No transport allowed')}};
   c.lines=messages.map(m=>({id:'row-'+m.id,message:m}));
-  c.lineIndexCache={get:(lines,v,mode,id)=>lines.findIndex(l=>l.id===id)};
-  c.hiddenProcessAnchors=new Map();
-  c.scroller={scrollToIndex:(...args)=>scrolls.push(args)};
+  c.messages={lineIndexCache:{get:(lines,v,mode,id)=>lines.findIndex(l=>l.id===id)},hiddenProcessAnchors:new Map()};
+  c.reading={scroller:{scrollToIndex:(...args)=>scrolls.push(args)},readingPrefix:()=>2};
   c.mounted=true;c.active=true;c.model.manager='owner';c.model.generation=1;
   c.model.scope=()=>c.model.manager;c.model.connectionGeneration=()=>c.model.generation;
-  c.environment={reduceMotion:true};c.readingPrefix=()=>2;
+  c.environment={reduceMotion:true};
   return {c,scrolls,reads:()=>reads};
 }
 test('open is explicit, scoped and single-shot; jumps use the current message index and reading prefix',()=>{
@@ -182,7 +183,7 @@ test('open is explicit, scoped and single-shot; jumps use the current message in
 test('the tool locator uses a visible process header, never a stale or removed line',()=>{
   const {c,scrolls}=host();
   c.lines[2]={id:'process:answer'};
-  c.hiddenProcessAnchors.set('message:work','process:answer');
+  c.messages.hiddenProcessAnchors.set('message:work','process:answer');
   c.openContextInspector();
   const tool=c.contextView.top[0];assert.equal(tool.lineId,'process:answer');
   c.lines.splice(2,1);
@@ -242,4 +243,79 @@ test('an oversized tool reply and later outputs share a single retained characte
   assert.equal(v.text.length,6000);assert.equal(v.truncated,true);
   assert.equal(s.weight,3+6001*50);
   assert.equal(s.parts.join('\n\n').length,6000);
+});
+
+function cardFixture(kind, enabled=true, failed=false) {
+  const spawn=kind==='collaboration';
+  const use=spawn ? call('dispatch','mcp__persona__task_spawn',{tier:'review',title:'Review the plan'})
+    : call('wrap','mcp__ccd_turn__wrap_up',{recap:'Plan ready',ask:'Check the dates?',actions:[{label:'Check dates'}]});
+  const receipt=result(use.id,spawn ? '{"session_id":"child","todo_id":"private-receipt"}'
+    : 'Shown in the next-step box. Write your closing answer.');
+  const items=[item('prompt','Make a plan'),use,{...receipt,is_error:failed},
+    item('reply','The plan is ready.',{role:'assistant'})].map((v,i)=>({...v,seq:i+1}));
+  const projected=projectTranscriptRows(items,false,[],'',undefined,undefined,undefined,enabled);
+  const state=host(), {c}=state;
+  c.model.transcriptItems=()=>items;
+  c.lines=projected.map(row=>{
+    const message={role:row.kind,ownerTarget:'thread',text:'',recaps:[]};
+    if(row.kind==='collaboration'){
+      message.itemId=row.step.use.id;
+      message.collaboration=collaborationCall(row.step,row.handle);
+    } else if(row.kind==='next_step'){
+      message.itemId=row.item.id;
+      message.nextStep=row.proposal;
+    } else if(row.kind==='work')message.work=row.work;
+    return {id:'message:'+row.id,message};
+  });
+  return {...state,use,receipt,card:c.lines.find(line=>line.message.role===kind)};
+}
+
+for(const kind of ['collaboration','next_step']){
+  test('the standalone '+kind+' call keeps its own source and jump without its hidden receipt',()=>{
+    const {c,use,receipt,card,scrolls}=cardFixture(kind);
+    assert.ok(card);
+    assert.equal(card.message.itemId,use.id);
+    assert.equal(c.onLocations().get(use.id),card.id);
+    assert.equal(c.onLocations().has(receipt.id),false);
+    c.openContextInspector();
+    const entries=c.contextView.buckets[3].segments.filter(s=>s.itemId===use.id);
+    assert.equal(entries.length,1);
+    assert.equal(entries[0].preview().text,contextPayloadPreview(use.tool_input).text);
+    assert.doesNotMatch(payloads(c.contextView),/private-receipt|Shown in the next-step box/);
+    assert.equal(c.contextView.top[0],entries[0]);
+    c.jumpToContextSource(entries[0]);
+    assert.deepEqual(scrolls,[[c.reading.readingPrefix()+c.lines.indexOf(card),false,'center']]);
+  });
+
+  test('a removed, historical or foreign '+kind+' card cannot supply a jump',()=>{
+    const {c,use,card,scrolls}=cardFixture(kind);
+    assert.ok(card);
+    for(const patch of [{ownerTarget:'another'},{historical:true},{held:true},{supervisionActivity:{}},{localOperation:'local'},
+      {collaboration:undefined,nextStep:undefined}]){
+      c.lines=[{...card,message:{...card.message,...patch}}];
+      assert.equal(c.onLocations().has(use.id),false);
+    }
+    c.lines=[card];c.openContextInspector();
+    const source=c.contextView.top[0];
+    assert.equal(source?.lineId,card.id);
+    c.lines=[];
+    c.jumpToContextSource(source);
+    assert.equal(scrolls.length,0);
+    assert.equal(c.contextOpen,false);
+    c.openContextInspector();
+    assert.equal(c.contextView.top.length,0);
+  });
+}
+
+test('disabled collaboration and failed spawns keep a single ordinary work locator',()=>{
+  for(const [enabled,failed] of [[false,false],[true,true]]){
+    const {c,card,use}=cardFixture('collaboration',enabled,failed);
+    assert.equal(card,undefined);
+    const work=c.lines.find(line=>line.message.role==='work');
+    assert.ok(work);
+    c.openContextInspector();
+    const sources=c.contextView.buckets[3].segments.filter(s=>s.itemId===use.id);
+    assert.equal(sources.length,1);
+    assert.equal(sources[0].lineId,work.id);
+  }
 });

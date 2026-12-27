@@ -16,8 +16,8 @@
     <string name="chat_reanswer_empty">Choose an answer first</string>
     <string name="chat_reanswer_not_sent">Couldn\'t send the new answer to the agent: %1$s</string>
     <string name="chat_reanswer_offline">The assistant is offline. Try again shortly</string>
-    <string name="chat_reanswer_old_hub">This hub can\'t change answers yet. Update the hub first</string>
-    <string name="chat_reanswer_unreachable">Can\'t reach the hub. That action didn\'t go through.</string>
+    <string name="chat_reanswer_old_hub">This Persona server can\'t change answers yet. Update the Persona server first</string>
+    <string name="chat_reanswer_unreachable">Can\'t reach the Persona server. That action didn\'t go through.</string>
     <string name="chat_reanswer_failed">Couldn\'t change the answer: %1$s</string>
     <string name="chat_delegate_looking">Assistant is looking</string>
     <string name="chat_delegate_looking_hint">The assistant is deciding whether it can answer this for you and hasn\'t notified you yet. You can still answer; whichever answer comes first counts.</string>
@@ -31,4 +31,9 @@
     <string name="chat_delegate_recommended">Assistant\'s pick</string>
     <string name="chat_delegate_supervisor_held">Supervisor handling</string>
     <string name="chat_delegate_supervisor_held_hint">The task\'s supervisor decides this card. It will be passed to you if it needs you.</string>
+    <string name="chat_card_answer_in_app">Only %1$s can accept this answer. Open %1$s on your computer or phone.</string>
+    <string name="chat_card_terminal_only">This session can\'t be answered from here. Answer it on the computer.</string>
+    <string name="chat_card_terminal_only_hooks">Review the hooks in the original Codex terminal.</string>
+    <string name="chat_card_questions_title">The agent has several questions</string>
+    <string name="chat_card_stop">Stop</string>
 </resources>

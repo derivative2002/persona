@@ -37,6 +37,8 @@ struct ModelChanges {
         let to: Reply
         /// The refusal's reason when an upstream refusal's fallback names this switch.
         var reason: String?
+        /// The folded refusal record itself so `markReplyModels` still sees fallback evidence after `mark`.
+        var refusal: ModelRefusal?
     }
 
     static func mark(_ lines: [ChatLine]) -> [ChatLine] {
@@ -72,7 +74,7 @@ struct ModelChanges {
                 // including a fallback's later tool call, counts beside the final answer.
                 if line.inFoldedRound { continue }
                 switch line.content {
-                case .supervision, .recaps, .row(.recap): continue
+                case .supervision, .backgroundGroup, .backgroundFold, .backgroundFoldStatus, .recaps, .row(.recap): continue
                 case .row(.notice(let item)):
                     if let r = item.modelRefusal, r.isFallback, let to = Reply(r.fallbackModel) {
                         refusals.append((index, r, to))
@@ -97,6 +99,7 @@ struct ModelChanges {
             for refused in refusals {
                 if let m = marked, marks[m].reason == nil, marks[m].to.equals(refused.to) {
                     marks[m].reason = ModelFallbackText.reason(refused.refusal)
+                    marks[m].refusal = refused.refusal
                     onDivider.insert(refused.index)
                 } else if refused.index > latestLine {
                     // The notice draws the switch itself: the next reply on its model is no change.
@@ -132,16 +135,309 @@ struct ModelChanges {
         var mark = next.next()
         for (index, line) in lines.enumerated() {
             if let change = mark, change.before, change.index == index {
-                out.append(.modelChange(id: change.id, from: change.from.id, to: change.to.id, reason: change.reason))
+                out.append(.modelChange(id: change.id, from: change.from.id, to: change.to.id,
+                                        reason: change.reason, refusalFallback: change.refusal))
                 mark = next.next()
             }
             if !onDivider.contains(index) { out.append(line) }
             if let change = mark, !change.before, change.index == index {
-                out.append(.modelChange(id: change.id, from: change.from.id, to: change.to.id, reason: change.reason))
+                out.append(.modelChange(id: change.id, from: change.from.id, to: change.to.id,
+                                        reason: change.reason, refusalFallback: change.refusal))
                 mark = next.next()
             }
         }
         return out
+    }
+
+    // MARK: Reply model projection (#26534, web `markReplyModels`)
+
+    private struct ReplyEra {
+        var pick: String? = nil
+        var marked: Bool
+        var agent: String?
+    }
+
+    private struct ReplyMark {
+        let anchorIndex: Int
+        let answered: String
+        let turnModel: String?
+        let switched: String?
+        let era: Int
+        var fallback: Bool
+    }
+
+    private static let engineSwitchToRegex = try! NSRegularExpression(
+        pattern: #"<persona-context\b[^>]*\bkind="engine-switch"[^>]*\bto="([^"]+)""#,
+        options: [.caseInsensitive]
+    )
+
+    /// Extracts the destination engine when a user message carries an engine-switch handoff block.
+    private static func engineSwitchTarget(of line: ChatLine) -> String? {
+        #if canImport(PersonaAgentSwitch)
+        if case .engineSwitch(_, let handoff, _, _) = line.content {
+            return handoff.to.rawValue
+        }
+        #endif
+        guard case .row(.user(let item)) = line.content, let text = item.text, text.contains("engine-switch") else {
+            return nil
+        }
+        #if canImport(PersonaAgentSwitch)
+        if let handoff = EngineHandoffExtract.handoff(in: text) {
+            return handoff.to.rawValue
+        }
+        #endif
+        let range = NSRange(text.startIndex..., in: text)
+        guard let m = engineSwitchToRegex.firstMatch(in: text, range: range),
+              m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+
+    private static func isOrchestrated(_ agent: String?, _ pick: String?) -> Bool {
+        agent == "agy" && ModelNames.isOrchestrator(pick)
+    }
+
+    private static let replyWindowSuffixRegex = try! NSRegularExpression(
+        pattern: #"\s*(?:\[\d+(?:\.\d+)?[km]\]|\(\s*\d+(?:\.\d+)?[km]\s+context\s*\))$"#,
+        options: [.caseInsensitive]
+    )
+
+    static func expectedReportedModel(for pick: String?, in reportedModels: [String: String]?) -> String? {
+        guard let reportedModels, !reportedModels.isEmpty else { return nil }
+        let clean = ModelNames.cleanRef(pick)
+        guard !clean.isEmpty else { return nil }
+        let fullRange = NSRange(clean.startIndex..., in: clean)
+        let base = replyWindowSuffixRegex
+            .stringByReplacingMatches(in: clean, range: fullRange, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let direct = reportedModels[clean]?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            return direct
+        }
+        if !base.isEmpty, base != clean,
+           let baseHit = reportedModels[base]?.trimmingCharacters(in: .whitespacesAndNewlines), !baseHit.isEmpty {
+            return baseHit
+        }
+        let cleanLower = clean.lowercased()
+        let baseLower = base.lowercased()
+        for (k, v) in reportedModels {
+            let key = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !val.isEmpty && (key == cleanLower || (!baseLower.isEmpty && key == baseLower)) {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func matchesPickedModel(_ pick: String?, _ answered: String, reportedModels: [String: String]?) -> Bool {
+        if ModelNames.same(pick, answered) { return true }
+        guard let expected = expectedReportedModel(for: pick, in: reportedModels) else { return false }
+        return ModelNames.same(expected, answered)
+    }
+
+    /// Attaches a `ReplyModel` to each finished visible exchange's reply (or finished work line when there are no
+    /// reply words), consumes `model_switch` notices so they never render as messages/notices, and marks mismatches
+    /// against the picked model (`asked` or recorded switch), matching `web/src/lib/model-change.ts` `markReplyModels`.
+    static func markReplyModels(
+        _ lines: [ChatLine],
+        asked: String? = nil,
+        replyModelAgent: String? = nil,
+        activeModelFallback: ModelRefusal? = nil,
+        stale: Bool = false,
+        reportedModels: [String: String]? = nil
+    ) -> [ChatLine] {
+        var out = lines
+        var consumedSwitches: Set<Int> = []
+
+        // Locate the latest engine-switch boundary so `replyModelAgent` only applies after it (matching Web).
+        var latestEngineStart: Int? = nil
+        for index in lines.indices where !lines[index].inFoldedRound {
+            if engineSwitchTarget(of: lines[index]) != nil { latestEngineStart = index }
+        }
+
+        var agent: String? = latestEngineStart == nil ? replyModelAgent : nil
+        var eras: [ReplyEra] = [ReplyEra(marked: false, agent: agent)]
+        var marks: [ReplyMark] = []
+        var pending: String? = nil
+        var previous: String? = nil
+        var fallbackTo: String? = nil
+        var latestAnswered = false
+
+        var start = 0
+
+        func finishExchange(_ end: Int) {
+            defer { start = end }
+            guard end > start else { return }
+
+            // Check if this exchange opened with an engine-switch handoff.
+            for index in start..<end where !lines[index].inFoldedRound {
+                if let target = engineSwitchTarget(of: lines[index]) {
+                    agent = (index == latestEngineStart ? replyModelAgent : nil) ?? target
+                    eras.append(ReplyEra(marked: false, agent: agent))
+                    pending = nil
+                    previous = nil
+                    fallbackTo = nil
+                    break
+                }
+            }
+
+            var latestItem: Item?
+            var answerAnchor: Int?
+            var textAnswerAnchor: Int?
+            var workAnchor: Int?
+            var modelChangeIndex: Int?
+            var exchangeIsLive = false
+            var hasExchangeContent = false
+            var refusals: [ModelRefusal] = []
+            var innerSwitches: [String] = []
+
+            for index in start..<end {
+                let line = lines[index]
+                if line.inFoldedRound { continue }
+                switch line.content {
+                case .supervision, .backgroundGroup, .backgroundFold, .backgroundFoldStatus, .recaps, .row(.recap):
+                    continue
+                case .modelChange:
+                    modelChangeIndex = index
+                    if let folded = line.refusalFallback, folded.isFallback, folded.fallbackModel != nil {
+                        refusals.append(folded)
+                    }
+                    continue
+                case .row(.notice(let item)):
+                    if item.isModelSwitch {
+                        pending = item.modelSwitch ?? ""
+                        fallbackTo = nil
+                        consumedSwitches.insert(index)
+                        continue
+                    }
+                    if let r = item.modelRefusal, r.isFallback, r.fallbackModel != nil {
+                        refusals.append(r)
+                    }
+                    continue
+                case .row(.user), .userImages:
+                    hasExchangeContent = true
+                    continue
+                case .row(.assistant):
+                    hasExchangeContent = true
+                    answerAnchor = index
+                    textAnswerAnchor = index
+                case .row(.page):
+                    hasExchangeContent = true
+                    if textAnswerAnchor == nil { answerAnchor = index }
+                case .work(_, _, let live, _, _):
+                    hasExchangeContent = true
+                    if live { exchangeIsLive = true } else { workAnchor = index }
+                case .apiError:
+                    hasExchangeContent = true
+                    continue
+                default:
+                    break
+                }
+                for item in ChatLines.lineItems(line) {
+                    if item.isModelSwitch {
+                        innerSwitches.append(item.modelSwitch ?? "")
+                    } else if item.role == "assistant", Reply.known(item.model) {
+                        if let current = latestItem {
+                            if (item.seq, item.part) >= (current.seq, current.part) { latestItem = item }
+                        } else {
+                            latestItem = item
+                        }
+                    }
+                }
+            }
+
+            guard hasExchangeContent || !refusals.isEmpty || !innerSwitches.isEmpty else { return }
+
+            if hasExchangeContent {
+                if !exchangeIsLive, let answered = latestItem?.model, Reply.known(answered),
+                   let anchor = answerAnchor ?? workAnchor {
+                    latestAnswered = true
+                    var switched: String? = nil
+                    if let p = pending {
+                        switched = p.isEmpty ? nil : p
+                        eras.append(ReplyEra(pick: switched, marked: true, agent: agent))
+                        pending = nil
+                        // A model_switch is drawn on the next reply ("Switched to …"), never as a divider across the chat.
+                        if let mcIdx = modelChangeIndex, lines[mcIdx].refusalReason == nil {
+                            consumedSwitches.insert(mcIdx)
+                        }
+                    } else if let prev = previous,
+                              !ModelNames.same(prev, answered),
+                              bareModel(prev).lowercased() != bareModel(answered).lowercased(),
+                              !isOrchestrated(agent, eras.last?.pick) {
+                        eras.append(ReplyEra(marked: false, agent: agent))
+                    }
+                    if let fb = fallbackTo, !ModelNames.same(fb, answered) { fallbackTo = nil }
+                    marks.append(ReplyMark(anchorIndex: anchor, answered: answered, turnModel: latestItem?.turnModel, switched: switched,
+                                           era: eras.count - 1, fallback: fallbackTo != nil))
+                    previous = answered
+                } else {
+                    latestAnswered = false
+                }
+            }
+
+            for refused in refusals {
+                guard let to = refused.fallbackModel else { continue }
+                if latestAnswered, let lastIdx = marks.indices.last, ModelNames.same(marks[lastIdx].answered, to) {
+                    marks[lastIdx].fallback = true
+                }
+                if refused.scope == "session" { fallbackTo = to }
+            }
+
+            // A switch recorded inside an exchange's own work applies from the next exchange.
+            for inner in innerSwitches {
+                pending = inner
+                fallbackTo = nil
+            }
+        }
+
+        for index in lines.indices {
+            let line = lines[index]
+            if line.inFoldedRound { continue }
+            if case .row(.notice(let item)) = line.content, item.isModelSwitch {
+                finishExchange(index)
+                pending = item.modelSwitch ?? ""
+                fallbackTo = nil
+                consumedSwitches.insert(index)
+                start = index + 1
+                continue
+            }
+            var opening = false
+            if case .row(.user) = line.content { opening = true }
+            if opening || line.startsExchange {
+                finishExchange(index)
+            }
+        }
+        finishExchange(lines.count)
+
+        guard !marks.isEmpty || !consumedSwitches.isEmpty else { return lines }
+
+        let normalizedAsked = asked?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? asked : nil
+        let currentReply = latestAnswered && pending == nil
+        let latestIdx = (currentReply && !stale) ? marks.indices.last : nil
+        let currentFallback: ModelRefusal? = {
+            guard let latestIdx, let fb = activeModelFallback, fb.isFallback,
+                  let target = fb.fallbackModel, ModelNames.same(target, marks[latestIdx].answered) else { return nil }
+            return fb
+        }()
+        let orchestratorAsk = isOrchestrated(agent, normalizedAsked) ? normalizedAsked : nil
+        let fallbackAsk = isOrchestrated(agent, currentFallback?.originalModel) ? currentFallback?.originalModel : nil
+        if currentReply, !eras[eras.count - 1].marked, orchestratorAsk == nil, fallbackAsk == nil {
+            eras[eras.count - 1].pick = normalizedAsked
+        }
+
+        for (idx, m) in marks.enumerated() {
+            let era = eras[m.era]
+            let pick = m.turnModel ?? era.pick ?? (!era.marked && idx == latestIdx ? (fallbackAsk ?? orchestratorAsk) : nil)
+            let orchestrated = isOrchestrated(era.agent, pick)
+            let switched = (m.switched != nil && !orchestrated) ? m.switched : nil
+            let off = pick != nil && !matchesPickedModel(pick, m.answered, reportedModels: reportedModels)
+                && (!orchestrated || m.fallback || (idx == latestIdx && currentFallback != nil))
+            out[m.anchorIndex].replyModel = ReplyModel(answered: m.answered, picked: pick, switched: switched, off: off)
+        }
+
+        if consumedSwitches.isEmpty { return out }
+        return out.enumerated().compactMap { consumedSwitches.contains($0.offset) ? nil : $0.element }
     }
 }
 

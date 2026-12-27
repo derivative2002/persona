@@ -19,9 +19,10 @@ import persona.core.contracts.api.DeliveryState
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.resultUnknown
 import persona.core.designsystem.*
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.sort.resumeCommand
-import persona.core.domain.sort.canSend
+import persona.core.domain.sort.canComposeSession
 
 @Composable
 internal fun ChatStatusSheet(
@@ -32,6 +33,7 @@ internal fun ChatStatusSheet(
     recordedDuration: Long?, notice: String?,
     recovery: ChatStatusRecovery, machine: Machine?, draftSaveError: String?, readOnly: Boolean,
     onOpenSession: ((SessionKey) -> Unit)?,
+    onInspectContext: (() -> Unit)? = null,
 ) {
     val copy = rememberCopy()
     val res = LocalResources.current
@@ -122,7 +124,8 @@ internal fun ChatStatusSheet(
                     Column(Modifier.fillMaxWidth().padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                         Text(composerMessagePreview(message.text), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink)
                         OutboxStatus(message, message.clientMessageId in busyIds,
-                            onAction = onAction?.let { action -> { choice -> action(message, choice) } }, canSend = session?.canSend != false)
+                            onAction = onAction?.let { action -> { choice -> action(message, choice) } },
+                            canSend = canComposeSession(session, machine, readOnly = readOnly))
                         if (message.state.resultUnknown) {
                             Text(stringResource(when (message.state) {
                                 DeliveryState.Verifying -> R.string.chat_status_verifying
@@ -169,6 +172,20 @@ internal fun ChatStatusSheet(
             itemsIndexed(tasks) { index, task ->
                 JGroupItem(GroupPosition.of(index, tasks.size)) {
                     JRow(backgroundTitle(task, stringResource(R.string.chat_status_background_untitled)), leadingIcon = PhIcons.ListChecks)
+                }
+            }
+            if (onInspectContext != null) item {
+                JGroupItem(GroupPosition.Single) {
+                    JRow(
+                        title = stringResource(R.string.chat_context_inspector_open),
+                        subtitle = stringResource(R.string.chat_context_inspector_open_subtitle),
+                        leadingIcon = PersonaIcons.context,
+                        chevron = true,
+                        onClick = {
+                            onDismiss()
+                            onInspectContext()
+                        },
+                    )
                 }
             }
             item {

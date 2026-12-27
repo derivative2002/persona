@@ -4,11 +4,13 @@ Only a rise fails: a file under its baseline passes with a notice, and with a ba
 also held to its count at the merge base. The cases build throwaway trees; one case checks this
 checkout's committed baseline.
 """
+import atexit
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,8 +22,20 @@ import web_font_ratchet as ratchet
 ROOT = Path(__file__).resolve().parents[2]
 
 
+_temp_dirs = []
+
+
+def _cleanup_temp_dirs():
+    for path in _temp_dirs:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_cleanup_temp_dirs)
+
+
 def tree(files, baseline=None):
     root = Path(tempfile.mkdtemp(prefix="font-ratchet-"))
+    _temp_dirs.append(root)
     for rel, text in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,23 +102,23 @@ class UpdateTests(unittest.TestCase):
     def test_update_lowers_and_drops_files_without_sizes(self):
         root = tree({"web/src/a.tsx": "text-[13px]", "web/src/b.tsx": "text-xs"}, {"web/src/a.tsx": 3, "web/src/b.tsx": 1})
         self.assertEqual(ratchet.update(root), [])
-        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text()), {"web/src/a.tsx": 1})
+        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text(encoding="utf-8")), {"web/src/a.tsx": 1})
 
     def test_update_refuses_to_raise_or_add(self):
         root = tree({"web/src/a.tsx": "text-[13px] text-[12px]", "web/src/n.tsx": "text-[13px]"}, {"web/src/a.tsx": 1})
         refusals = ratchet.update(root)
         self.assertEqual(len(refusals), 2)
-        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text()), {"web/src/a.tsx": 1})
+        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text(encoding="utf-8")), {"web/src/a.tsx": 1})
 
     def test_update_lets_a_split_file_take_what_the_old_one_lost(self):
         root = tree({"web/src/a.tsx": "text-[13px]", "web/src/n.tsx": "text-[13px] text-[12px]"}, {"web/src/a.tsx": 3})
         self.assertEqual(ratchet.update(root), [])
-        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text()), {"web/src/a.tsx": 1, "web/src/n.tsx": 2})
+        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text(encoding="utf-8")), {"web/src/a.tsx": 1, "web/src/n.tsx": 2})
 
     def test_update_refuses_a_new_file_that_takes_more_than_was_lost(self):
         root = tree({"web/src/a.tsx": "text-[13px]", "web/src/n.tsx": "text-[13px] text-[12px] text-[11px]"}, {"web/src/a.tsx": 3})
         self.assertEqual(len(ratchet.update(root)), 1)
-        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text()), {"web/src/a.tsx": 3})
+        self.assertEqual(json.loads((root / ratchet.BASELINE_REL).read_text(encoding="utf-8")), {"web/src/a.tsx": 3})
 
     def test_update_does_not_create_a_baseline(self):
         with self.assertRaises(ratchet.FontError):
@@ -113,7 +127,7 @@ class UpdateTests(unittest.TestCase):
     def test_a_broken_baseline_is_an_error(self):
         root = tree({"web/src/a.tsx": ""})
         (root / ratchet.BASELINE_REL).parent.mkdir(parents=True, exist_ok=True)
-        (root / ratchet.BASELINE_REL).write_text("[1]")
+        (root / ratchet.BASELINE_REL).write_text("[1]", encoding="utf-8")
         with self.assertRaises(ratchet.FontError):
             ratchet.check(root)
 
@@ -145,7 +159,7 @@ class MergeBaseTests(unittest.TestCase):
             os.environ["CI_BASE_SHA"] = self._saved_base
 
     def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True,
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, encoding="utf-8",
                               timeout=30).stdout.strip()
 
     def write(self, rel, text):
@@ -190,7 +204,7 @@ class MergeBaseTests(unittest.TestCase):
         self.write("web/src/part.tsx", "text-[13px]")
         self.assertEqual(len(ratchet.check(self.root, base="origin/main")), 1)  # no entry yet: it starts at zero
         self.assertEqual(ratchet.update(self.root), [])
-        self.assertEqual(json.loads((self.root / ratchet.BASELINE_REL).read_text()), {"web/src/part.tsx": 1})
+        self.assertEqual(json.loads((self.root / ratchet.BASELINE_REL).read_text(encoding="utf-8")), {"web/src/part.tsx": 1})
         self.assertEqual(ratchet.check(self.root, base="origin/main"), [])
 
     def test_without_a_base_only_the_baseline_holds(self):
@@ -238,7 +252,7 @@ class CheckoutTests(unittest.TestCase):
         counts = ratchet.scan(ROOT)
         self.assertEqual({path: counts.get(path, 0) for path in targets}, {path: 0 for path in targets})
         for path in targets:
-            text = (ROOT / path).read_text()
+            text = (ROOT / path).read_text(encoding="utf-8")
             self.assertNotIn("text-[11px]", text)
             self.assertNotIn("text-[11.5px]", text)
             self.assertNotIn("text-[12px]", text)

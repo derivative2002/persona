@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -195,6 +196,7 @@ func TestProfileGroupWritersDirectionAndRotation(t *testing.T) {
 			s := groupManager(t, st)
 			f := newFakeHub().withMachine()
 			var writes, sides []string
+			guarded := map[string]int64{} // the rows a write compares besides the profile
 			var lose func(*g.Trace)
 			var privateCheck func()
 			switch mode {
@@ -234,12 +236,12 @@ func TestProfileGroupWritersDirectionAndRotation(t *testing.T) {
 				sides = []string{archivedKey, mainHandoffKey}
 				writes = []string{settings.ProfileKey, archivedKey, mainHandoffKey}
 				lose = func(p *g.Trace) {
-					if old, err := s.rotateMainIfIdle(p.Context(t.Context()), now, &mainRotationHistory{}); old != "" || !errors.Is(err, settings.ErrProfileConflict) {
+					if old, err := s.mainConversation().RotateIfIdle(p.Context(t.Context()), now, &mainchat.RotationHistory{}); old != "" || !errors.Is(err, settings.ErrProfileConflict) {
 						t.Fatalf("rotation returned %q,%v", old, err)
 					}
 				}
 				privateCheck = func() {
-					if s.isArchived(row.SessionID) || s.loadHandoff(t.Context()).From != "older" {
+					if s.isArchived(row.SessionID) || leftMainHandoff(t, s).From != "older" {
 						t.Fatal("refused rotation archived the active main or replaced its handoff")
 					}
 				}
@@ -257,7 +259,7 @@ func TestProfileGroupWritersDirectionAndRotation(t *testing.T) {
 				if !s.isArchived("old") || s.directionOf(g.Other) == nil {
 					t.Fatal("could not prime archive and directions")
 				}
-				sides = []string{archivedKey, directionsKey, supervisionRolesKey}
+				sides, guarded = []string{archivedKey, directionsKey, supervisionRolesKey}, map[string]int64{archivedKey: g.ReadRow(t, st, archivedKey).Rev, deletedConversationsKey: 0}
 				lose = func(p *g.Trace) { p.Refusal(t, s, "POST", g.Root+"/conversations/"+g.Other+"/archive", "") }
 				privateCheck = func() {
 					if s.isArchived(g.Other) || s.directionOf(g.Other).RoleInEffect != "" {
@@ -266,7 +268,11 @@ func TestProfileGroupWritersDirectionAndRotation(t *testing.T) {
 				}
 			}
 			before := primeGroupCache(t, s)
-			g.LosingWriter(t, st, groupManager(t, st), "server", map[string]int64{settings.ProfileKey: g.ReadRow(t, st, settings.ProfileKey).Rev}, writes, sides, lose)
+			guarded[settings.ProfileKey] = g.ReadRow(t, st, settings.ProfileKey).Rev
+			g.LosingWriter(t, st, groupManager(t, st), "server", guarded, writes, sides, lose)
+			if _, archive := guarded[archivedKey]; archive { // a guarded write that lost expires the profile it read (#31313)
+				before.Generation, before.At = before.Generation+1, time.Time{}
+			}
 			before.AssertUnchanged(t, groupCache(t, s))
 			privateCheck()
 		})

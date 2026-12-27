@@ -35,6 +35,7 @@ import persona.core.designsystem.JAction
 import persona.core.designsystem.JMenu
 import persona.core.moduleapi.SecondaryAction.TaskFind
 import persona.core.moduleapi.SecondaryAction.TaskOpen
+import persona.core.moduleapi.SecondaryAction.TaskWorkspace
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.contracts.api.CoreTaskFilter
@@ -167,7 +168,9 @@ fun CoreTasksScreen(
     onOpenTask: (TaskAddress) -> Unit,
     onBack: (() -> Unit)?,
     onOpenPersonalTodos: (() -> Unit)? = null,
+    onOpenTaskWorkspace: (() -> Unit)? = null,
     initialCreateOpen: Boolean = false,
+    selectedTask: TaskAddress? = null,
     modifier: Modifier = Modifier,
 ) {
     val listRead by controller.store.list.collectAsStateWithLifecycle()
@@ -233,6 +236,20 @@ fun CoreTasksScreen(
             }
         },
     ) {
+        if (onOpenTaskWorkspace != null && placement.shown(TaskWorkspace)) {
+            item(key = "core-tasks-workspace-entry") {
+                JGroupItem(GroupPosition.Single) {
+                    JRow(
+                        title = stringResource(R.string.agents_tasks_kernel_workspace_title),
+                        leadingIcon = PersonaIcons.workflow,
+                        onClick = onOpenTaskWorkspace,
+                        chevron = true,
+                        modifier = Modifier.testTag("core-tasks-open-workspace"),
+                    )
+                }
+                Spacer(Modifier.height(Tokens.Space.s))
+            }
+        }
         item(key = "core-tasks-filters") {
             CoreTasksFilterStrip(
                 selected = filter,
@@ -267,6 +284,7 @@ fun CoreTasksScreen(
             openPlacement = placement.choice(TaskOpen),
             canWrite = access.canWrite,
             canSearchRemote = canSearchRemote,
+            selectedTask = selectedTask,
             onOpenTask = onOpenTask,
             onRefresh = { scope.launch { controller.refresh() } },
             onLoadMore = { scope.launch { controller.loadNextPage() } },
@@ -327,6 +345,7 @@ private fun LazyListScope.coreTasksBody(
     openPlacement: UIPlacementVisibility,
     canWrite: Boolean,
     canSearchRemote: Boolean,
+    selectedTask: TaskAddress?,
     onOpenTask: (TaskAddress) -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
@@ -394,9 +413,15 @@ private fun LazyListScope.coreTasksBody(
     }
     item(key = "core-tasks-list-gap") { Spacer(Modifier.height(Tokens.Space.m)) }
     rows.forEachIndexed { index, row ->
+        val address = TaskAddress(row)
         item(key = "core-task-${row.manager.raw}-${row.id.raw}") {
             JGroupItem(GroupPosition.of(index, rows.size)) {
-                CoreTaskListRow(row = row, openPlacement = openPlacement, onClick = { onOpenTask(TaskAddress(row)) })
+                CoreTaskListRow(
+                    row = row,
+                    openPlacement = openPlacement,
+                    selected = selectedTask == address,
+                    onClick = { onOpenTask(address) },
+                )
             }
         }
     }
@@ -432,18 +457,22 @@ private fun LazyListScope.coreTasksBody(
 private fun CoreTaskListRow(
     row: TaskSummary,
     openPlacement: UIPlacementVisibility,
+    selected: Boolean = false,
     onClick: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
-    val status = TasksKernelFormat.phaseStatus(row.phase)
-    val terminal = TasksKernelFormat.isTerminal(row.phase)
+    val phase = TasksKernelFormat.effectivePhase(row)
+    val status = TasksKernelFormat.phaseStatus(row)
+    val terminal = TasksKernelFormat.isTerminal(row)
     val waitText = TasksKernelFormat.waitSummary(row.wait)?.text()
-    val updated = TasksKernelFormat.formatTimestamp(row.updatedAt)
+    val scopeLabel = TasksKernelFormat.scopeLabel(row)
+    val updated = TasksKernelFormat.formatTimestamp(TasksKernelFormat.activityTimestamp(row))
     val statusLabel = TasksKernelFormat.statusText(row).text()
     val direct = openPlacement == UIPlacementVisibility.Pinned
     JRow(
         onClick = onClick.takeIf { direct },
         chevron = direct,
+        selected = selected,
         trailing = if (openPlacement == UIPlacementVisibility.More) ({
             var open by remember { mutableStateOf(false) }
             Box {
@@ -455,7 +484,7 @@ private fun CoreTaskListRow(
     ) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.Top) {
             JIcon(
-                icon = TasksKernelFormat.phaseIcon(row.phase),
+                icon = TasksKernelFormat.phaseIcon(row),
                 contentDescription = null,
                 tint = palette.status(status).dot,
                 modifier = Modifier.padding(top = Tokens.Space.xxs),
@@ -464,7 +493,7 @@ private fun CoreTaskListRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                 Text(
                     text = row.title.raw,
-                    style = if (row.phase == persona.core.contracts.generated.CoreTaskPhase.NeedsYou) {
+                    style = if (phase == persona.core.contracts.generated.CoreTaskPhase.NeedsYou) {
                         PersonaTheme.type.bodyStrong
                     } else {
                         PersonaTheme.type.body
@@ -487,6 +516,18 @@ private fun CoreTaskListRow(
                     horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
                 ) {
                     JTag(text = statusLabel, status = status)
+                    if (scopeLabel != null) {
+                        Text(
+                            text = scopeLabel,
+                            style = PersonaTheme.type.micro,
+                            color = palette.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("core-task-row-scope-${row.id.raw}"),
+                        )
+                    }
                     if (updated.isNotEmpty()) {
                         Text(
                             text = updated,

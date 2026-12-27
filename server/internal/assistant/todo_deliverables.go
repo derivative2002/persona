@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -113,7 +114,7 @@ func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) t
 		if pending || len(words) == 0 || words[len(words)-1].TS.Before(a.LinkedAt) {
 			continue
 		}
-		if text := readSourceReply(ctx, busTranscript{s: s, machine: a.MachineID, session: a.SessionID}, words); text != "" {
+		if text := readSourceReply(ctx, channelpace.NewTranscript(s.call, a.MachineID, a.SessionID), words); text != "" {
 			out.Sources = append(out.Sources, assistantwire.TodoClosingProducts{Text: text, MachineID: wireids.MachineID(a.MachineID), SessionID: wireids.SessionID(a.SessionID), Cwd: a.Cwd})
 		}
 	}
@@ -121,7 +122,7 @@ func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) t
 }
 
 func (s *Service) todoDeliverableRoutes() {
-	s.handle("GET /api/v1/todos/{id}/deliverables", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("GET /api/v1/todos/{id}/deliverables", assistantwire.RouteTaskDeliverables, func(w http.ResponseWriter, r *http.Request) {
 		// Unlike the ordinary scoped summary, final transcript words require the owner's full device role.
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("full device role required"))

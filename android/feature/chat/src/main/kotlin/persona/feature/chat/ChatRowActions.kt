@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import android.content.res.Resources
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import persona.core.contracts.Item
@@ -51,7 +52,16 @@ internal class ChatRowActions(
     val onRetryEmpty: ((String) -> Unit)? = null,
     /** The one trailing [ChatLine.EmptyResponse] allowed to offer Retry (see [emptyRetryLine]); null: none does. */
     val emptyRetryLineId: String? = null,
+    /** Safe "Compact and send again" recovery on the newest image-limit or context-too-long error card (#13045, #24951). */
+    val compactResend: CompactResendAction? = null,
+    /** The HTML page of a `visualization` item; null where none can be read. */
+    val page: (suspend (Item) -> String)? = null,
+    /** The conversation's items as they are when an action runs, for the pages its reply shows. */
+    val items: () -> List<Item> = { emptyList() },
 ) {
+    /** [words] of the message [target] for a copy, a share or a context. */
+    fun withPages(words: String, target: MessageTarget, resources: Resources) = withPageNames(words, target.starItem, items(), resources)
+
     /** Opens the viewer on the conversation's pictures at [item]; a picture not among them opens alone. */
     fun openPicture(item: Item) {
         val all = pictures()
@@ -109,8 +119,11 @@ internal fun chatViewerImage(session: SessionKey, item: Item, repository: ChatRe
 }
 
 /** Every picture of the conversation in order: what the agent showed, the tools' screenshots, the photos it got. */
-internal fun chatViewerImages(session: SessionKey, items: List<Item>, repository: ChatRepository?, description: String = ""): List<ViewerImage> =
-    items.filter { it.kind == "image" && it.image != null }.map { chatViewerImage(session, it, repository, description) }
+internal fun chatViewerImages(session: SessionKey, items: List<Item>, repository: ChatRepository?, description: String = ""): List<ViewerImage> {
+    val hidden = persona.core.domain.WithdrawnMessages.hiddenItemIds(items)
+    return items.filter { it.kind == "image" && it.image != null && it.id !in hidden }
+        .map { chatViewerImage(session, it, repository, description) }
+}
 
 /** The image viewer to show: [images] from [index]. */
 internal data class ViewerRequest(val images: List<ViewerImage>, val index: Int)

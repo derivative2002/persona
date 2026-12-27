@@ -6,6 +6,8 @@
 // The languages are the directories under ./locales: each holds its namespace files and _meta.json (its own name, the language subtags it is picked for). Adding a language is adding a
 // directory; nothing here lists them (docs/protocol/i18n.md "Adding a language").
 
+import { pieceStyles, restStyles } from "../lib/rest-styles";
+
 /** A language code: a directory under ./locales (zh-Hans, en, ja…). */
 export type Lang = string;
 export type LangPreference = "system" | Lang;
@@ -40,7 +42,9 @@ export const LANG_MATCHES: Record<string, Lang> = Object.fromEntries(
   LANGS.flatMap((l) => META[l].matches.map((m) => [m.toLowerCase(), l] as const)),
 );
 
-const PREF_KEY = "persona.language";
+export const LANGUAGE_KEY = "persona.language";
+export const DEFAULT_LANGUAGE_PREFERENCE = "system";
+export const savedLanguagePreference = () => localStorage.getItem(LANGUAGE_KEY);
 
 /** docs/protocol/i18n.md: a tag's language subtag picks the language whose _meta.json lists it (any Chinese, Traditional too,
  *  is zh-Hans); a language the client has no catalog for falls back to en. */
@@ -57,15 +61,15 @@ export function systemLanguage(): Lang {
 
 export function languagePreference(): LangPreference {
   try {
-    const v = localStorage.getItem(PREF_KEY);
-    return v && LANGS.includes(v) ? v : "system";
+    const saved = savedLanguagePreference();
+    return saved && LANGS.includes(saved) ? saved : DEFAULT_LANGUAGE_PREFERENCE;
   } catch {
-    return "system";
+    return DEFAULT_LANGUAGE_PREFERENCE;
   }
 }
 
 export function preferredLanguage(pref: LangPreference = languagePreference()): Lang {
-  return pref === "system" ? systemLanguage() : pref;
+  return pref === DEFAULT_LANGUAGE_PREFERENCE ? systemLanguage() : pref;
 }
 
 type Catalog = Record<string, string>;
@@ -189,7 +193,15 @@ export function i18nEarly(): Promise<void> | undefined {
 export function i18nRest(): Promise<void> | undefined {
   const parts = pending;
   if (!parts || parts.rest) return parts?.rest;
-  const fetchRest = restLoaders[lang];
+  // The whole stylesheet is asked for with it (lib/rest-styles.ts). What waits for the words gives it a moment more, but
+  // never fails for want of it.
+  const fetchRest = () => {
+    void restStyles();
+    return restLoaders[lang]().then(async (module) => {
+      await pieceStyles();
+      return module;
+    });
+  };
   return (parts.rest = Promise.all([
     loadEarly(parts),
     parts.gate ? parts.gate.then(() => parts.call === initCalls ? fetchRest() : undefined) : fetchRest(),
@@ -219,8 +231,8 @@ Object.assign(globalThis, { __personaI18nEarly: i18nEarly, __personaI18nRest: i1
 /** Saves the choice; when it changes the language the page reloads in it (no t() result is cached past a reload). */
 export function setLanguagePreference(pref: LangPreference, reload = () => location.reload()) {
   try {
-    if (pref === "system") localStorage.removeItem(PREF_KEY);
-    else localStorage.setItem(PREF_KEY, pref);
+    if (pref === DEFAULT_LANGUAGE_PREFERENCE) localStorage.removeItem(LANGUAGE_KEY);
+    else localStorage.setItem(LANGUAGE_KEY, pref);
   } catch {
     // storage refused (private mode): the choice lasts this page only
   }

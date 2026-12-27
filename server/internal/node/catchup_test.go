@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,14 +18,16 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testhome"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// hubEnd wires n.peer to a fake hub that records every session.items event.
+// hubEnd wires n.peer to a fake hub that records transcript and live-text events.
 type hubEnd struct {
 	mu      sync.Mutex
 	items   []proto.Item
 	batches []pushed
+	deltas  []string
 }
 
 type pushed struct {
@@ -44,6 +48,12 @@ func (h *hubEnd) got() []proto.Item {
 	return append([]proto.Item(nil), h.items...)
 }
 
+func (h *hubEnd) liveTextEvents() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.deltas...)
+}
+
 func withHub(t *testing.T, n *Node) *hubEnd {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -53,20 +63,25 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 	hub := rpc.New("h", h2nW)
 	end := &hubEnd{}
 	hub.OnEvent = func(event string, params json.RawMessage) {
-		if event != "session.items" {
+		if event != "session.items" && event != "session.delta" {
 			return
 		}
 		var p struct {
 			Items   []proto.Item `json:"items"`
+			Text    string       `json:"text"`
 			History string       `json:"history"`
 			FromSeq int          `json:"from_seq"`
 			ToSeq   int          `json:"to_seq"`
 		}
 		_ = json.Unmarshal(params, &p)
 		end.mu.Lock()
+		defer end.mu.Unlock()
+		if event == "session.delta" {
+			end.deltas = append(end.deltas, p.Text)
+			return
+		}
 		end.items = append(end.items, p.Items...)
 		end.batches = append(end.batches, pushed{len(p.Items), p.History, p.FromSeq, p.ToSeq})
-		end.mu.Unlock()
 	}
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = n.peer.Serve(ctx, h2nR) }()
@@ -74,54 +89,22 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 	return end
 }
 
-// shortTempDir is a temporary directory under /tmp, short enough for the Unix sockets a runner binds under it
-// (<home>/.persona/run/runners/<conversation id>.sock.boot, and the mirror under <HOME>/.cache when that is too long).
-// sun_path holds 108 bytes on Linux and 104 on macOS; t.TempDir() carries the test's name and sits under TMPDIR, which
-// is long on macOS and under the server test runner (/tmp/pst-…/tmp). Like t.TempDir(), its removal must succeed: a
-// process still writing there when the test ends is a failure, not a leftover.
-//
-// Like t.TempDir() too, every directory a test gets is removed by one cleanup, registered at the test's first call:
-// cleanups run last-registered first, and the node fixture calls it before it registers its stop, so the removal runs
-// after the node's conversations have stopped, even for a directory the test asks for later (a second fakeClaudeHome
-// once the node exists). One cleanup per directory removed such a later one first, while the runner of a conversation
-// stopping in it was still writing its exit record there (TestAssistantNewPrivateProfileMustBeSignedIn).
-func shortTempDir(t testing.TB) string {
+// skipPOSIXOnWindows skips, on Windows, a test of what a macOS or Linux node does with a POSIX shell: bash or zsh as
+// the login shell, launchers that are scripts on PATH found by their #! line and executable bit. A Windows node runs
+// launchers, model lists and probes in PowerShell 7 and finds programs by PATHEXT, so the test has nothing to check
+// there, and its fixtures are POSIX scripts that PowerShell would hand to Windows' "Choose an app" dialog (#32726). A
+// bare bash found on PATH may be WSL's System32\bash.exe there, which runs in a Linux distro, and Git Bash splits a
+// script on its command line by its own rules. A test of a fake CLI the node merely runs writes the fake with fakeexe
+// instead, and runs on Windows too.
+func skipPOSIXOnWindows(t testing.TB, what string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		return t.TempDir()
+		t.Skipf("%s: macOS and Linux only, a Windows node runs PowerShell (#32726)", what)
 	}
-	dir, err := os.MkdirTemp("/tmp", "pn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	v, registered := shortTempDirs.LoadOrStore(t, &shortDirs{})
-	dirs := v.(*shortDirs)
-	dirs.mu.Lock()
-	dirs.list = append(dirs.list, dir)
-	dirs.mu.Unlock()
-	if !registered {
-		t.Cleanup(func() {
-			shortTempDirs.Delete(t)
-			dirs.mu.Lock()
-			list := dirs.list
-			dirs.mu.Unlock()
-			for _, dir := range list {
-				if err := os.RemoveAll(dir); err != nil {
-					t.Errorf("shortTempDir cleanup: %v", err)
-				}
-			}
-		})
-	}
-	return dir
 }
 
-// shortTempDirs holds each running test's shortTempDir directories (testing.TB → *shortDirs) until its cleanup.
-var shortTempDirs sync.Map
-
-type shortDirs struct {
-	mu   sync.Mutex
-	list []string
-}
+// shortTempDir keeps the node fixtures' socket paths short; the implementation and its cleanup registry live in testhome.
+func shortTempDir(t testing.TB) string { return testhome.ShortTempDir(t) }
 
 // testNode is a Node as New leaves it: identity.PrepareHome has made its private data directory, <home>/.persona,
 // before anything runs. Every Claude and Codex conversation is hosted by a runner launched with --data-dir (the
@@ -134,31 +117,46 @@ func testNode(t testing.TB) (*Node, string) {
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	writeNodeClaudeSettings(t, n.dir, n.bin)
 	return n, home
 }
 
-// testNodeBeforePrepareHome is testNode with no state directory made in home yet: its data directory is the one
-// identity.DataDir names, <home>/.persona, but nothing is there. Tests that lay out the state directory themselves (a
-// custom PERSONA_HOME, the former name with or without an alias, a link, none at all) start from it.
+// writeNodeClaudeSettings writes the claude- and assistant-settings.json a running node generates (not the hooks
+// plugins, which change how a start loads hooks). A Windows Claude start reads them for its PowerShell policy (#32725).
+func writeNodeClaudeSettings(t testing.TB, dir, bin string) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	files, err := generatedFiles(bin, dir, true)
+	for _, f := range files {
+		if err == nil && strings.HasSuffix(f.Group, "-settings.json") {
+			err = errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, f.Rel), f.Content, 0o600))
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// testNodeBeforePrepareHome leaves the state directory for tests that prepare a custom or aliased home.
 func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	t.Helper()
-	// t.TempDir registers the removal of all the test's temporary directories at its first call, and cleanups run
-	// last-registered first. Called here, before the stop registered below, that removal runs after every conversation
-	// has stopped, whatever directory a test hands its conversations later.
+	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
+	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
-		shellSettled: true, readyPoll: 20 * time.Millisecond}
+		shellSettled: true, readyPoll: 20 * time.Millisecond,
+		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
+		logger: log.New(io.Discard, "", 0)}
+	n.initFileEngines()
+	t.Cleanup(n.listPush.drain)
 	t.Cleanup(n.resumeWait.Wait)
 	t.Cleanup(n.cursor.hooksWait.Wait)
 	t.Cleanup(n.starts.close)
-	// A runner outlives the node that started it (that is how a conversation survives the node's restart), so a
-	// conversation a test leaves running would keep its runner going after the test, writing into home while it is
-	// removed, and after the test binary too. Before home goes, the cache runners close and every runner-hosted
-	// conversation stops, and is waited for. Cleanups the test registers itself run before this one.
+	// Runners survive a node restart. Stop them before the test removes home.
 	t.Cleanup(func() {
 		n.cacheWarmPool().close()
 		n.stopHostedAssistants()
@@ -166,9 +164,15 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	return n, home
 }
 
-// stopHostedAssistants stops every runner-hosted conversation n has, current, spare or retired, and waits until they
-// have exited (stopAndWait). Only those, and only through their runner: the process of a test's fake assistant can be
-// any process (one test gives it its parent's pid), and stopping it directly would signal that process's group.
+// Close admission under the scheduler lock before waiting, including for late runtime callbacks.
+func (b *listPush) drain() {
+	b.mu.Lock()
+	b.stopped = true
+	b.mu.Unlock()
+	b.wg.Wait()
+}
+
+// Stop active, spare and retired conversations through their runners. A fake PID may belong to the test itself.
 func (n *Node) stopHostedAssistants() {
 	seen := map[*assistantProc]bool{}
 	var procs []*assistantProc
@@ -179,7 +183,7 @@ func (n *Node) stopHostedAssistants() {
 		}
 	}
 	n.mu.Lock()
-	for _, p := range n.procs {
+	for _, p := range n.processes.Active() {
 		add(p)
 	}
 	add(n.spare)

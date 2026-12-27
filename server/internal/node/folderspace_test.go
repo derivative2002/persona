@@ -123,7 +123,7 @@ func TestPlaceInFolders(t *testing.T) {
 	// /home/me is a link to /vol/me; /gone was removed.
 	dirs := map[string]string{
 		"/code/app": "/code/app", "/code/site": "/code/site", "/code/docs": "/code/docs", "/code/both": "/code/both",
-		"/code/tasks": "/code/tasks", "/code/kit": "/code/kit", "/code/kit/child": "/code/kit/child",
+		"/code/tasks": "/code/tasks", "/code/kit": "/code/kit", "/code/kit/child": "/code/kit/child", "/code/lab": "/code/lab",
 		"/home/me/notes": "/vol/me/notes", "/vol/me/notes": "/vol/me/notes",
 	}
 	physical := func(p string) string { return dirs[p] }
@@ -153,6 +153,9 @@ func TestPlaceInFolders(t *testing.T) {
 		{host.Orca, host.Space{ID: "kit::/code/kit/child", Label: "child", Number: 2, Cwd: "/code/kit/child", ParentID: "kit::/code/kit"}},
 		// a workspace whose folder is gone joins nothing
 		{host.Herdr, host.Space{ID: "w9", Label: "gone", Number: 9, Cwd: "/gone"}},
+		// /code/lab: a Git worktree and one of Orca's folder workspaces, which is the folder's under the name it has there
+		{host.Orca, host.Space{ID: "lab::/code/lab", Label: "main", Number: 3, Cwd: "/code/lab"}},
+		{host.Orca, host.Space{ID: "folder:lab", Label: "Experiments", Number: 4, Cwd: "/code/lab", WorkspaceKind: "folder-workspace"}},
 	}
 	list := []proto.Session{
 		// 0: a host's own: as it is; 1, 2: a desktop app's and a runtime's in its folder join it
@@ -180,6 +183,8 @@ func TestPlaceInFolders(t *testing.T) {
 		runtimeRow(agyAgent, "/gone"),
 		runtimeRow(agyAgent, "relative"),
 		space(codexAppKind, "codex-chats:/home/me/.codex", "Codex chats"),
+		// 17: a folder workspace with a name of its own
+		runtimeRow(agyAgent, "/code/lab"),
 	}
 	want := []struct {
 		id, name string
@@ -203,12 +208,13 @@ func TestPlaceInFolders(t *testing.T) {
 		{"/gone", "gone", 0, ""},
 		{"relative", "relative", 0, ""},
 		{"codex-chats:/home/me/.codex", "Codex chats", 0, ""},
+		{"folder:lab", "Experiments", 4, ""},
 	}
 	kinds := make([]string, len(list))
 	for i := range list {
 		kinds[i] = list[i].SpaceKind
 	}
-	placeInFolders(list, workspaces, host.Herdr, physical)
+	placeInFolders(list, workspaces, host.Herdr, physical, nil)
 	for i, w := range want {
 		s := list[i]
 		if s.SpaceID != w.id || s.SpaceName != w.name || s.SpaceIndex != w.index || s.ParentSpaceID != w.parent || s.SpaceKind != kinds[i] {
@@ -220,7 +226,7 @@ func TestPlaceInFolders(t *testing.T) {
 	// A list with no session whose space stands for a folder is not looked at: no workspace, no path.
 	n, _ := testNode(t)
 	quiet := []proto.Session{space(host.Herdr, "w1", "app"), {SessionID: "none"}}
-	n.joinFolderSpaces(quiet)
+	n.joinFolderSpaces(quiet, nil)
 	if quiet[0].SpaceID != "w1" || quiet[1].SpaceID != "" {
 		t.Errorf("a list with no folder space changed: %+v", quiet)
 	}

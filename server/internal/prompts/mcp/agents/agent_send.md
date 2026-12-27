@@ -1,4 +1,4 @@
-{{if .Sota}}Send a message or user attachment to an existing Agent. Resume it with `resume` and `resume_why`; discover `agent_send_advanced` for new work, handoffs, approvals, or waits.
+{{if .Sota}}Send to an Agent (`effort` sets running effort; `resume`+`resume_why` resumes); `agent_send_advanced` for tasks/handoffs/waits.
 
 ```json
 {
@@ -8,19 +8,22 @@
     "machine": {"type": "string"},
     "session_id": {"type": "string"},
     "text": {"type": "string"},
+    "effort": {"type": "string", "enum": ["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
     "resume": {"type": "boolean"},
-    "resume_why": {"type": "string", "description": "Reason shown to the user."},
-    "attachments": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "Absolute paths of attachments from this conversation."}
+    "resume_why": {"type": "string"},
+    "attachments": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "Absolute paths of conversation attachments."}
   },
   "additionalProperties": false
 }
-```{{else}}Send the request; busy Agents may queue it. Give task for new work with done_when unless it has your open task; for part_of or after use task_plan. Omit task for replies; same-feature follow-ups use this Agent. Failed sends create no task.
+```{{else}}Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.
 
-dialog_open: retry with dismiss_notice only when Enter alone closes it; permissions/pickers: tell the user or use interaction_answer.
+dialog_open: retry with dismiss_notice only if Enter alone closes it. Permissions/pickers: notify user or use interaction_answer.
 
-Resume stopped Agents with resume and resume_why (owner/exit stops need the owner). For `handoff`, give a commit `head` or an `artifact_ref` for a non-code stage, optionally with `stage`, `summary`, `deliverables`, `open_risks`; at least one of the two is required and the receiver confirms it. A node ack starts the result wait. Give `todo_id` with resume to return a stopped Agent to its own to-do.
+Handoff: receiver confirms head or artifact_ref. Node ack starts result wait.
 
-`wait_seconds` only observes one dispatch up to 50s; it never answers, resends or cancels. Details: persona-work references.{{template "shared/mcp_language" .}}
+`wait_seconds`: observe ≤50s inline after dispatch: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.
+
+Non-handoff `reply_wake`: immediate (default), deferred, none (agent_read only); omitted: owner default. Completion/review/failure/blocked/question/decision unchanged.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -34,6 +37,7 @@ Resume stopped Agents with resume and resume_why (owner/exit stops need the owne
       "minimum": 0,
       "description": "0/omitted: normal receipt"
     },
+    "reply_wake": {"type":"object","required":["mode"],"additionalProperties":false,"properties":{"mode":{"type":"string","enum":["immediate","deferred","none"]},"interval_seconds":{"type":"integer","minimum":1,"maximum":21600,"description":"deferred: default 600. immediate/none: reject before send"}}},
     "machine": {
       "type": "string"
     },
@@ -43,31 +47,36 @@ Resume stopped Agents with resume and resume_why (owner/exit stops need the owne
     "text": {
       "type": "string"
     },
+    "effort": {
+      "type": "string",
+      "enum": ["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+      "description": "Set running Agent effort before send (persists)"
+    },
     "inbox_item": {
       "type": "string",
-      "description": "Inbox ID to link to the task. Omit to skip linking."
+      "description": "Link task to Inbox ID"
     },
     "resume": {
       "type": "boolean",
-      "description": "resume this stopped agent with its context, text as its first message"
+      "description": "Resume in context with text first. Requires resume_why. Only owner can resume owner/exit stops"
     },
     "resume_why": {
       "type": "string",
-      "description": "shown to the user"
+      "description": "User-visible reason"
     },
     "todo_id": {
       "type": "string",
-      "description": "with resume: the stopped Agent's open unassigned or done to-do to re-link (done reopens after owner confirmation); omit for task adoption"
+      "description": "Resume own open/done to-do (done needs owner confirmation) or omit to adopt"
     },
     "dismiss_notice": {
       "type": "boolean",
-      "description": "Press Enter first to close a notice that only says \"Enter to continue\" (no options). Any other dialog still refuses the send."
+      "description": "Press Enter first. Other dialogs refused"
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+      "description": "Only absolute paths to this chat's files/images. Copied and appended"
     },
     "handoff": {
       "type": "object",
@@ -77,9 +86,9 @@ Resume stopped Agents with resume and resume_why (owner/exit stops need the owne
         "todo_id": { "type": "string" },
         "receiving_todo_id": { "type": "string" },
         "head": { "type": "string", "description": "Full candidate commit ID" },
-        "artifact_ref": { "type": "string", "description": "http(s) URL or path to the verified artifact; use for non-code stages instead of head" },
-        "stage": { "type": "string", "description": "research, proposal, docs, review, configuration, ..." },
-        "summary": { "type": "string", "description": "what the gate covers, briefly" },
+        "artifact_ref": { "type": "string", "description": "Non-code: verified artifact URL/path instead of head" },
+        "stage": { "type": "string", "description": "e.g. research, review" },
+        "summary": { "type": "string", "description": "Gate scope" },
         "deliverables": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
         "open_risks": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
         "check": { "type": "string" },
@@ -88,7 +97,7 @@ Resume stopped Agents with resume and resume_why (owner/exit stops need the owne
     },
     "task": {
       "type": ["object", "null"],
-      "description": "new work: make it your supervised task first (main or a lead); null for a reply",
+      "description": "Main/lead: supervise new work first with done_when. Repeat on open task: keep title, update criteria. Failed sends create none. Replies: omit/null. part_of/after: task_plan",
       "additionalProperties": false,
       "properties": {
         "title": {
@@ -99,11 +108,11 @@ Resume stopped Agents with resume and resume_why (owner/exit stops need the owne
           "type": "array",
           "maxItems": 6,
           "items": { "type": "string" },
-          "description": "results you can check when it says it is done (a PR merged, a sheet's link, what the live system answers)"
+          "description": "Verifiable results"
         },
         "expect_minutes": {
           "type": "integer",
-          "description": "how long it should take from now; longer without progress counts as stuck"
+          "description": "Minutes without progress until considered stuck"
         }
       }
     }

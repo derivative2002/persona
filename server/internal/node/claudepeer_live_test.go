@@ -1,4 +1,4 @@
-//go:build peerlive
+//go:build peerlive && (!node_shard || node_claude)
 
 package node
 
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 )
 
 // TestLivePeerSend sends one message through the peer inbox of a claude started for the test (never a session the user
@@ -55,18 +56,18 @@ func TestLivePeerSend(t *testing.T) {
 	if text == "" {
 		text = "reply with OK"
 	}
-	p.fromMode = os.Getenv("PERSONA_LIVE_MODE")
+	mode := os.Getenv("PERSONA_LIVE_MODE")
 	if os.Getenv("PERSONA_LIVE_CLASSIFY") != "" {
 		n := &Node{hosts: host.NewRegistry(newTmuxHost()), bgScans: map[string]*bgScan{}, metas: map[string]quickMeta{}}
 		ownerCtx, _ := withOwnerDelivery(context.Background())
-		p.fromMode = n.peerAttest(ownerCtx, c, c.SessionID)
+		mode = n.peerAttest(ownerCtx, c, c.SessionID)
 	}
 	start := time.Now()
-	err = peerSend(context.Background(), p, c.SessionID, text)
-	t.Logf("peerSend from-mode %q: %v (%s)", p.fromMode, err, time.Since(start))
-	taken := peerTaken(context.Background(), find, offset, text, 30*time.Second)
+	err = peer.Send(context.Background(), p.WithFromMode(mode), c.SessionID, text, "")
+	t.Logf("peer.Send from-mode %q: %v (%s)", mode, err, time.Since(start))
+	taken := peer.Taken(context.Background(), find, offset, text, 30*time.Second)
 	t.Logf("taken: %v (%s) transcript found: %v", taken, time.Since(start), find() != "")
 	if !taken {
-		t.Logf("held notice in the transcript (peer_held): %v", peerHeldSeen(find(), offset))
+		t.Logf("held notice in the transcript (peer_held): %v", peer.HeldSeen(find(), offset))
 	}
 }

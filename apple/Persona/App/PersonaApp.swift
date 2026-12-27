@@ -9,6 +9,7 @@ struct PersonaApp: App {
     @State private var model = AppModel.shared
     @Environment(\.scenePhase) private var phase
     #if DEBUG
+    private static let webBundleSample = UserDefaults.standard.string(forKey: "webBundleSample")
     private static let streamScrollScenario = UserDefaults.standard.string(forKey: "streamScrollFixture")
         .flatMap(StreamScrollFixture.Scenario.init(rawValue:))
     #endif
@@ -18,7 +19,15 @@ struct PersonaApp: App {
         if let scenario = Self.streamScrollScenario {
             StreamScrollFixture.Launch(scenario: scenario)
         } else {
+            #if os(iOS)
+            if let mode = Self.webBundleSample {
+                WebBundleSample(mode: mode)
+            } else {
+                RootView()
+            }
+            #else
             RootView()
+            #endif
         }
         #else
         RootView()
@@ -33,6 +42,8 @@ struct PersonaApp: App {
                 .urgentCallCover() // an answered urgent call's page, over everything (UrgentCallView.swift)
                 .overlay { MeetingFloatingWindow() } // a meeting recording with its room put away (#8731 V5)
                 .locationAlwaysOffer() // once, after a location read failed in the background (#13200)
+                // MetricKit's crashes, hangs and slow launches for the error reports (#34775): after the first frame, off the main actor.
+                .task { MetricKitReporter.shared.start() }
                 #endif
                 #if DEBUG && os(iOS)
                 .task { ProductionContinuityShadow.shared.install() } // Lazy: no core is created until a real input arrives.
@@ -74,6 +85,10 @@ struct PersonaApp: App {
                 #endif
                 .task(id: model.fleetLook) { LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces } }
                 .onOpenURL { url in
+                    SDKOperations.switchInput("link") // a conversation it opens came from a link (#40918)
+                    // A widget, the lock screen or a link brought the person in: the conversation they open reads the
+                    // task list (#41256).
+                    TodoStore.shared.openedFromOutside()
                     if let template = NativeTemplateLink.parameter(url) {
                         model.openNativeTemplate(template)
                         return
@@ -152,6 +167,7 @@ struct PersonaApp: App {
                 // the audio past its retention.
                 RecordingDayTranscriber.shared.foreground()
                 RecordingDaySync.shared.foreground()
+                RecordingDayAudioSync.shared.foreground()
                 RecordingDayKeeper.shared.schedule()
                 LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces }
                 // The home screen icon in step with the Avatar and Light & Dark (a scheme from a launch argument, a switch the system
@@ -160,7 +176,7 @@ struct PersonaApp: App {
                 Task {
                     if old != new { await model.refresh() }
                     #if os(iOS)
-                    await WorkoutReports.shared.refresh(model: model)
+                    await model.workoutReports.refresh(model: model)
                     #endif
                 }
                 #if os(iOS)
@@ -168,7 +184,13 @@ struct PersonaApp: App {
                 RemindersImporter.shared.activate(model) // Reminders imported as to-dos, when that is on (#4009)
                 // Refresh the health summary snapshot while unlocked, so a locked-phone phone_health_summary
                 // call later can serve it instead of HealthKit's inaccessible-database error.
-                Task { await HealthTool.refreshSnapshot() }
+                Task {
+                    if let snapshot = await HealthTool.refreshSnapshot(allowPrompt: true) {
+                        _ = await HealthOfflineCacheSync.shared.syncIfNeeded(snapshot)
+                    }
+                    _ = await HealthBackgroundRefreshTask.drainPendingIfUnlocked()
+                    _ = await HealthOfflineCacheSync.shared.retryPending(model: model)
+                }
                 // And the watched health types' sample snapshots (phone_health_watch, #13740); throttled.
                 Task { await HealthSampleWatcher.shared.foreground() }
                 Task { await HealthIntakeSync.shared.refresh(model: model) }
@@ -196,6 +218,7 @@ struct PersonaApp: App {
                 // model download a run started in front stops.
                 RecordingDayTranscriber.shared.background()
                 RecordingDaySync.shared.background()
+                RecordingDayAudioSync.shared.background()
                 #if os(iOS)
                 QuickAction.publish() // the home screen menu with the conversations' titles as they are now (#2191)
                 RecordingDayCatchUp.scheduleIfNeeded() // transcribe and upload the day's backlog while charging
@@ -220,6 +243,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         ErrorReports.installExceptionHandler(queue: .shared) // first: a crash while launching is reported too (#5621)
+        #if os(iOS) && canImport(Sentry)
+        // Whether the Sentry SDK is to run (#35649): it starts right after the first frame (`SDKTelemetry.firstFrameShown`),
+        // and until then the handler above and MetricKit cover a crash.
+        SDKTelemetry.launch()
+        #endif
         ExtensionSurfaceAppLease.install() // background time around the App Group store's lock, before anything writes it (#11360)
         LogWaterRefresh.writeSnapshot = { group in
             AppModel.shared.handle(.healthIntake, group: group)
@@ -237,9 +265,33 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         QuickAction.publish()
         // Here, for HealthKit to wake the app after a workout (#2526); only a build with background delivery reads the
         // reports' small state file this early.
-        if WorkoutReports.deliversInBackground { WorkoutReports.shared.observe() }
-        // The observers of the types phone_health_watch keeps current (#13740), for the same reason; a small defaults list.
+        if WorkoutReports.deliversInBackground {
+            HealthBackgroundRefreshTask.register()
+            AppModel.shared.workoutReports.syncObservation(for: AppModel.shared)
+        }
+        // Representative daily summary observers (.hourly) and phone_health_watch observers (#13740),
+        // backed by durable HealthBackgroundEligibility so cold wakes register before WS hello arrives.
+        HealthSummaryObserver.shared.sync()
         HealthSampleWatcher.shared.start()
+        // Register once per process for opportunistic unlock compensation when the process survives lock/unlock;
+        // durable recovery across suspension/termination is backed by pending-refresh.json and BGAppRefreshTask.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { @Sendable _ in
+            MainActor.assumeIsolated {
+                _ = Task { _ = await HealthBackgroundRefreshTask.drainPendingIfUnlocked() }
+            }
+        }
+        Task {
+            await HealthBackgroundEligibility.shared.loadFromDisk()
+            HealthSummaryObserver.shared.sync()
+            HealthSampleWatcher.shared.start()
+            if WorkoutReports.deliversInBackground {
+                AppModel.shared.workoutReports.syncObservation(for: AppModel.shared)
+            }
+        }
         // Here too, for a launch iOS made for a significant location change: the Always session and the service are kept
         // only a few seconds after a relaunch (#13200). Asks nothing; one manager whose level arrives in a callback.
         BackgroundLocation.shared.launch()
@@ -270,8 +322,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         // `-openOwnerCall YES`: calls Persona (#9290) once the hub is there, as the main conversation's Call does (on the
         // Simulator through `SimulatedCallSystem`); `-openOwnerCallSeconds <n>` hangs up n seconds after it connected.
-        // On a hub without a voice service that offers one (#23926), the hub's steps open (`-openSpeechSetup system-key`:
-        // at the key field).
         if d.bool(forKey: "openOwnerCall") {
             let seconds = d.integer(forKey: "openOwnerCallSeconds")
             Task { @MainActor in
@@ -331,6 +381,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // conversations reopen there too since #1666).
         if d.bool(forKey: "openChatsFresh") {
             ChatCache.removeAll()
+            QuestionDockShownCache.shared.forgetAll()
             OpenReports.shared.closeAll()
             let kept = d.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
             for k in kept.keys where k.hasPrefix("chat.read.") { d.removeObject(forKey: k) }
@@ -381,7 +432,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         default: break
         }
         #if os(iOS)
-        // `-openMeetingsPage YES`: the Meetings page in front (with `-openSpeechSetup YES|key`, the hub's speech setup over it).
+        // `-openMeetingsPage YES`: the Meetings page in front.
         if d.bool(forKey: "openMeetingsPage") { MeetingRecorder.openRecordings() }
         // `-openPublishedPages YES`: Published Pages in front (with `-showPublishedPagesDeleteConfirm YES`, its delete confirmation).
         if d.bool(forKey: "openPublishedPages") { AppModel.shared.showShellPage(.publishedPages) }
@@ -392,9 +443,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             AppModel.shared.openExternal(path: open, latestAnswer: d.bool(forKey: "openFromDoneNotice"))
         }
         if d.string(forKey: "showLark") != nil { AppModel.shared.selectedTab = .mail }
+        let longDraft = d.bool(forKey: "checkpointLongDraft") ? String(repeating: "x", count: 4096) : nil
         if let open = d.string(forKey: "openAssistant"), let key = AppModel.shared.resolve(path: open) {
             AppModel.shared.selectedTab = .assistant
             AppModel.shared.assistantCurrent = key
+            if let longDraft { AppModel.shared.drafts[key] = longDraft }
         }
         // `-openHub <group id or 1-based index>`: the hub-level pages show that group (several groups).
         if let g = d.string(forKey: "openHub") {
@@ -404,6 +457,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if d.bool(forKey: "newAssistant") {
             AppModel.shared.selectedTab = .assistant
             AppModel.shared.assistantCurrent = nil
+            if let longDraft { AppModel.shared.starterDraft("").text = longDraft }
         }
         #if os(iOS)
         // `-openDictationControl YES`: the Dictate to Persona control's intent, including its cold-start request.
@@ -463,6 +517,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // deliver a chunk, and the catch-up task is registered before launching finishes, as the system requires.
         RecordingDayTranscriber.shared.start()
         RecordingDaySync.shared.start()
+        RecordingDayAudioSync.shared.start()
         #if os(iOS)
         RecordingDayCatchUp.register()
         #endif
@@ -580,7 +635,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         // That group's hub (`hub_id`, the key); unknown: every group.
         let group = AppModel.shared.pushGroup(info)
-        AppModel.shared.wakeLinks(group)
+        let wakeLease = AppModel.shared.beginBackgroundWake(group: group)
         #if os(iOS)
         Task {
             await HomeWidgetData.shared.restore()
@@ -588,14 +643,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         HomeWidgetData.shared.refresh() // the calendar, Health and the usage the widgets show, when due
         let intakeSync = Task { await HealthIntakeSync.shared.refresh(model: .shared) }
+        let summaryRefresh = Task {
+            guard HealthDataLock.isProtectedDataAvailable() else { return }
+            if let snapshot = await HealthTool.refreshSnapshot(allowPrompt: false) {
+                _ = await HealthOfflineCacheSync.shared.syncIfNeeded(snapshot)
+            }
+            _ = await HealthBackgroundRefreshTask.drainPendingIfUnlocked()
+        }
         #endif
         nonisolated(unsafe) let done = completionHandler
         DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
             #if os(iOS)
             intakeSync.cancel()
+            summaryRefresh.cancel()
             HomeWidgetWriter.shared.flush() // the hub woke it for the widgets (#5721), or anything they show changed
             #endif
-            if UIApplication.shared.applicationState == .background { AppModel.shared.suspendLinks() }
+            AppModel.shared.endBackgroundWake(wakeLease)
             done(.newData)
         }
     }
@@ -642,6 +705,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
+        // A notification brought the person in: the conversation they open reads the task list (#41256).
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            DispatchQueue.main.async { MainActor.assumeIsolated { TodoStore.shared.openedFromOutside() } }
+        }
         #if os(iOS)
         // An urgent call's companion notification (UrgentCallCenter): answers the call while it rings, else opens its
         // conversation.
@@ -782,13 +849,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 #endif
                 // A push that names its page (#19126): the module that claims it opens it; else, and from a hub that
                 // doesn't name one, the session the push names, as before.
-                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier, Modules.registry.handle(pushedLink) {
+                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier,
+                   let origin = waterOrigin.group(AppModel.shared), origin == AppModel.shared.hub?.group,
+                   Modules.registry.handle(pushedLink) {
                     done()
                     return
                 }
                 // No interaction: a turn finished ("Done"), opened at its answer like from the list.
                 if action != UNNotificationDismissActionIdentifier, let ref {
                     let model = AppModel.shared
+                    SDKOperations.switchInput("link")
                     model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
                 }
                 #if os(iOS)

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -129,26 +130,19 @@ func (h *Manager) cua() cuaSettings { return h.machineExtension(cuaExtensionID) 
 
 // machineExtension is a built-in plugin that is turned on per Mac (cua, ego): on or not, its Macs, whether to ask first.
 func (h *Manager) machineExtension(id string) cuaSettings {
-	if h.extensions == nil || h.extensions.reg == nil {
-		return cuaSettings{}
-	}
-	// A snapshot, not the registry's shared *Extension: SetEnabled and SetConfig write its record under the
-	// registry lock while tells and refreshes read it here.
-	p := h.extensions.reg.Snapshot(id)
-	if p == nil || !p.Record.Enabled {
-		return cuaSettings{}
-	}
-	s := cuaSettings{On: true}
-	_ = json.Unmarshal(h.extensions.reg.Config(p), &s)
+	var s cuaSettings
+	s.On = h.deviceSettings(id).read(&s)
 	return s
 }
 
-// operable: the plugin is on and m is a Mac (the only kind Cua Driver runs on here).
+// operable: the plugin is on, m is a Mac (the only kind Cua Driver runs on here), the computer-use module is in this
+// hub's switch, and m's node advertises cua when it advertises programs at all (a trimmed node omits it; an empty
+// builtin_programs list is a legacy node and keeps the call path).
 func (h *Manager) operable(m *Machine) bool {
 	m.mu.Lock()
 	goos := m.info.OS
 	m.mu.Unlock()
-	return h.cua().On && goos == "darwin"
+	return h.cua().On && goos == "darwin" && h.programModuleOn(cuaExtensionID) && h.nodeAdvertisesBuiltin(m, cuaExtensionID)
 }
 
 // computerOf is m's proto.Machine.Computer: nil unless the plugin is on and m is a Mac; else the last status the node
@@ -159,7 +153,7 @@ func (h *Manager) computerOf(m *Machine) *proto.Computer {
 	m.mu.Lock()
 	darwin, last := m.info.OS == "darwin", m.computer
 	m.mu.Unlock()
-	if !s.On || !darwin {
+	if !s.On || !darwin || !h.programModuleOn(cuaExtensionID) || !h.nodeAdvertisesBuiltin(m, cuaExtensionID) {
 		return nil
 	}
 	c := proto.Computer{}
@@ -261,56 +255,26 @@ func (h *Manager) putComputer(w http.ResponseWriter, r *http.Request, m *Machine
 		return
 	}
 	if in.Enabled != nil {
-		if err := h.setExtensionMachine(r.Context(), cuaExtensionID, m.cfg.ID, *in.Enabled); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "machines", m.cfg.ID, *in.Enabled); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 	}
 	if in.NoAutoLock != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] no auto lock %v", m.cfg.ID, *in.NoAutoLock)
 	}
 	if in.ScreenX264 != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] live screen x264 %v", m.cfg.ID, *in.ScreenX264)
 	}
 	writeJSON(w, i18n.ComputerStatus(h.requestLang(r), h.refreshComputer(r.Context(), m)))
-}
-
-// setExtensionMachine turns a per-Mac plugin on or off for a machine: its config's machines (the machine page's switch,
-// the same as the plugin page's).
-func (h *Manager) setExtensionMachine(ctx context.Context, extension, machine string, on bool) error {
-	return h.setExtensionList(ctx, extension, "machines", machine, on)
-}
-
-// setExtensionList puts machine in, or takes it out of, the plugin's machine list key.
-func (h *Manager) setExtensionList(ctx context.Context, extension, key, machine string, on bool) error {
-	reg := h.extensions.reg
-	p := reg.Snapshot(extension)
-	if p == nil {
-		return i18n.ErrEnglish("hub-computer.err_no_extension", i18n.Args{"extension": extension})
-	}
-	cfg := map[string]any{}
-	saved, revision := reg.ConfigSnapshot(p)
-	_ = json.Unmarshal(p.Schema.Effective(saved), &cfg)
-	var list []string
-	if raw, err := json.Marshal(cfg[key]); err == nil {
-		_ = json.Unmarshal(raw, &list)
-	}
-	list = slices.DeleteFunc(list, func(id string) bool { return id == machine })
-	if on {
-		list = append(list, machine)
-	}
-	cfg[key] = list
-	raw, _ := json.Marshal(cfg)
-	_, err := reg.SaveConfig(ctx, extension, raw, "app", true, revision)
-	return err
 }
 
 // postComputerJob: POST /api/v1/machines/{mid}/computer/{install|grant|cancel}, the machine page's "Install Cua
@@ -381,9 +345,17 @@ func (h *Manager) writeComputerBodyErr(w http.ResponseWriter, r *http.Request, e
 // ---- the assistant's tools ----
 // Tool diagnostics below are model instructions and raw runtime output, not client interface copy.
 
-// computerTools are the assistant's tools while the plugin is on for some machine.
+// computerTools are the assistant's tools while the plugin is on for some machine and at least one configured Mac
+// can serve cua (module on and not a trimmed node that omits the program).
 func (h *Manager) computerTools() []proto.Tool {
-	if s := h.cua(); !s.On || len(s.Machines) == 0 {
+	if !h.programModuleOn(cuaExtensionID) {
+		return nil
+	}
+	s := h.cua()
+	if !s.On || len(s.Machines) == 0 {
+		return nil
+	}
+	if !h.builtinProgramAvailableOnConfigured(cuaExtensionID, s.Machines) {
 		return nil
 	}
 	return []proto.Tool{mcpTool("computer_state"), mcpTool("computer_run")}
@@ -394,6 +366,8 @@ func isComputerTool(name string) bool { return name == "computer_state" || name 
 // computerMost: the most of a tool's JSON the model gets back (a window's tree runs long; it can narrow with query).
 const computerMost = 60000
 
+var computerInputGuard = protectedapps.NewInputGuard()
+
 // callComputerTool runs computer_state or computer_run for the assistant's conversation sessionID.
 func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	return h.callComputerToolFrom(ctx, "", sessionID, name, args)
@@ -401,14 +375,17 @@ func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, 
 
 func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	var a struct {
-		Machine    string          `json:"machine"`
-		App        string          `json:"app"`
-		Query      string          `json:"query"`
-		Screenshot *bool           `json:"screenshot"`
-		Script     string          `json:"script"`
-		Steps      json.RawMessage `json:"steps"`
-		Observe    json.RawMessage `json:"observe"`
-		TimeoutMS  int             `json:"timeout_ms"`
+		Machine     string           `json:"machine"`
+		App         string           `json:"app"`
+		Query       string           `json:"query"`
+		Screenshot  *bool            `json:"screenshot"`
+		Diff        bool             `json:"diff"`
+		ZoomRegion  *proto.ImageRect `json:"zoom_region"`
+		ObserveDiff bool             `json:"observe_diff"`
+		Script      string           `json:"script"`
+		Steps       json.RawMessage  `json:"steps"`
+		Observe     json.RawMessage  `json:"observe"`
+		TimeoutMS   int              `json:"timeout_ms"`
 		// PID and WindowID name the process and window when app has more than one (computer_window.go, #7591).
 		PID      int `json:"pid"`
 		WindowID int `json:"window_id"`
@@ -416,10 +393,14 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if err := json.Unmarshal(args, &a); err != nil {
 		return proto.TextResult("bad arguments: "+err.Error(), true)
 	}
+	if a.ZoomRegion != nil && (a.ZoomRegion.X < 0 || a.ZoomRegion.Y < 0 || a.ZoomRegion.Width <= 0 || a.ZoomRegion.Height <= 0) {
+		return proto.TextResult("bad zoom_region: x and y must be >= 0 and width and height must be > 0", true)
+	}
 	m, err := h.computerMachine(a.Machine)
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	var reads *screenReads      // what this call read of the screen is read once (computer_reads.go)
 	if name == "computer_run" { // a fill's references: computer_secrets.go
 		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
 			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
@@ -436,6 +417,8 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			return h.callComputerWithSecrets(ctx, m, sessionID, computerFillCall{app: a.App, pid: a.PID, win: a.WindowID,
 				steps: a.Steps, observe: a.Observe, delay: b.Delay}, refs)
 		}
+		reads = newScreenReads(h, m)
+		ctx = reads.with(ctx)
 	}
 	session := cuaConversationLabel(sessionID)
 	lcu := h.callBackend(m) == "lcu"
@@ -462,7 +445,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			return declined("look", r)
 		}
 		shot := a.Screenshot == nil || *a.Screenshot
-		return h.computerState(ctx, m, session, sessionID, a.App, a.Query, shot, a.PID, a.WindowID)
+		return h.computerState(ctx, m, session, sessionID, a.App, a.Query, shot, a.PID, a.WindowID, a.Diff, a.ZoomRegion)
 	}
 	var tool string
 	in := map[string]any{}
@@ -511,6 +494,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return proto.TextResult(protectedapps.UnreadableScript, true)
 	}
 	var known []protectedapps.App
+	var lastLook *protectedapps.Look
 	// guard checks this call, or one of its steps alone, on the Mac as it is now (protectedapps.Look.Check). LCU asks
 	// before touching any app, and those questions are refused for these (computer_lcu.go): it only checks names here.
 	guard := func(string, map[string]any) protectedapps.Verdict { return protectedapps.Verdict{} }
@@ -524,7 +508,8 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	} else {
 		guard = func(tool string, in map[string]any) protectedapps.Verdict {
 			raw, _ := json.Marshal(in)
-			look := h.protectedLook(ctx, m, known)
+			look := h.protectedLook(ctx, m, nil)
+			lastLook = look
 			v := look.Check(m.name(), tool, raw)
 			known = look.Apps()
 			return v
@@ -535,6 +520,20 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return proto.TextResult(v.Why, true)
 	}
 	if v := guard(tool, in); v.Why != "" {
+		return refuse(v)
+	}
+	// A declined card must not advance the input history. Scope it to this
+	// machine as well as the conversation, including when labels coincide.
+	key := ""
+	if sessionID != "" {
+		// The driver label is abbreviated and may collide across conversations.
+		key = cuaKey(m.cfg.ID, sessionID)
+	}
+	rawIn, err := json.Marshal(in)
+	if err != nil {
+		return proto.TextResult("invalid computer input", true)
+	}
+	if v := computerInputGuard.CheckCallDryRun(m.name(), key, tool, rawIn, lastLook); v.Why != "" {
 		return refuse(v)
 	}
 	what := computerSummary(h.userLang(), m.name(), tool, a.Script, a.Steps)
@@ -548,19 +547,30 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return declined(computerLogWhat(tool, a.Script, a.Steps), r)
 	}
 	if asked || h.cua().Confirm { // a card may have waited minutes: look again
+		reads.newEpoch() // at the Mac as it is now, not as it was before the card
 		if v := guard(tool, in); v.Why != "" {
 			return refuse(v)
 		}
 	}
+	if v := computerInputGuard.CheckCall(m.name(), key, tool, rawIn, lastLook); v.Why != "" {
+		return refuse(v)
+	}
 	start := time.Now()
 	var res *proto.ComputerResult
 	var stopped string
-	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) {
-		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, func(step json.RawMessage) protectedapps.Verdict {
+	var callMore map[string]any
+	if !lcu && a.ObserveDiff {
+		callMore = map[string]any{"diff": true}
+	}
+
+	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
+		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
+			reads.newEpoch() // the step before it ran: the screen may have changed
 			return guard("run_steps", map[string]any{"steps": []json.RawMessage{step}})
-		})
+		}
+		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, oneByOne)
 	} else {
-		res, err = h.computerCall(ctx, m, session, sessionID, tool, in)
+		res, err = h.computerCallMore(ctx, m, session, sessionID, tool, in, callMore)
 	}
 	h.logf("[%s] computer_run for %s: %s, %v, %s", m.cfg.ID, convID(sessionID), computerLogWhat(tool, a.Script, a.Steps),
 		time.Since(start).Round(time.Millisecond), map[bool]string{true: "failed", false: "ok"}[err != nil || stopped != ""])
@@ -596,9 +606,50 @@ func (h *Manager) computerMachineIDs() string {
 	return strings.Join(ids, ", ")
 }
 
+// computerInspectCapable: m's node supports single-hop computer.inspect (nodeproto.ComputerInspect).
+func (m *Machine) computerInspectCapable() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.ComputerInspect)
+}
+
+func visualCallOptions(diff bool, zoomRegion *proto.ImageRect) map[string]any {
+	if !diff && zoomRegion == nil {
+		return nil
+	}
+	more := make(map[string]any, 2)
+	if diff {
+		more["diff"] = true
+	}
+	if zoomRegion != nil {
+		more["zoom_region"] = zoomRegion
+	}
+	return more
+}
+
+func inspectAmbiguousResult(app string, amb *proto.ComputerInspectAmbiguous) proto.ToolResult {
+	pick := windowPick{
+		Processes:  amb.Processes,
+		Candidates: make([]windowCandidate, 0, len(amb.Candidates)),
+	}
+	for _, c := range amb.Candidates {
+		pick.Candidates = append(pick.Candidates, windowCandidate{
+			PID:          c.PID,
+			WindowID:     c.WindowID,
+			App:          c.App,
+			Title:        c.Title,
+			Width:        c.Width,
+			Height:       c.Height,
+			CurrentSpace: c.CurrentSpace,
+		})
+	}
+	return ambiguousWindows(app, "computer_state", pick, false)
+}
+
 // computerState: one window of app (its accessibility tree, and its screenshot), or without app the whole screen and
-// the apps and windows on it.
-func (h *Manager) computerState(ctx context.Context, m *Machine, session, conversation, app, query string, shot bool, pid, windowID int) proto.ToolResult {
+// the apps and windows on it. When the node announces nodeproto.ComputerInspect (and backend is not LCU), merges the
+// 2-3 hop lookup+read into a single computer.inspect RPC with automatic fallback to legacy multi-hop RPCs.
+func (h *Manager) computerState(ctx context.Context, m *Machine, session, conversation, app, query string, shot bool, pid, windowID int, diff bool, zoomRegion *proto.ImageRect) proto.ToolResult {
 	if h.callBackend(m) == "lcu" {
 		res, err := h.computerCall(ctx, m, session, conversation, "js", map[string]any{"code": lcuconfirm.StateJS(app, query)})
 		if err != nil {
@@ -610,20 +661,48 @@ func (h *Manager) computerState(ctx context.Context, m *Machine, session, conver
 		return computerResult(res)
 	}
 
-	if app == "" && pid == 0 {
+	if m.computerInspectCapable() {
+		req := proto.ComputerInspectRequest{
+			Session:    session,
+			Backend:    h.callBackend(m),
+			App:        app,
+			PID:        pid,
+			WindowID:   windowID,
+			Query:      query,
+			Screenshot: shot,
+			Diff:       diff,
+			ZoomRegion: zoomRegion,
+			KeepAwake:  h.cua().awake(),
+		}
+		res, err := h.computerInspect(ctx, m, session, conversation, req)
+		if err == nil {
+			if res.Ambiguous != nil {
+				return inspectAmbiguousResult(app, res.Ambiguous)
+			}
+			if !shot {
+				res.Image = nil
+			}
+			return computerResult(res)
+		}
+		if !errors.Is(err, errComputerInspectUnsupported) {
+			return proto.TextResult(err.Error(), true)
+		}
+		// Node returned unknown method: seamlessly fall back to legacy multi-hop path below.
+	}
+
+	visualMore := visualCallOptions(diff, zoomRegion)
+	if app == "" && pid == 0 && windowID == 0 {
 		tree, err := h.computerCall(ctx, m, session, conversation, "get_accessibility_tree", map[string]any{})
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
 		out := computerResult(tree)
 		if shot {
-			desk, err := h.computerCall(ctx, m, session, conversation, "get_desktop_state", map[string]any{})
+			desk, err := h.computerCallMore(ctx, m, session, conversation, "get_desktop_state", map[string]any{}, visualMore)
 			if err != nil {
 				return proto.TextResult(err.Error(), true)
 			}
-			if desk.Image != nil {
-				out.Content = append(out.Content, proto.Content{Type: "image", Data: desk.Image.Data, MimeType: desk.Image.Mime})
-			}
+			appendVisualMeta(&out, desk)
 		}
 		return out
 	}
@@ -668,7 +747,7 @@ func (h *Manager) computerState(ctx context.Context, m *Machine, session, conver
 	if query != "" {
 		in["query"] = query
 	}
-	state, err := h.computerCall(ctx, m, session, conversation, "get_window_state", in)
+	state, err := h.computerCallMore(ctx, m, session, conversation, "get_window_state", in, visualMore)
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
@@ -727,7 +806,50 @@ func (h *Manager) computerCallWith(ctx context.Context, m *Machine, session, con
 	return &res, nil
 }
 
-// computerResult is a tool's answer for the model: its JSON (cut at computerMost), then its screenshot.
+// computerVisualHint returns a compact visual-delta line when Unchanged or DirtyRect metadata is present, and ""
+// otherwise so results without visual-delta fields remain byte-for-byte identical.
+func computerVisualHint(r *proto.ComputerResult) string {
+	if r == nil {
+		return ""
+	}
+	if r.Unchanged {
+		return "[visual: unchanged]"
+	}
+	if r.DirtyRect != nil {
+		if r.FullWidth > 0 && r.FullHeight > 0 {
+			return fmt.Sprintf("[visual: dirty_rect=(%d,%d,%d,%d) full=%dx%d]",
+				r.DirtyRect.X, r.DirtyRect.Y, r.DirtyRect.Width, r.DirtyRect.Height, r.FullWidth, r.FullHeight)
+		}
+		return fmt.Sprintf("[visual: dirty_rect=(%d,%d,%d,%d)]",
+			r.DirtyRect.X, r.DirtyRect.Y, r.DirtyRect.Width, r.DirtyRect.Height)
+	}
+	return ""
+}
+
+// appendVisualMeta appends a desktop screenshot's visual delta hint and optional image payload onto an existing
+// tool result (used by the legacy full-screen fallback path).
+func appendVisualMeta(out *proto.ToolResult, r *proto.ComputerResult) {
+	if r == nil {
+		return
+	}
+	if hint := computerVisualHint(r); hint != "" {
+		if len(out.Content) > 0 && out.Content[0].Type == "text" {
+			if out.Content[0].Text == "" {
+				out.Content[0].Text = hint
+			} else {
+				out.Content[0].Text += "\n" + hint
+			}
+		} else {
+			out.Content = append([]proto.Content{{Type: "text", Text: hint}}, out.Content...)
+		}
+	}
+	if !r.Unchanged && r.Image != nil {
+		out.Content = append(out.Content, proto.Content{Type: "image", Data: r.Image.Data, MimeType: r.Image.Mime})
+	}
+}
+
+// computerResult is a tool's answer for the model: its JSON (cut at computerMost), optional compact visual-delta
+// metadata, then its screenshot (omitted when Unchanged is true).
 func computerResult(r *proto.ComputerResult) proto.ToolResult {
 	text := r.Text
 	if len(r.Output) > 0 {
@@ -741,9 +863,7 @@ func computerResult(r *proto.ComputerResult) proto.ToolResult {
 		text = text[:cut] + fmt.Sprintf("\n… (%d more bytes: narrow it with query)", len(text)-cut)
 	}
 	out := proto.TextResult(text, false)
-	if r.Image != nil {
-		out.Content = append(out.Content, proto.Content{Type: "image", Data: r.Image.Data, MimeType: r.Image.Mime})
-	}
+	appendVisualMeta(&out, r)
 	return out
 }
 

@@ -9,20 +9,32 @@ import {
   parseMachineRemoveResult
 } from '../core/RemovalRules';
 import { canOfferChatShare } from '../core/AgentSharing';
+import {
+  applyEndDirectionToSidebarConfig,
+  applyMakeDirectionToSidebarConfig,
+  applyPinChangeToSidebarConfig,
+  conversationPinsOrthogonal,
+  conversationPinsSupported,
+  effectiveConversationPins,
+  isConversationPinned,
+  isDirectionLeader,
+  mapConversationPinErrorCode,
+  matchesConversationPin
+} from '../core/ConversationPins';
 import type { ChatActionEntry } from './SessionReviewMenu';
 import { deviceLookInterfaceTint, deviceLookSelectedFilterInk, deviceLookSurface, usesSystemStyleColors } from '../core/DeviceLook';
 import { phoneInterfaceStyleID } from '../core/PhoneInterfaceStyle';
+import { shellBannerMetrics } from '../models/ShellBannerMetrics';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { nativeLookTheme } from '../design/LookTheme';
 import { PersonaSectionLabel } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { ThemeScope } from '../design/ThemeScope';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
-import { deviceFeatures } from '../models/DeviceFeatures';
 import { DeviceLook } from '../models/DeviceLook';
 import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
@@ -31,7 +43,6 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { conversationDeveloperMenu } from './ConversationDeveloper';
 import { AgentSharingSheet } from './AgentSharingSheet';
 import { HomeTerminalPage } from './HomeTerminalPage';
-import { SpeechSetupSheet } from './SpeechSetupSheet';
 import { WebPublishPage } from './WebPublishPage';
 
 export interface ConversationDeleteCallbacks {
@@ -63,6 +74,7 @@ export function canDeleteConversationRecord(
   const isBgSupervisor = (!!bgSupervisor && sid === bgSupervisor) ||
     Wire.text(data, 'role') === 'background_supervisor' || Wire.bool(data, 'background_supervisor');
   const isDirLead = leaders.includes(sid) || Wire.bool(data, 'direction_lead') || Wire.text(data, 'role') === 'direction_lead';
+  const isPinned = matchesConversationPin(effectiveConversationPins(cfg), sid, row.machine);
   const rawQueued = data['queued'];
   const hasQueued = (Array.isArray(rawQueued) && (rawQueued as Object[]).length > 0) ||
     Wire.number(data, 'queued', 0) > 0 || Wire.bool(data, 'queued');
@@ -75,6 +87,7 @@ export function canDeleteConversationRecord(
     isMain,
     isBackgroundSupervisor: isBgSupervisor,
     isDirectionLead: isDirLead,
+    isPinned,
     state: row.state || Wire.text(data, 'state'),
     status: Wire.text(data, 'status'),
     busy: extraBusy,
@@ -90,6 +103,54 @@ export function canDeleteConversationRecord(
   }, owner.demo);
 }
 
+function canMutateSelectedConversationPinOrDirection(owner: ClientModel, row: ResourceRow, isSubagentChat: boolean): boolean {
+  if (!owner.connected || owner.demo || owner.viewerRole !== 'full' || row.kind !== 'conversation' || isSubagentChat) return false;
+  const sid = (row.session || row.id || '').trim();
+  if (!sid || sid.includes('@')) return false;
+  const cfg = Wire.parse(owner.sidebarConfig);
+  const bg = Wire.text(cfg, 'background_supervisor');
+  const mainId = owner.mainId || Wire.text(cfg, 'main');
+  const mainMachineId = owner.mainMachineId || Wire.text(cfg, 'main_machine_id');
+  if (sid === bg || (!!mainId && sid === mainId && (!mainMachineId || row.machine === mainMachineId))) return false;
+  const data = row.data();
+  if (Wire.bool(data, 'archived') || isDeletedConversation(data) || Wire.text(data, 'origin').trim() === 'aside') return false;
+  return !owner.conversations.some((item: ResourceRow) =>
+    (item.session || item.id) === sid && item.machine !== row.machine &&
+    (!item.group || item.group === owner.profile.id) && (!item.manager || item.manager === owner.profile.manager));
+}
+
+function runSelectedConversationAction(
+  owner: ClientModel,
+  row: ResourceRow,
+  generation: number,
+  scope: string,
+  pinRoute: boolean,
+  execute: () => Promise<Record<string, Object>>,
+  applyLocal: (config: Record<string, Object>) => Record<string, Object>,
+  successKey: string
+): void {
+  if (!owner.owns(generation, scope)) return;
+  execute().then(() => {
+    if (!owner.owns(generation, scope)) return;
+    owner.sidebarConfig = JSON.stringify(applyLocal(Wire.parse(owner.sidebarConfig)));
+    Haptics.success();
+    toastCenter.success(tr(successKey));
+    owner.refreshAssistantSettings().catch(() => {});
+    owner.refresh().catch(() => {});
+  }).catch((err: Object) => {
+    if (!owner.owns(generation, scope)) return;
+    Haptics.error();
+    const data = err as Object as Record<string, Object>;
+    const code = typeof data['code'] === 'string' ? String(data['code']) : (err as Error).message || 'failed';
+    const status = typeof data['status'] === 'number' ? Number(data['status']) : 0;
+    const key = mapConversationPinErrorCode(code, status, pinRoute);
+    if (key === 'phone_chat_pins_unavailable' || code === 'configuration_conflict' || status === 409) {
+      owner.refreshAssistantSettings().catch(() => {});
+    }
+    toastCenter.error(trError(key));
+  });
+}
+
 export function buildWave40ChatActions(
   ui: UIContext,
   owner: ClientModel,
@@ -101,6 +162,161 @@ export function buildWave40ChatActions(
 ): void {
   const sid = owner.selected.session || owner.selected.id;
   const selectedData = owner.selected.data();
+  if (canMutateSelectedConversationPinOrDirection(owner, owner.selected, isSubagentChat)) {
+    const row = owner.selected;
+    const cfg = Wire.parse(owner.sidebarConfig);
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const manager = (row.manager || owner.profile.manager || owner.rosterDefaultId || '').trim();
+    const isDir = isDirectionLeader(cfg, sid);
+    const isExternal = Wire.bool(selectedData, 'external');
+    const pinsOk = conversationPinsSupported(cfg);
+    const orthogonal = conversationPinsOrthogonal(cfg);
+    const isPin = isConversationPinned(cfg, sid);
+    const title = row.title || sid;
+    const admit = (): boolean => owner.owns(generation, scope);
+    if (pinsOk && (orthogonal || !isDir) && !isExternal) {
+      sheets.push({
+        title: tr(isPin ? 'phone_chat_unpin_ordinary' : 'phone_chat_pin_ordinary'),
+        identity: isPin ? 'chat.actions.unpin_ordinary' : 'chat.actions.pin_ordinary',
+        group: 'chat',
+        symbol: $r('sys.symbol.pin'),
+        action: () => {
+          if (!valid()) return;
+          runSelectedConversationAction(
+            owner, row, generation, scope, true,
+            () => isPin ? owner.repo().unpinConversation(sid, manager, admit) : owner.repo().pinConversation(sid, manager, admit),
+            (current: Record<string, Object>) => applyPinChangeToSidebarConfig(current, sid, row.machine, !isPin),
+            isPin ? 'phone_chat_unpinned_ordinary' : 'phone_chat_pinned_ordinary'
+          );
+        }
+      });
+    }
+    const hasDirections = Wire.strings(cfg, 'leaders').some((id: string) => id && id !== sid && id !== owner.mainId);
+    if (!isDir) {
+      if (!orthogonal || hasDirections) {
+      sheets.push({
+        title: tr(orthogonal ? 'phone_chat_direction_settings' : 'phone_chat_make_direction'),
+        identity: 'chat.actions.make_direction',
+        group: 'chat',
+        symbol: $r('sys.symbol.compass'),
+        action: () => {
+          if (!valid()) return;
+          const confirmMake = (): void => {
+            ui.showAlertDialog({
+              title: tr('phone_chat_pin_title'),
+              message: tr(orthogonal ? 'phone_chat_direction_promote_confirm' : 'phone_chat_pin_message'),
+              primaryButton: { value: tr('cancel'), action: () => {} },
+              secondaryButton: {
+                value: tr('phone_chat_make_direction'),
+                action: () => runSelectedConversationAction(
+                  owner, row, generation, scope, false,
+                  () => owner.repo().makeDirection(sid, manager, admit),
+                  (current: Record<string, Object>) => applyMakeDirectionToSidebarConfig(current, sid, row.machine),
+                  'phone_chat_pinned'
+                )
+              }
+            });
+          };
+          if (!orthogonal) {
+            confirmMake();
+            return;
+          }
+          const choices: SheetInfo[] = [];
+          const filePath = '/api/v1/assistant/sessions/' + encodeURIComponent(row.machine) + '/' + encodeURIComponent(sid) + '/direction';
+          const hdrs: Record<string, string> | undefined = manager ? { 'X-Persona-Manager': manager } : undefined;
+          choices.push({
+            title: tr('phone_chat_direction_standalone'),
+            action: () => {
+              if (!valid() || !row.machine) return;
+              runSelectedConversationAction(
+                owner, row, generation, scope, false,
+                () => owner.repo().call(filePath, 'PUT', Wire.payload(['direction'], ['']), '', admit, false, undefined, false, undefined, hdrs),
+                (current: Record<string, Object>) => current,
+                'phone_chat_own_set'
+              );
+            }
+          });
+          for (const dirId of Wire.strings(cfg, 'leaders')) {
+            if (!dirId || dirId === sid || dirId === owner.mainId) continue;
+            const dirRow = owner.conversations.find((item: ResourceRow) => (item.session || item.id) === dirId);
+            const dirTitle = dirRow?.title || dirId;
+            choices.push({
+              title: dirTitle,
+              action: () => {
+                if (!valid() || !row.machine) return;
+                runSelectedConversationAction(
+                  owner, row, generation, scope, false,
+                  () => owner.repo().call(filePath, 'PUT', Wire.payload(['direction'], [dirId]), '', admit, false, undefined, false, undefined, hdrs),
+                  (current: Record<string, Object>) => current,
+                  'phone_chat_moved'
+                );
+              }
+            });
+          }
+          choices.push({
+            title: tr('phone_chat_direction_promote'),
+            action: () => confirmMake()
+          });
+          ui.showActionSheet({
+            title: tr('phone_chat_direction_title'),
+            message: title,
+            sheets: choices
+          });
+        }
+      });
+      }
+    } else {
+      if (pinsOk && !orthogonal && !isExternal) {
+        sheets.push({
+          title: tr('phone_chat_convert_to_pin'),
+          identity: 'chat.actions.convert_to_pin',
+          group: 'chat',
+          symbol: $r('sys.symbol.pin'),
+          action: () => {
+            if (!valid()) return;
+            ui.showAlertDialog({
+              title: tr('phone_chat_convert_to_pin_title'),
+              message: tr('phone_chat_convert_to_pin_message'),
+              primaryButton: { value: tr('cancel'), action: () => {} },
+              secondaryButton: {
+                value: tr('phone_chat_convert_to_pin_confirm'),
+                action: () => runSelectedConversationAction(
+                  owner, row, generation, scope, true,
+                  () => owner.repo().endDirectionAndPin(sid, manager, admit),
+                  (current: Record<string, Object>) => applyEndDirectionToSidebarConfig(current, sid, true, row.machine),
+                  'phone_chat_converted_to_pin'
+                )
+              }
+            });
+          }
+        });
+      }
+      sheets.push({
+        title: tr(orthogonal ? 'phone_chat_direction_settings' : 'phone_chat_end_direction'),
+        identity: 'chat.actions.end_direction',
+        group: 'chat',
+        symbol: $r('sys.symbol.compass'),
+        action: () => {
+          if (!valid()) return;
+          ui.showAlertDialog({
+            title: tr(orthogonal ? 'phone_chat_direction_active_title' : 'phone_chat_unpin_title'),
+            message: orthogonal ? tr('phone_chat_direction_end_confirm') : tr('phone_chat_unpin_message').replace('{name}', title),
+            primaryButton: { value: tr('cancel'), action: () => {} },
+            secondaryButton: {
+              value: tr('phone_chat_end_direction'),
+              action: () => runSelectedConversationAction(
+                owner, row, generation, scope, false,
+                () => owner.repo().endDirection(sid, manager, admit),
+                (current: Record<string, Object>) => applyEndDirectionToSidebarConfig(current, sid, false),
+                'phone_chat_unpinned'
+              )
+            }
+          });
+        }
+      });
+    }
+  }
   if (owner.viewerRole === 'full' && canOfferChatShare({
     connected: owner.connected,
     isDemo: owner.demo,
@@ -348,8 +564,20 @@ export struct DemoModeStrip {
   @Event onExit: () => void = (): void => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
 
+  aboutToDisappear(): void {
+    shellBannerMetrics.setDemoStripHeight(0);
+  }
+
   build() {
     Row({ space: Tokens.spaceS }) {
+      Row()
+        .width(1)
+        .height(1)
+        .opacity(0)
+        .position({ x: 0, y: 0 })
+        .hitTestBehavior(HitTestMode.None)
+        .accessibilityLevel('no')
+        .id(this.env.dark ? 'demo.theme.dark' : 'demo.theme.light')
       SymbolGlyph($r('sys.symbol.wand_and_stars'))
         .fontSize('14vp')
         .fontColor([Colors.working])
@@ -385,6 +613,9 @@ export struct DemoModeStrip {
     .backgroundColor(Colors.workingWash)
     .border({ width: { bottom: PhoneStyle.surfaceEdgeWidth(0.5) }, color: Colors.divider })
     .alignItems(VerticalAlign.Center)
+    .onAreaChange((_old: Area, area: Area) => {
+      shellBannerMetrics.setDemoStripHeight(Number(area.height));
+    })
     .id('demo.banner.strip')
   }
 }
@@ -424,7 +655,7 @@ export struct LookSheetScope {
 
 /**
  * Shared modal host for Wave 40D sheets (`HomeTerminalPage`, `AgentSharingSheet`,
- * `WebPublishPage`, `SpeechSetupSheet`) keeping `Index.ets` concise and modular.
+ * `WebPublishPage`) keeping `Index.ets` concise and modular.
  */
 @ComponentV2
 export struct Wave40SheetHost {
@@ -437,12 +668,10 @@ export struct Wave40SheetHost {
   @Param agentShareOpen: boolean = false;
   @Param agentShareRow: ResourceRow | undefined = undefined;
   @Param webPublishOpen: boolean = false;
-  @Param speechSetupOpen: boolean = false;
   @Param isWide: boolean = false;
   @Event onCloseHomeTerminal: () => void = (): void => {};
   @Event onCloseAgentShare: () => void = (): void => {};
   @Event onCloseWebPublish: () => void = (): void => {};
-  @Event onCloseSpeechSetup: () => void = (): void => {};
   @Event onOpenSession: (row: ResourceRow) => void = (_row: ResourceRow): void => {};
   @Event onOpenAllTerminals: (machine?: ResourceRow) => void = (_machine?: ResourceRow): void => {};
   @Event onOpenLink: (address: string) => void = (_address: string): void => {};
@@ -492,22 +721,6 @@ export struct Wave40SheetHost {
     }
   }
 
-  @Builder speechSetupBuilder() {
-    if (deviceFeatures.voiceCallsOffer) {
-      LookSheetScope({ model: this.model, look: this.look, env: this.env }) {
-        SpeechSetupSheet({
-          offer: deviceFeatures.voiceCallsOffer,
-          onSubmit: async (key: string): Promise<void> => {
-            await deviceFeatures.submitCallsSpeechSetup(key);
-          },
-          onDone: () => this.onCloseSpeechSetup(),
-          onClose: () => this.onCloseSpeechSetup(),
-          onOpenUrl: (address: string) => this.onOpenLink(address)
-        })
-      }
-    }
-  }
-
   build() {
     Stack() {
       Column().width(0).height(0).bindSheet(this.homeTerminalOpen, this.homeTerminalBuilder(), {
@@ -539,15 +752,6 @@ export struct Wave40SheetHost {
         backgroundColor: Colors.sheetBackground,
         onWillDismiss: (d: DismissSheetAction) => { this.onCloseWebPublish(); d.dismiss(); },
         onDisappear: () => this.onCloseWebPublish()
-      })
-      Column().width(0).height(0).bindSheet(this.speechSetupOpen, this.speechSetupBuilder(), {
-        height: SheetSize.LARGE,
-        preferType: this.isWide ? SheetType.CENTER : SheetType.BOTTOM,
-        dragBar: true,
-        showClose: false,
-        backgroundColor: Colors.sheetBackground,
-        onWillDismiss: (d: DismissSheetAction) => { this.onCloseSpeechSetup(); d.dismiss(); },
-        onDisappear: () => this.onCloseSpeechSetup()
       })
     }.width(0).height(0)
   }

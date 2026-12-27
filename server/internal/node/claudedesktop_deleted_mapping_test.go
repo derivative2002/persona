@@ -1,14 +1,16 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +37,7 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 	writeEntrypointTranscript(t, dir, fresh, "claude-desktop-3p", 30*time.Second)
 	_, third := useDesktopDirs(t)
 	entry := writeDesktopEntry(t, third, local, current, false, []string{prior}, "")
-	if got := readClaudeDesktopIndex(home).entries; got != 1 {
+	if got := desktop.ReadIndex(home).Entries; got != 1 {
 		t.Fatalf("before Delete: entries=%d, want 1", got)
 	}
 	before := desktopMappingScanIDs(n.scanOffline())
@@ -51,10 +53,10 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("1794736695195"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	x := readClaudeDesktopIndex(home)
-	if x.entries != 0 || !x.deleted[local] || x.deleted[current] || x.deleted[prior] {
+	x := desktop.ReadIndex(home)
+	if x.Entries != 0 || !x.Deleted[local] || x.Deleted[current] || x.Deleted[prior] {
 		t.Fatalf("invalid fixture: entries=%d, localMarker=%t, currentMarker=%t, priorMarker=%t",
-			x.entries, x.deleted[local], x.deleted[current], x.deleted[prior])
+			x.Entries, x.Deleted[local], x.Deleted[current], x.Deleted[prior])
 	}
 	for pass := 0; pass < 3; pass++ {
 		got := desktopMappingScanIDs(n.scanOffline())
@@ -113,10 +115,7 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 	if got := desktopMappingScanIDs(n.scanOffline()); !got[current] || !got[prior] {
 		t.Fatalf("after marker removal: current listed=%t, prior listed=%t; want both listed", got[current], got[prior])
 	}
-	claudeDesktopFiles.Lock()
-	_, retained := claudeDesktopFiles.associations[marker]
-	claudeDesktopFiles.Unlock()
-	if retained {
+	if desktop.HasRetainedAssociation(marker) {
 		t.Fatal("the removed marker's retained association was not cleaned up")
 	}
 }
@@ -145,9 +144,9 @@ func TestDesktopLocalMarkerWithoutObservedEntryDoesNotHide(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(indexDir, "deleted_"+local), []byte("1794736695195"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	x := readClaudeDesktopIndex(home)
-	if x.entries != 0 || len(x.deleted) != 1 || x.named[neverIndexed] {
-		t.Fatalf("invalid control: entries=%d deleted=%d named=%t", x.entries, len(x.deleted), x.named[neverIndexed])
+	x := desktop.ReadIndex(home)
+	if x.Entries != 0 || len(x.Deleted) != 1 || x.Named[neverIndexed] {
+		t.Fatalf("invalid control: entries=%d deleted=%d named=%t", x.Entries, len(x.Deleted), x.Named[neverIndexed])
 	}
 	if got := desktopMappingScanIDs(n.scanOffline()); !got[neverIndexed] || !got[fresh] {
 		t.Fatalf("zero entries: never-indexed listed=%t, fresh listed=%t; want both listed", got[neverIndexed], got[fresh])
@@ -159,58 +158,6 @@ func TestDesktopLocalMarkerWithoutObservedEntryDoesNotHide(t *testing.T) {
 		t.Fatalf("with a readable entry: never-indexed listed=%t, fresh listed=%t, readable listed=%t; want false, true, true",
 			got[neverIndexed], got[fresh], got[readable])
 	}
-}
-
-func TestDesktopAssociationBounds(t *testing.T) {
-	t.Run("transcripts per entry", func(t *testing.T) {
-		e := claudeDesktopEntry{transcript: "a6730000-0000-4000-8000-000000000001"}
-		for i := 0; i < maxDesktopAssociationTranscripts+10; i++ {
-			e.prior = append(e.prior, fmt.Sprintf("a6730000-0000-4000-8000-%012d", i+2))
-		}
-		e.prior = append(e.prior, "not-a-transcript", e.transcript)
-		got := desktopAssociationTranscripts(e)
-		if len(got) != maxDesktopAssociationTranscripts || got[0] != e.transcript {
-			t.Fatalf("retained transcripts=%d, first=%q; want %d with current first", len(got), got[0], maxDesktopAssociationTranscripts)
-		}
-		seen := map[string]bool{}
-		for _, id := range got {
-			if seen[id] || !validID(id) {
-				t.Fatalf("invalid or duplicate retained id %q", id)
-			}
-			seen[id] = true
-		}
-	})
-
-	t.Run("entries", func(t *testing.T) {
-		claudeDesktopFiles.Lock()
-		oldAssociations, oldClock := claudeDesktopFiles.associations, claudeDesktopFiles.associationClock
-		claudeDesktopFiles.associations, claudeDesktopFiles.associationClock = map[string]*claudeDesktopAssociation{}, 0
-		claudeDesktopFiles.Unlock()
-		t.Cleanup(func() {
-			claudeDesktopFiles.Lock()
-			claudeDesktopFiles.associations, claudeDesktopFiles.associationClock = oldAssociations, oldClock
-			claudeDesktopFiles.Unlock()
-		})
-		_, third := useDesktopDirs(t)
-		localID := func(i int) string { return fmt.Sprintf("96730000-0000-4000-8000-%012d", i) }
-		for i := 0; i <= maxDesktopAssociations; i++ {
-			transcript := fmt.Sprintf("96731000-0000-4000-8000-%012d", i)
-			writeDesktopEntry(t, third, localID(i), transcript, false, nil, "")
-		}
-		readClaudeDesktopIndex("")
-		claudeDesktopFiles.Lock()
-		defer claudeDesktopFiles.Unlock()
-		if got := len(claudeDesktopFiles.associations); got != maxDesktopAssociations {
-			t.Fatalf("retained entries=%d, want bound %d", got, maxDesktopAssociations)
-		}
-		indexDir := filepath.Join(third, "claude-code-sessions", "account", "org")
-		if _, ok := claudeDesktopFiles.associations[filepath.Join(indexDir, "deleted_"+localID(0))]; ok {
-			t.Fatal("the oldest association was not evicted")
-		}
-		if _, ok := claudeDesktopFiles.associations[filepath.Join(indexDir, "deleted_"+localID(maxDesktopAssociations))]; !ok {
-			t.Fatal("the newest association was evicted")
-		}
-	})
 }
 
 func desktopMappingScanIDs(rows []proto.Session) map[string]bool {

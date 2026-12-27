@@ -185,7 +185,7 @@ class ConversationDeleteTest {
 
     @Test fun mainSupervisorAndWorkingChatsNeverShowDelete() {
         val hub = DeleteHub(main, first, busy, supervisor, builtInSupervisor = supervisor.sessionId)
-        rule.setContent {
+        rule.setFlatSidebarContent {
             PersonaTheme(reduceMotion = true, style = AppStyle.Brief) {
                 CompositionLocalProvider(LocalHubFeatures provides setOf(ConversationDeleteFeature)) {
                     AssistantScreen(
@@ -224,7 +224,7 @@ class ConversationDeleteTest {
         rule.waitForIdle()
 
         // Built-in background supervisor (folded under All chats): never offers Delete….
-        rule.onNodeWithText("All chats (3)").performScrollTo().performClick()
+        rule.onNodeWithText("All chats").performScrollTo().performClick()
         rule.waitForIdle()
         rule.onNode(hasText(rule.activity.getString(R.string.assistant_background_supervisor)) and hasClickAction())
             .performScrollTo()

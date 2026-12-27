@@ -71,6 +71,7 @@ internal interface AssistantSettingsApi {
     suspend fun taskTrust(): List<TaskTrustKind> = throw UnsupportedOperationException("Task trust unavailable")
     suspend fun revokeTaskTrust(key: String): Unit = throw UnsupportedOperationException("Task trust unavailable")
     suspend fun leaders(): List<DirectionLeader> = throw UnsupportedOperationException("Leaders unavailable")
+    suspend fun directionNotes(id: String): DirectionLeader? = null
     suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?): DirectionNotesResult =
         throw UnsupportedOperationException("Direction notes unavailable")
     suspend fun repositories(): RepositoryCatalog = throw UnsupportedOperationException("Repositories unavailable")
@@ -102,6 +103,7 @@ internal fun AssistantManagement.settingsApi(): AssistantSettingsApi {
         override suspend fun taskTrust() = management.taskTrust()
         override suspend fun revokeTaskTrust(key: String) = management.revokeTaskTrust(key)
         override suspend fun leaders() = management.leaders()
+        override suspend fun directionNotes(id: String) = management.directionNotes(id)
         override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?) =
             management.updateDirectionNotes(id, notes, notesAt)
         override suspend fun repositories() = management.repositories()
@@ -262,6 +264,7 @@ internal data class AssistantSettingsUiState(
     val taskTrust: TaskTrustState = TaskTrustState(),
     val directionNotes: DirectionNotesState = DirectionNotesState(),
     val repositories: RepositoriesState = RepositoriesState(),
+    val savingAcceptLandingGuard: AcceptLandingGuardSwitch? = null,
 ) {
     val permissionSupported: Boolean get() = !loading && !loadFailed &&
         config?.permissionDefaults?.supports(config.manager) == true
@@ -278,6 +281,8 @@ internal class AssistantSettingsState(
      */
     private val mainChanged: suspend () -> Unit = {},
     private val recentTaskChatsChanged: suspend () -> suspend (Boolean?) -> Unit = { {} },
+    /** Current conversation titles by session id, used to label pinned conversations in the notes list (#40579). */
+    private val conversationTitles: () -> Map<String, String> = { emptyMap() },
     /** After a move: the conversation list now comes from the other machine. */
     private val onMoved: suspend () -> Unit = {},
 ) {
@@ -338,6 +343,7 @@ internal class AssistantSettingsState(
     /** A default for future conversations; never writes the current conversation's mode. */
     suspend fun setDefaultPermission(mode: String) {
         val config = state.value.config ?: return
+        if (config.supportsPermissionTier) return
         val owner = config.manager?.takeIf(String::isNotBlank) ?: return
         if (!state.value.permissionSupported ||
             (config.defaultPermissionMode ?: "default") == mode) return
@@ -516,6 +522,7 @@ internal class AssistantSettingsState(
     /** Task orchestration policy (#18766): confirmed by hub echo. Autonomous always requires explicit confirmation. */
     suspend fun setOrchestrationPolicy(policy: OrchestrationPolicy, confirmAutonomous: Boolean = false) {
         val config = state.value.config ?: return
+        if (config.supportsPermissionTier) return
         val current = config.effectiveOrchestrationPolicy ?: return
         if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
         if (policy == OrchestrationPolicy.Autonomous && !confirmAutonomous) return
@@ -537,6 +544,7 @@ internal class AssistantSettingsState(
      */
     suspend fun chooseOrchestrationPolicy(policy: OrchestrationPolicy) {
         val config = state.value.config ?: return
+        if (config.supportsPermissionTier) return
         val current = config.effectiveOrchestrationPolicy ?: return
         if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
         if (policy == OrchestrationPolicy.Autonomous) {
@@ -925,6 +933,18 @@ internal class AssistantSettingsState(
         )
     }
 
+    suspend fun setAgentReplyWakeDefault(mode: String): Boolean {
+        val config = state.value.config ?: return false
+        val was = config.agentReplyWakeDefault ?: return false
+        if (was == mode || mode !in AssistantGovernanceBounds.REPLY_WAKE_DEFAULTS) return false
+        return updateGovernanceConfig(
+            optimistic = { it.copy(agentReplyWakeDefault = mode) },
+            rollback = { it.copy(agentReplyWakeDefault = was) },
+            update = AssistantConfigUpdate(agentReplyWakeDefault = mode),
+            verify = { it.agentReplyWakeDefault == null || it.agentReplyWakeDefault == mode },
+        )
+    }
+
     suspend fun setTaskLessons(on: Boolean, expectedOwner: String? = null): Boolean {
         val config = state.value.config ?: return false
         val was = config.taskLessons ?: return false
@@ -978,6 +998,57 @@ internal class AssistantSettingsState(
             update = AssistantConfigUpdate(waitUntil = on),
             verify = { it.waitUntil == null || it.waitUntil == on },
         )
+    }
+
+    /**
+     * Sparse toggle for one deterministic accept-landing guard (#30002, #30007).
+     * Optimistically toggles the switch with saving state, confirms hub echo and manager identity,
+     * and rolls back with an error notice on failure, unconfirmed response, or cancellation.
+     */
+    suspend fun setAcceptLandingGuard(
+        guard: AcceptLandingGuardSwitch,
+        on: Boolean,
+        expectedOwner: String? = null,
+    ): Boolean {
+        val current = state.value.config ?: return false
+        val was = guard.value(current) ?: return false
+        if (was == on || state.value.busy) return false
+        val owner = current.manager?.takeIf(String::isNotBlank)
+        if (expectedOwner != null && owner != null && owner != expectedOwner) return false
+        val revision = configRevision
+        set { copy(config = guard.with(current, on), savingAcceptLandingGuard = guard) }
+        var confirmed = true
+        val ok = try {
+            perform(SettingsText(R.string.assistant_settings_save_failed), preferMessage = true) {
+                val updated = api.updateConfig(guard.update(on))
+                currentCoroutineContext().ensureActive()
+                if (revision != configRevision) return@perform
+                val ownerMatches = owner == null || updated.manager == owner
+                if (!ownerMatches || guard.value(updated) != on) {
+                    confirmed = false
+                    return@perform
+                }
+                set { copy(config = updated) }
+            }
+        } catch (cancelled: CancellationException) {
+            if (revision == configRevision) {
+                set { copy(config = this.config?.let { guard.with(it, was) }, savingAcceptLandingGuard = null) }
+            }
+            throw cancelled
+        } finally {
+            set { copy(savingAcceptLandingGuard = null) }
+        }
+        if ((!ok || !confirmed) && revision == configRevision) {
+            set {
+                copy(
+                    config = this.config?.let { guard.with(it, was) },
+                    notice = if (ok && !confirmed) {
+                        SettingsNotice(SettingsText(R.string.assistant_governance_accept_landing_unconfirmed), error = true)
+                    } else notice,
+                )
+            }
+        }
+        return ok && confirmed
     }
 
     suspend fun setFoldRoutineRelayReplies(on: Boolean): Boolean {
@@ -1149,6 +1220,36 @@ internal class AssistantSettingsState(
         )
     }
 
+    /** Sparse save for Auto-compaction & idle release with manager identity and echo confirmation. */
+    suspend fun saveAutoCompact(patch: AutoCompactPatch, expectedOwner: String): AutoCompactSaveOutcome {
+        val current = state.value.config ?: return AutoCompactSaveOutcome.Failed("")
+        if (patch.isEmpty) return AutoCompactSaveOutcome.Saved(current)
+        if (state.value.busy) return AutoCompactSaveOutcome.Failed("")
+        val revision = configRevision
+        set { copy(busy = true) }
+        return try {
+            val updated = api.updateConfig(patch.toConfigUpdate())
+            currentCoroutineContext().ensureActive()
+            val hasManagerIdentity = !updated.manager.isNullOrBlank() || !current.manager.isNullOrBlank()
+            if (hasManagerIdentity && updated.manager != expectedOwner) {
+                AutoCompactSaveOutcome.WrongAssistant
+            } else if (!patch.matchesResponse(updated)) {
+                val mainDropped = AutoCompactNumberField.MainCompactWindow in patch.numbers &&
+                    updated.mainCompactWindow == null
+                AutoCompactSaveOutcome.Unconfirmed(mainUnsupported = mainDropped)
+            } else {
+                if (revision == configRevision) set { copy(config = updated) }
+                AutoCompactSaveOutcome.Saved(updated)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            AutoCompactSaveOutcome.Failed(error.message?.trim().orEmpty())
+        } finally {
+            set { copy(busy = false) }
+        }
+    }
+
     // ------------------------------------------------------------------ Task trust
 
     suspend fun loadTaskTrust() {
@@ -1186,7 +1287,33 @@ internal class AssistantSettingsState(
         set { copy(directionNotes = directionNotes.copy(loading = true, failed = false)) }
         try {
             val active = api.leaders().filter { it.id.isNotBlank() && !it.ended }
-            set { copy(directionNotes = DirectionNotesState(leaders = active, supported = true)) }
+            val seen = active.mapTo(HashSet()) { it.id }
+            val cfg = state.value.config ?: runCatching { api.config() }.getOrNull()
+            val mainId = cfg?.main?.takeIf(String::isNotBlank)
+            val background = cfg?.backgroundSupervisor?.takeIf(String::isNotBlank)
+            val titleMap = conversationTitles()
+            val pinnedEntries = cfg?.conversationPins.orEmpty().mapNotNull { raw ->
+                val id = raw.normalized()?.conversationId ?: return@mapNotNull null
+                if (id == mainId || id == background || !seen.add(id)) return@mapNotNull null
+                val fallbackTitle = titleMap[id].orEmpty()
+                val detail = try {
+                    api.directionNotes(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                DirectionLeader(
+                    id = id,
+                    name = detail?.name.orEmpty(),
+                    title = detail?.title?.takeIf(String::isNotBlank) ?: fallbackTitle,
+                    project = detail?.project.orEmpty(),
+                    ended = false,
+                    notes = detail?.notes.orEmpty(),
+                    notesAt = detail?.notesAt,
+                )
+            }
+            set { copy(directionNotes = DirectionNotesState(leaders = active + pinnedEntries, supported = true)) }
         } catch (error: CancellationException) {
             throw error
         } catch (_: UnsupportedOperationException) {

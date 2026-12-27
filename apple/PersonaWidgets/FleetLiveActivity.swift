@@ -307,7 +307,7 @@ struct FleetActionRow: View {
     var item: FleetState.Item
 
     var body: some View {
-        if let id = item.interaction {
+        if let id = item.interaction, !id.isEmpty {
             HStack(spacing: 10) {
                 switch item.kind {
                 // Deny / View: the system's neutral fill with primary words (white on gray was 1.6:1 on a light lock
@@ -383,9 +383,9 @@ struct FleetLockScreen: View {
             }
             if stale {
                 EmptyView()
-            } else if let act = state.firstActionable {
+            } else if let act = state.lockScreenAction(stale: stale) {
                 // Allow / Approve need Face ID first (authenticationRequired); Deny works locked.
-                FleetRow(item: act, showTitle: state.details)
+                FleetRow(item: act, showTitle: true)
                 FleetActionRow(item: act)
             } else if state.details {
                 ForEach(state.items.prefix(FleetLiveActivity.rows)) { FleetRow(item: $0, showTitle: true) }

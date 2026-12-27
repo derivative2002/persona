@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -114,7 +115,10 @@ export struct HandoffActions {
       const path = todoHandoffPath(this.todo);
       if (this.receipt?.deliveryStatus === 'unknown' || this.receipt?.deliveryStatus === 'pending') {
         const receiptId = this.receipt.id;
-        const records = await this.model.repo().call(path + 's', 'GET', {}, '', valid);
+        // todoHandoffPath already returns the plural /tasks/{id}/handoffs twin (and the legacy
+        // singular /todos/{id}/handoff is handled by the repository fallback); appending 's' here
+        // produced /handoffss and broke pending/unknown receipt refresh (#34278 W1b).
+        const records = await this.model.repo().call(path, 'GET', {}, '', valid);
         if (valid()) {
           const updated = findTodoHandoff(records as Object as JsonObject, receiptId);
           if (updated) this.receipt = updated;
@@ -337,7 +341,7 @@ export struct CompactHandoffPanel {
     this.failure = '';
     this.loading = true;
     try {
-      const data = await model.repo().call(todoHandoffPath(sw.todoId) + 's', 'GET', {}, '', valid);
+      const data = await model.repo().call(todoHandoffPath(sw.todoId, 'GET'), 'GET', {}, '', valid);
       if (!valid()) return;
       this.handoff = findTodoHandoff(data as Object as JsonObject, sw.handoffId);
       if (!this.handoff && !sw.text) this.failure = tr('collab_handoff_unavailable');
@@ -395,8 +399,9 @@ export struct CompactHandoffPanel {
     }
     .width('100%')
     .padding(Tokens.inset)
-    .backgroundColor(Colors.subtle)
-    .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusControl })
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: Tokens.radiusCard })
     .alignItems(HorizontalAlign.Start)
     .id('chat.compact_handoff.' + this.engineSwitch.handoffId)
   }

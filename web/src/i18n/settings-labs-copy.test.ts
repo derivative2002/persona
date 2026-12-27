@@ -34,12 +34,17 @@ describe("Settings › Labs copy", () => {
     }
   });
 
-  it.each(Object.entries(locales))("%s explains what the Health layout changes and what rollback keeps", (_language, copy) => {
-    expect(copy.health_workspace_title.trim()).not.toBe("");
-    expect(copy.health_workspace_activation.trim()).not.toBe("");
-    expect(copy.health_workspace_rollback.trim()).not.toBe("");
+  it.each(Object.entries(locales))("%s drops the withdrawn Health workspace and dashboard Labs copy", (_language, copy) => {
+    const keys = Object.keys(copy);
+    for (const retired of [
+      "health_workspace_title", "health_workspace_hint", "health_workspace_activation",
+      "health_workspace_rollback", "health_workspace_preview_today", "health_workspace_preview_chat",
+      "health_dashboard_title", "health_dashboard_hint", "health_dashboard_requires_workspace",
+      "health_dashboard_activation", "health_dashboard_rollback",
+    ]) {
+      expect(keys, retired).not.toContain(retired);
+    }
     expect(copy.health_workspace_requires_health).toContain("›");
-    expect(copy.health_workspace_preview_today).not.toBe(copy.health_workspace_preview_chat);
   });
 
   it.each([
@@ -57,6 +62,12 @@ describe("Settings › Labs copy", () => {
     const enKeys = Object.keys(en).sort();
     expect(Object.keys(ja).sort()).toEqual(enKeys);
     expect(Object.keys(zhHans).sort()).toEqual(enKeys);
+  });
+
+  it.each(Object.entries(locales))("%s counts only the supported switches in the workspace summary and shortcut", (_language, copy) => {
+    expect(copy.collaboration_workspace_status).toContain("{count}");
+    expect(copy.collaboration_workspace_status).toContain("{total}");
+    expect(copy.collaboration_workspace_enable_all).not.toMatch(/three|3|三项|3つ/i);
   });
 
   it.each(Object.entries(locales))("%s drops the graduated Settings preview card copy", (_language, copy) => {

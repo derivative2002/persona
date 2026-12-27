@@ -1,6 +1,6 @@
 // Local display preferences for the Web sidebar (#27527):
-// 1. Per-row metadata visibility on Persona chats & pinned direction rows (machine badge, fork/origin icon, timestamp,
-//    and secondary status/count hints). All enabled by default so fresh profiles render identically to main.
+// 1. Per-row metadata visibility on Persona chats & pinned direction rows (todo tag, direction badge,
+//    machine badge, fork/origin icon, timestamp, and secondary status/count hints). Machine badge starts hidden.
 // 2. Per-entry visibility for primary navigation and More pages (built-in optional pages and installed extension
 //    nav_page entries), chosen in Settings › Appearance (views/settings/SidebarNavVisibility.tsx). Core recovery entries
 //    (Settings) are protected from being hidden; hiding only removes the sidebar/More entry while keeping direct routes
@@ -19,7 +19,9 @@ export type SidebarRowDisplayKey = keyof SidebarRowDisplayPrefs;
 
 export type SidebarRowDisplayPrefs = {
   todoTag: boolean;
-  /** Execution-machine / host name capsule (`data-execution-machine`). */
+  /** Direction indicator icon (`data-direction-indicator`), enabled by default on Web (#40229). */
+  directionBadge: boolean;
+  /** Execution-machine / host name capsule (`data-execution-machine`), hidden by default on Web (#40229). */
   machineBadge: boolean;
   /** Fork / branch origin icon (`OriginMark`, including spawned fork icon and origin marks). */
   originMark: boolean;
@@ -31,7 +33,8 @@ export type SidebarRowDisplayPrefs = {
 
 export const DEFAULT_ROW_DISPLAY: SidebarRowDisplayPrefs = Object.freeze({
   todoTag: true,
-  machineBadge: true,
+  directionBadge: true,
+  machineBadge: false,
   originMark: true,
   timestamp: true,
   secondaryHints: true,
@@ -44,7 +47,8 @@ export const PROTECTED_NAV_PAGES: ReadonlySet<string> = new Set(["settings"]);
 
 export const isProtectedNavPage = (k: string): boolean => PROTECTED_NAV_PAGES.has(k);
 
-export const isDefaultRowDisplay = (prefs: SidebarRowDisplayPrefs): boolean => ROW_KEYS.every((key) => prefs[key]);
+export const isDefaultRowDisplay = (prefs: SidebarRowDisplayPrefs): boolean =>
+  ROW_KEYS.every((key) => prefs[key] === DEFAULT_ROW_DISPLAY[key]);
 
 export function parseRowDisplay(raw: string | null): SidebarRowDisplayPrefs {
   if (!raw) return DEFAULT_ROW_DISPLAY;
@@ -52,7 +56,7 @@ export function parseRowDisplay(raw: string | null): SidebarRowDisplayPrefs {
     const o = JSON.parse(raw) as Record<string, unknown> | null;
     if (!o || typeof o !== "object") return DEFAULT_ROW_DISPLAY;
     const next = { ...DEFAULT_ROW_DISPLAY };
-    for (const key of ROW_KEYS) next[key] = o[key] !== false;
+    for (const key of ROW_KEYS) next[key] = typeof o[key] === "boolean" ? o[key] : DEFAULT_ROW_DISPLAY[key];
     return isDefaultRowDisplay(next) ? DEFAULT_ROW_DISPLAY : next;
   } catch {
     return DEFAULT_ROW_DISPLAY;
@@ -63,7 +67,7 @@ export function serializeRowDisplay(p: SidebarRowDisplayPrefs): string | null {
   if (isDefaultRowDisplay(p)) return null;
   const out: Partial<SidebarRowDisplayPrefs> = {};
   for (const k of ROW_KEYS) {
-    if (!p[k]) out[k] = false;
+    if (p[k] !== DEFAULT_ROW_DISPLAY[k]) out[k] = p[k];
   }
   return JSON.stringify(out);
 }
@@ -127,8 +131,9 @@ function saveRowDisplay(next: SidebarRowDisplayPrefs) {
 
 export function setSidebarRowDisplayOption(key: SidebarRowDisplayKey, visible: boolean) {
   const cur = getSidebarRowDisplay();
-  if (cur[key] === visible) return;
-  saveRowDisplay({ ...cur, [key]: visible });
+  const next = cur[key] === visible ? cur : { ...cur, [key]: visible };
+  if (cur[key] === visible && rowCached.raw === serializeRowDisplay(next)) return;
+  saveRowDisplay(next);
 }
 
 export function toggleSidebarRowDisplayOption(key: SidebarRowDisplayKey) {
@@ -200,16 +205,20 @@ export function isNavPageHidden(key: string): boolean {
 export function setNavPageHidden(key: string, hidden: boolean) {
   if (!key || PROTECTED_NAV_PAGES.has(key)) return;
   const cur = getHiddenNavPages();
-  if (cur.has(key) === hidden) return;
+  const clearLegacyHealth = key === "p:health/home" && cur.has("health");
+  if (cur.has(key) === hidden && !clearLegacyHealth) return;
   const next = new Set(cur);
   if (hidden) next.add(key);
   else next.delete(key);
+  if (clearLegacyHealth) next.delete("health");
   saveHiddenNavPages(next);
 }
 
-export function toggleNavPageHidden(key: string) {
+export function toggleNavPageHidden(key: string, currentlyHidden?: boolean) {
   if (!key || PROTECTED_NAV_PAGES.has(key)) return;
-  setNavPageHidden(key, !getHiddenNavPages().has(key));
+  const cur = getHiddenNavPages();
+  const isHidden = currentlyHidden ?? (cur.has(key) || (key === "p:health/home" && cur.has("health")));
+  setNavPageHidden(key, !isHidden);
 }
 
 export function restoreHiddenNavPages(keys: readonly string[]) {

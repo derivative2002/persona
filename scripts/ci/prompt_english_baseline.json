@@ -40,7 +40,7 @@
     ]
   },
   "assistant": {
-    "count": 116,
+    "count": 114,
     "files": [
       "assistant/acceptance.md",
       "assistant/acceptance_input.md",
@@ -55,7 +55,6 @@
       "assistant/chat_reply.md",
       "assistant/chat_reply_hint.md",
       "assistant/claude_md.md",
-      "assistant/compact_instructions.md",
       "assistant/compact_recovery.md",
       "assistant/context.md",
       "assistant/context_direct.md",
@@ -81,7 +80,6 @@
       "assistant/outbound_tone_adapt.md",
       "assistant/owner_words_standing.md",
       "assistant/owner_words_wake.md",
-      "assistant/page_routine_run.md",
       "assistant/parent_closeout_wake.md",
       "assistant/pinned_shared_skills.md",
       "assistant/pr_followup.md",

@@ -18,6 +18,10 @@ const (
 	WeeklyReviewKey  = "assistant.weekly_review"
 )
 
+// ModuleSettingKeys are the profile-backed module settings bound by the assistant root. Keeping the list here lets
+// the root bind them in one loop instead of repeating five literals in its settings slice.
+var ModuleSettingKeys = []string{BriefingWaitsKey, WeeklyReviewKey, modapi.OwnerWordsProgressAwayKey, modapi.OwnerWordsTriageEnabledKey, modapi.OwnerWordsTriageEveryKey}
+
 var profileSettings = map[string]struct{ card, applied string }{
 	BriefingWaitsKey:                  {"change_briefing_waits", BriefingWaitsKey + " updated; the next briefing's deterministic wait lists use it."},
 	modapi.OwnerWordsProgressAwayKey:  {"change_progress_away", modapi.OwnerWordsProgressAwayKey + " updated."},
@@ -26,10 +30,19 @@ var profileSettings = map[string]struct{ card, applied string }{
 }
 
 type moduleValueHost interface {
+	BriefingSetting(context.Context) (modapi.Setting, bool)
 	Store() platform.Store
 	Hello(context.Context) assistantwire.Hello
+	ReversibleSettingsEnabled(context.Context) bool
 	ReadModuleValue(context.Context, string) json.RawMessage
 	UpdateModuleValue(context.Context, string, func(*ModuleValue) error) error
+}
+
+func (values ModuleValues) setting(ctx context.Context, key string) (modapi.Setting, bool) {
+	if key == BriefingWaitsKey {
+		return values.host.BriefingSetting(ctx)
+	}
+	return values.modules.Setting(key)
 }
 
 type weeklySettings interface {
@@ -66,7 +79,7 @@ func (values ModuleValues) Hidden(ctx context.Context, key string) bool {
 	if _, known := profileSettings[key]; !known {
 		return false
 	}
-	_, loaded := values.modules.Setting(key)
+	_, loaded := values.setting(ctx, key)
 	return !loaded
 }
 
@@ -79,7 +92,7 @@ func (values ModuleValues) Get(ctx context.Context, key string) (string, error) 
 		raw, err := json.Marshal(value)
 		return string(raw), err
 	}
-	setting, ok := values.modules.Setting(key)
+	setting, ok := values.setting(ctx, key)
 	if !ok {
 		return "", UnavailableModuleSetting(key)
 	}
@@ -110,7 +123,7 @@ func (values ModuleValues) Prepare(ctx context.Context, key string, raw json.Raw
 	if key == WeeklyReviewKey {
 		return values.weekly.PrepareChange(ctx, raw)
 	}
-	setting, ok := values.modules.Setting(key)
+	setting, ok := values.setting(ctx, key)
 	if !ok {
 		return nil, "", UnavailableModuleSetting(key)
 	}
@@ -123,7 +136,7 @@ func (values ModuleValues) Prepare(ctx context.Context, key string, raw json.Raw
 	after, _ := json.Marshal(next)
 	oldView, newView := setting.Value(stored), setting.Value(next)
 	policy := values.host.Hello(ctx).Assistant
-	automatic := policy.AutoApproveReversibleSettings && ReversibleSettingAutoApproved(key) ||
+	automatic := ReversibleSettingAutoApproved(key) && values.host.ReversibleSettingsEnabled(ctx) ||
 		policy.InternalFleetAutonomy && InternalFleetAutoApproved(key)
 	if automatic && bytes.Equal(before, after) || !automatic && bytes.Equal(oldView, newView) {
 		return nil, key + " is unchanged", nil

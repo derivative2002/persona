@@ -121,8 +121,8 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         self.sideCount = sideCount
         self.hosted = hosted
         self.showsSpace = showsSpace
-        offersTakeover = session.isCodex && !session.canSend && session.capabilities?.takeover?.canResume == true
-        offersContinuation = session.isCodex && !session.canSend && session.capabilities?.takeover != nil
+        offersTakeover = session.offersTakeover
+        offersContinuation = session.offersTakeoverContinuation
         self.terminalResume = terminalResume
         self.terminalPlacement = terminalPlacement
         self.headerProjection = headerProjection
@@ -145,7 +145,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
             && a.rowProjection == b.rowProjection
             && a.workspaceProjection == b.workspaceProjection
             && a.session.state == b.session.state && a.session.status == b.session.status
-            && a.session.capabilities == b.session.capabilities
+            && a.session.unlisted == b.session.unlisted && a.session.capabilities == b.session.capabilities
             && a.session.state == b.session.state && a.session.status == b.session.status
             && a.session.canTerminal == b.session.canTerminal && a.session.canRename == b.session.canRename
             && a.session.canClose == b.session.canClose && a.session.canAttach == b.session.canAttach
@@ -168,6 +168,8 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     nonisolated var items: [AgentActionItem] {
         var out: [AgentActionItem] = []
         func add(_ id: AgentActionItem.ID, _ group: AgentActionItem.Group = .navigation) {
+            // A history detail has no list membership, even if the hub advertises Agent actions.
+            guard !session.unlisted || id == .copyDirectory || id == .backToChat else { return }
             out.append(AgentActionItem(id: id, group: group))
         }
         if currentPane != .chat { add(.backToChat) }
@@ -399,16 +401,10 @@ struct AgentActionMenuReader: View {
     let handlers: AgentMenuHandlers
 
     var body: some View {
-        #if os(iOS)
         let link = model.link(session.group)
         let projection = usesHeaderPlacements ? link?.uiPlacementProjection : nil
         let rowProjection = usesHeaderPlacements ? nil : link?.uiPlacementProjection(in: AgentRowPlacement.region.id)
         let workspaceProjection = usesHeaderPlacements ? link?.uiPlacementProjection(in: FileWorkspacePlacement.region.id) : nil
-        #else
-        let projection: UIPlacementProjection? = nil
-        let rowProjection: UIPlacementProjection? = nil
-        let workspaceProjection: UIPlacementProjection? = nil
-        #endif
         AgentActionMenu(facts: AgentActionFacts(session: session, model: model, currentPane: currentPane, hosted: hosted,
                                                 showsSpace: showsSpace, showsLinkedTodo: showsLinkedTodo, sides: sides,
                                                 headerProjection: projection, rowProjection: rowProjection, workspaceProjection: workspaceProjection),
@@ -443,7 +439,10 @@ struct AgentActionMenu: View, Equatable {
             #if DEBUG || PERF_SIGNPOST
             let _ = PerfTrace.body("RowMenu.content")
             #endif
-            let now = { model.latest(facts.key) }
+            let now = { () -> Session? in
+                guard let current = model.latest(facts.key), !current.unlisted else { return nil }
+                return current
+            }
             let layout = facts.layout
             // Type-erased boundaries keep the many conditional actions out of the chat page's large Debug stack frames.
             // Every item still comes from the shared `facts.items` inventory: a few on the top level, the rest in More (#13396).
@@ -460,7 +459,7 @@ struct AgentActionMenu: View, Equatable {
     @inline(never)
     private func trailingSections(last: AgentActionItem?, now: @escaping () -> Session?) -> AnyView {
         AnyView(Group {
-            if let pinnedOrder {
+            if let pinnedOrder, !facts.session.unlisted {
                 PinnedAgentOrderMenu(key: facts.key, shown: pinnedOrder)
             }
             if let last {
@@ -563,7 +562,7 @@ struct AgentActionMenu: View, Equatable {
             }
         case .unlinkTodo:
             Button {
-                guard let todo = s.todo else { return }
+                guard model.latest(facts.key)?.unlisted != true, let todo = s.todo else { return }
                 Task {
                     do { try await TodoStore.shared.unlinkAgent(todoID: todo.id, machineID: s.machineID, sessionID: s.sessionID) }
                     catch { model.show(error) }
@@ -588,7 +587,7 @@ struct AgentActionMenu: View, Equatable {
             Button { handlers.navigate(s, .share) } label: { label(item.id, Theme.Icon.share) }
                 .accessibilityIdentifier("agent-share")
         case .copyDirectory:
-            Button { UIPasteboard.general.string = now()?.cwd } label: { label(item.id, Theme.Icon.folder) }
+            Button { UIPasteboard.general.string = now()?.cwd ?? s.cwd } label: { label(item.id, Theme.Icon.folder) }
         case .terminal:
             Button { handlers.navigate(s, .terminal(resume: false)) } label: { label(item.id, Theme.Icon.terminal) }
         case .copyResume:

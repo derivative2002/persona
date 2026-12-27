@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -10,15 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func TestIdleCompactionDeliveryWaitFitsRelayBudget(t *testing.T) {
-	if idleCompactionDeliveryWait <= 0 || idleCompactionDeliveryWait >= 90*time.Second {
-		t.Fatalf("idle delivery wait %s does not fit the manager's 90s relay budget", idleCompactionDeliveryWait)
-	}
-	if idleCompactionDeliveryWait >= assistantCompactTimeout {
-		t.Fatal("delivery still waits for the entire compaction timeout")
-	}
-}
 
 // The manager does not cancel assistant.send on a caller deadline. Exercise that
 // real RPC boundary and the once_id retry path, not just a directly canceled ctx.
@@ -69,8 +62,8 @@ func TestIdleCompactionRelayWaitIsBoundedAndRetryable(t *testing.T) {
 	t.Logf("bounded RPC refusal after compact marker: %s", time.Since(started))
 	unlocked := make(chan struct{})
 	go func() {
-		typing := n.typing.lock(p.id)
-		life := n.assistantLife.lock(p.id)
+		typing := n.execution().Writes().Take(p.id)
+		life := n.assistantExec().Life().Take(p.id)
 		life()
 		typing()
 		close(unlocked)
@@ -92,8 +85,8 @@ func TestIdleCompactionRelayWaitIsBoundedAndRetryable(t *testing.T) {
 		At: time.Now(), Policy: &idleCompactPolicy, Source: &proto.MessageSource{Kind: proto.SourceSupervision},
 	}))
 	stop()
-	typing := n.typing.lock(p.id)
-	life := n.assistantLife.lock(p.id)
+	typing := n.execution().Writes().Take(p.id)
+	life := n.assistantExec().Life().Take(p.id)
 	err := n.idleCompactBeforeInput(retryCtx, p)
 	life()
 	typing()

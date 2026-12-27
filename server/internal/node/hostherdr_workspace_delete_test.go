@@ -1,6 +1,8 @@
 package node
 
 import (
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+
 	"context"
 	"maps"
 	"os"
@@ -140,14 +142,14 @@ func TestHerdrUnusedCleanupPreviewCanBeSurrenderedByItsDevice(t *testing.T) {
 	if err != nil || result["state"] != "present" || result["can_revoke_preview"] != nil || result["revoked_preview_token"] != nil {
 		t.Fatalf("old hub token gained revocation capability: %v %v", result, err)
 	}
+	now := time.Now()
+	w.n.workspaceState.SetDeletePreviewClock(func() time.Time { return now })
 	result, err = request(t, w.n, "worktree.delete", preview)
 	if err != nil {
 		t.Fatal(err)
 	}
 	expired := str(result["preview_token"])
-	composerDeletions.Lock()
-	composerDeletions.previews[expired].created = time.Now().Add(-25 * time.Hour)
-	composerDeletions.Unlock()
+	now = now.Add(25 * time.Hour)
 	revoke["preview_token"] = expired
 	if result, err := request(t, w.n, "worktree.delete", revoke); err == nil {
 		t.Fatalf("expired token accepted: %v", result)
@@ -305,7 +307,7 @@ func TestHerdrLinkedWorktreeRemovalRetainsBranchByDefault(t *testing.T) {
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatalf("checkout remains: %v", err)
 			}
-			if branchExists(t.Context(), w.repo, "topic") == deleteBranch {
+			if localws.BranchExists(t.Context(), w.repo, "topic") == deleteBranch {
 				t.Fatal("branch policy mismatch")
 			}
 		})
@@ -400,7 +402,7 @@ func TestHerdrDeletionKeepsUnmergedBranchAndRejectsChangedWorkspace(t *testing.T
 	runPullGit(t, path, "commit", "-m", "topic work")
 	token := herdrDeletionPreview(t, w, id, false)
 	res, err := request(t, w.n, "worktree.delete", map[string]any{"kind": "herdr", "workspace_id": id, "preview_token": token, "delete_branch": true})
-	if err != nil || res["removed"] != true || res["branch_deleted"] == true || !branchExists(t.Context(), w.repo, "topic") {
+	if err != nil || res["removed"] != true || res["branch_deleted"] == true || !localws.BranchExists(t.Context(), w.repo, "topic") {
 		t.Fatalf("unmerged branch: %v %v", res, err)
 	}
 	w, id, _ = herdrDeletionFixture(t, false)

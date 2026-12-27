@@ -224,8 +224,8 @@ class AssistantTest {
 
     // #4331, #6626: a leader's row says in words only what waits on you; what runs under it is its spinner alone.
     @Test fun leaderCountsSayWhatWaitsOnYou() {
-        assertEquals("等你 2", leaderCountsLabel(LeaderCounts(running = true, needsYou = 2), resources))
-        assertEquals("等你 1", leaderCountsLabel(LeaderCounts(needsYou = 1), resources))
+        assertEquals("待处理 2", leaderCountsLabel(LeaderCounts(running = true, needsYou = 2), resources))
+        assertEquals("待处理 1", leaderCountsLabel(LeaderCounts(needsYou = 1), resources))
         assertNull("only running: the spinner says it, no words", leaderCountsLabel(LeaderCounts(running = true), resources))
         assertNull("nothing open: no line", leaderCountsLabel(LeaderCounts(), resources))
         assertNull(leaderCountsLabel(null, resources))
@@ -234,23 +234,33 @@ class AssistantTest {
     @Test fun theHistoryRowMenu() {
         fun labels(leader: Boolean, live: Boolean, act: Boolean, end: Boolean) =
             conversationActions(resources, leader, live, if (act) ({}) else null, {}, if (end) ({}) else null).map { it.label }
-        assertEquals(listOf("设为常驻", "拷贝会话 ID", "结束…"), labels(leader = false, live = true, act = true, end = true))
-        assertEquals(listOf("取消常驻", "拷贝会话 ID"), labels(leader = true, live = false, act = true, end = true))
-        assertEquals("the main conversation is no leader", listOf("拷贝会话 ID", "结束…"), labels(leader = false, live = true, act = false, end = true))
-        assertEquals(listOf("拷贝会话 ID"), labels(leader = false, live = true, act = false, end = false))
-        assertEquals(listOf("排列对话", "拷贝会话 ID"),
+        assertEquals(listOf("设为方向…", "复制会话 ID", "结束…"), labels(leader = false, live = true, act = true, end = true))
+        assertEquals(listOf("结束方向…", "复制会话 ID"), labels(leader = true, live = false, act = true, end = true))
+        assertEquals("the main conversation is no leader", listOf("复制会话 ID", "结束…"), labels(leader = false, live = true, act = false, end = true))
+        assertEquals(listOf("复制会话 ID"), labels(leader = false, live = true, act = false, end = false))
+        assertEquals(listOf("排列对话", "复制会话 ID"),
             conversationActions(resources, false, true, null, {}, null, onArrange = {}).map { it.label })
         assertTrue(conversationActions(resources, false, true, null, {}, {}).last().destructive)
-        // C12 (#4339): iOS's items in iOS's order (`AssistantSidebar.row`), End… last, apart and red.
+        // C12 (#4339, #31269): ordinary pin + direction actions, End… last, apart and red.
         val all = conversationActions(resources, false, true, {}, {}, {}, onArchive = {}, onRename = {}, onDiagnostics = {})
-        assertEquals(listOf("设为常驻", "重命名…", "归档", "拷贝会话 ID", "拷贝诊断", "结束…"), all.map { it.label })
+        assertEquals(listOf("设为方向…", "重命名…", "归档", "复制会话 ID", "复制诊断信息", "结束…"), all.map { it.label })
         assertEquals(listOf(false, false, false, false, false, true), all.map { it.destructive })
         assertTrue(all.last().separatorBefore)
+        val pinnedAndLead = conversationActions(
+            resources, leader = false, live = true, onLeader = {}, onCopy = {}, onEnd = {},
+            pinned = false, onPin = {},
+        )
+        assertEquals(listOf("置顶", "设为方向…", "复制会话 ID", "结束…"), pinnedAndLead.map { it.label })
+        val directionWithConvert = conversationActions(
+            resources, leader = true, live = true, onLeader = {}, onCopy = {}, onEnd = {},
+            onEndDirectionAndPin = {},
+        )
+        assertEquals(listOf("转为普通置顶…", "结束方向…", "复制会话 ID", "结束…"), directionWithConvert.map { it.label })
         // Each action is the one passed for it.
         val ran = mutableListOf<String>()
-        conversationActions(resources, true, true, { ran += "pin" }, { ran += "copy" }, { ran += "end" }, onArchive = { ran += "archive" },
-            onRename = { ran += "rename" }, onDiagnostics = { ran += "diagnostics" }).forEach { it.onClick() }
-        assertEquals(listOf("pin", "rename", "archive", "copy", "diagnostics", "end"), ran)
+        conversationActions(resources, true, true, { ran += "direction" }, { ran += "copy" }, { ran += "end" }, onArchive = { ran += "archive" },
+            onRename = { ran += "rename" }, onDiagnostics = { ran += "diagnostics" }, onEndDirectionAndPin = { ran += "convert" }).forEach { it.onClick() }
+        assertEquals(listOf("convert", "direction", "rename", "archive", "copy", "diagnostics", "end"), ran)
     }
 
     /** Copy diagnostics (C12): the conversation's structure, never its words. */
@@ -304,6 +314,38 @@ class AssistantTest {
         assertTrue("All chats still lists the task chats and everyone else", groups.others.map { it.sessionId }.containsAll(listOf("a", "b", "inbox", "task", "background")))
         assertTrue("no Recent while searching", conversationGroups(snapshot, "x", words).recent.isEmpty())
         assertTrue("only the main chat: no Recent", recentConversations(AssistantSnapshot(main.key, listOf(main))).isEmpty())
+    }
+
+    /**
+     * #40584 (docs/protocol/protocol.md "Origin of assistant chats"; web and iOS #40503): a side chat is in no
+     * conversation list. Any other origin this app does not know keeps its row, marked Other.
+     */
+    @Test fun sideChatsAreInNoConversationList() {
+        fun chat(id: String, minutes: Long, origin: String? = null) = Session(machineId = "demo", sessionId = id,
+            updatedAt = Instant.parse("2026-11-11T12:00:00Z").minusSeconds(minutes * 60).toString(), origin = origin)
+        val main = chat("main", 0)
+        val side = chat("side", 1, "aside").copy(title = "Side question", lastText = "a quick look")
+        val chats = listOf(main, side, chat("mine", 2, "user"), chat("future", 3, "something_new"))
+        val pinned = listOf(persona.core.contracts.api.ConversationPin("side", "demo"), persona.core.contracts.api.ConversationPin("mine", "demo"))
+        for (orthogonal in listOf(false, true)) {
+            val snapshot = AssistantSnapshot(main.key, chats, conversationPinsSupported = true, conversationPinsOrthogonal = orthogonal)
+            val groups = orthogonalConversationGroups(snapshot, "", words)
+            assertEquals("Recent, orthogonal pins $orthogonal", listOf("mine", "future"), groups.recent.map { it.sessionId })
+            assertEquals("All chats, orthogonal pins $orthogonal", listOf("mine", "future"), groups.others.map { it.sessionId })
+            assertEquals(main, groups.main)
+            val found = orthogonalConversationGroups(snapshot, "quick look", words)
+            assertTrue("search, orthogonal pins $orthogonal", (found.others + found.pinned + found.recent).isEmpty())
+            val withPins = orthogonalConversationGroups(snapshot.copy(conversationPins = pinned), "", words)
+            assertEquals("Pinned, orthogonal pins $orthogonal", listOf("mine"), withPins.pinned.map { it.sessionId })
+            assertEquals(listOf("future"), withPins.recent.map { it.sessionId })
+        }
+        val snapshot = AssistantSnapshot(main.key, chats)
+        assertEquals(listOf("mine", "future"), recentConversations(snapshot).map { it.sessionId })
+        assertEquals(listOf("mine"), pinnedConversations(snapshot.copy(conversationPins = pinned)).map { it.sessionId })
+        // The snapshot keeps the row (an open side chat still resolves); only the lists leave it out.
+        assertEquals(listOf("main", "mine", "future"), snapshot.withoutSideChats().conversations.map { it.sessionId })
+        val none = AssistantSnapshot(main.key, chats - side)
+        assertSame("no side chat: nothing is copied", none, none.withoutSideChats())
     }
 
     @Test fun savedOrderListsLoadedChatsFirstAndKeepsNewChatsInActivityOrder() {

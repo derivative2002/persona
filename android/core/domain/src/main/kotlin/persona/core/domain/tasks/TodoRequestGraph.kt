@@ -32,7 +32,7 @@ enum class GraphNodeState {
     Failed,
 }
 
-/** One blocker a piece waits on, with its title if known, else its to-do ID. */
+/** One blocker a piece waits on, with its title when known (empty when deleted; never a raw to-do ID). */
 data class GraphWait(
     val key: String,
     val title: String,
@@ -79,7 +79,7 @@ data class TodoRequestGraphModel(
 )
 
 /** Closed by the hub as done (not a failed start); a piece waiting for it may proceed (`request-graph.ts` `isDoneTodo`). */
-fun isGraphDoneTodo(todo: Todo): Boolean = todo.isDone && todo.startError.isNullOrEmpty()
+fun isGraphDoneTodo(todo: Todo): Boolean = todo.isClosedForHistory() && !todo.isCancelled
 
 private val QUOTE_LINE = Regex(
     "^\\s*(?:(?:用户|用戶)?的?原[话話文]|(?:ユーザーの|ご本人の)?(?:原文|言葉)|(?:the\\s+)?(?:owner'?s?|user'?s?|your|original|own)\\s+words)\\s*(?:[（(][^）)]*[）)])?\\s*[:：]\\s*(.*)$", // i18n-ignore: matches server-formatted owner quote lines
@@ -184,18 +184,37 @@ fun buildTodoRequestGraphFor(
     val nodeByKey = layout.nodes.associateBy { it.key }
 
     // Fill waitsFor and promote ready -> queued when unmet blockers remain (mirrors Web `finish`).
+    // Never fall back to raw to-do IDs when a referenced prerequisite was deleted or omitted.
     val finalNodes = layout.nodes.map { node ->
         val blockers = node.todo.prerequisiteBlockers
+        val serverPrereqs = node.todo.prerequisites.orEmpty().associateBy { it.todoId.raw.trim() }
         val waitsFor = if (blockers != null) {
             blockers.distinct().map { id ->
                 val key = nodeKey(id)
-                val title = nodeByKey[key]?.title ?: byId[id]?.title?.takeIf(String::isNotBlank) ?: id
+                val title = nodeByKey[key]?.title?.takeIf(String::isNotBlank)
+                    ?: byId[id]?.title?.trim()?.takeIf(String::isNotEmpty)
+                    ?: serverPrereqs[id]?.title?.trim()?.takeIf(String::isNotEmpty)
+                    ?: ""
                 GraphWait(key = key, title = title)
             }
         } else {
-            node.after.mapNotNull { priorKey ->
-                val prior = nodeByKey[priorKey] ?: return@mapNotNull null
-                if (isGraphDoneTodo(prior.todo)) null else GraphWait(key = priorKey, title = prior.title)
+            val keptKeys = node.after.toSet()
+            node.todo.after.distinct().mapNotNull { priorId ->
+                val priorKey = nodeKey(priorId)
+                val priorNode = nodeByKey[priorKey]
+                if (priorNode != null && priorKey !in keptKeys) return@mapNotNull null
+                val priorTodo = priorNode?.todo ?: byId[priorId]
+                val serverPrereq = serverPrereqs[priorId]
+                val done = (priorTodo != null && isGraphDoneTodo(priorTodo)) || serverPrereq?.done == true
+                if (done) {
+                    null
+                } else {
+                    val title = priorNode?.title?.takeIf(String::isNotBlank)
+                        ?: priorTodo?.title?.trim()?.takeIf(String::isNotEmpty)
+                        ?: serverPrereq?.title?.trim()?.takeIf(String::isNotEmpty)
+                        ?: ""
+                    GraphWait(key = priorKey, title = title)
+                }
             }
         }
         val state = if (waitsFor.isNotEmpty() && node.state == GraphNodeState.Ready) {
@@ -336,7 +355,7 @@ private fun createInitialNode(
     val status = todo.triageStatus(sessionLookup, nowMs, pendingCards)
     val active = todo.currentAgents
     val sessions = active.mapNotNull { sessionLookup(it.key) }
-    val autoDoneUnseen = todo.isDone && todo.doneBy == "auto" && todo.seenAt == null
+    val autoDoneUnseen = todo.effectiveDoneAt(sessionLookup) != null && todo.doneBy == "auto" && todo.seenAt == null
     val reportedDone = todo.supervision?.progress?.kind == "done" && run {
         val lastReviewAt = todo.supervision?.reviews?.lastOrNull()?.at?.let(::parseTime)
         val progressAt = todo.supervision?.progress?.at?.let(::parseTime)
@@ -345,10 +364,10 @@ private fun createInitialNode(
 
     val state = when {
         todo.isCancelled -> GraphNodeState.Cancelled
-        !todo.startError.isNullOrBlank() || status == TriageStatus.Failed -> GraphNodeState.Failed
+        status == TriageStatus.Failed -> GraphNodeState.Failed
         autoDoneUnseen -> GraphNodeState.Review
-        todo.isDone -> GraphNodeState.Done
-        todo.waitsForOwner() || status == TriageStatus.NeedsYou || status == TriageStatus.Interrupted ||
+        todo.isClosedForHistory(sessionLookup) -> GraphNodeState.Done
+        todo.waitsForOwner(sessionLookup) || status == TriageStatus.NeedsYou || status == TriageStatus.Interrupted ||
             status == TriageStatus.UsageLimit -> GraphNodeState.NeedsYou
         status == TriageStatus.Working || status == TriageStatus.Waiting -> GraphNodeState.Working
         todo.acceptedAtRest(sessionLookup, nowMs, pendingCards) -> GraphNodeState.Done

@@ -40,7 +40,7 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'demo-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'demo-stub:arkts', shortCircuit: true };
     if (specifier === '../core/DemoRichMediaFixtures') return { url: new URL('../core/DemoRichMediaFixtures.ts', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet'))
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor'))
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.') && !specifier.endsWith('.ts'))
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
@@ -334,7 +334,16 @@ test('demo manager permissions, new conversations and the independent AI twin st
  assert.deepEqual(clean.override,{model:'other'});assert.equal(clean.effective.permission_mode,'default');
  await assert.rejects(repo.call(twin.replace('manager=demo','manager=other')),{status:404});
  assert.equal((await repo.call(conf)).default_permission_mode,'acceptEdits');
- repo.seed();assert.equal((await repo.call(conf)).default_permission_mode,'default');assert.deepEqual((await repo.call(twin)).purpose.override,{});
+ // Unified four-tier permission_tier support in demo mode (#42728)
+ assert.deepEqual((await repo.call(conf)).permission_tiers,['default','acceptEdits','auto','bypassPermissions']);
+ assert.equal((await repo.call(conf)).permission_tier_explicit,false);
+ await assert.rejects(repo.call(conf,'PUT',{permission_tier:'bypassPermissions'}),{status:400,code:'full_access_confirmation_required'});
+ const fullReply=await repo.call(conf,'PUT',{permission_tier:'bypassPermissions',confirm_autonomous:true});
+ assert.equal(fullReply.permission_tier,'bypassPermissions');
+ assert.equal(fullReply.permission_tier_explicit,true);
+ assert.equal(fullReply.default_permission_mode,'bypassPermissions');
+ assert.equal((await repo.call('/api/v1/model-config?manager=demo')).permission_tier,'bypassPermissions');
+ repo.seed();assert.equal((await repo.call(conf)).default_permission_mode,'default');assert.equal((await repo.call(conf)).permission_tier_explicit,false);assert.deepEqual((await repo.call(twin)).purpose.override,{});
  assert.equal(globalThis.__demoTransportCalls,0);
 });
 
@@ -408,4 +417,30 @@ test('offline scheduled task edits keep submitted labels through toggles and cle
   await repo.call(path + '/' + task.id, 'PUT', {tags: []});
   assert.deepEqual(await labels(), []);
   assert.equal(globalThis.__demoTransportCalls, 0);
+});
+
+test('Wave 1 #34278: bare /tasks item writes can mutate personal demo todos while GET list still filters them', async () => {
+  const repo = new DemoRepository();
+  // Create a personal-classified demo todo through the legacy create route and mark it personal,
+  // matching what the personal-todos module / older data would contain.
+  const created = await repo.call('/api/v1/todos', 'POST', { title: 'Personal demo task' });
+  const personalId = created.todo.id;
+  // Mark the seeded row itself as personal (the /todos list is a projection/clone).
+  const row = repo.todosData.find((t) => t.id === personalId);
+  assert.ok(row);
+  row.item_type = 'personal';
+
+  // The Core task list projection keeps excluding personal rows.
+  const tasksList = await repo.call('/api/v1/tasks');
+  assert.ok(!tasksList.tasks.some((t) => t.id === personalId), 'GET /tasks must keep filtering personal todos');
+
+  // But bare PATCH/DELETE /tasks/{id} share the legacy handler and must operate on personal rows:
+  // Widget toggle / Tray done / ResourcePage save&remove were migrated to these writes.
+  const patched = await repo.call('/api/v1/tasks/' + personalId, 'PATCH', { done: true });
+  assert.equal(patched.task.id, personalId);
+  assert.ok(patched.task.done_at);
+  const removed = await repo.call('/api/v1/tasks/' + personalId, 'DELETE');
+  assert.equal(removed.ok, true);
+  const after = await repo.call('/api/v1/todos');
+  assert.ok(!after.todos.some((t) => t.id === personalId));
 });

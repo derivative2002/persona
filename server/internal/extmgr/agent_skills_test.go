@@ -393,6 +393,14 @@ func TestAgentSkillsAllowedPredicate(t *testing.T) {
 		"priv": "github:someone/plugins",
 	}
 	specOf := func(id string) (string, bool) { s, ok := specs[id]; return s, ok }
+	registry := extension.NewRegistry(t.TempDir(), nil, nil, 0)
+	manifest, err := extension.Parse(standardFixture().Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.AddStandardBuiltin(manifest, true, nil); err != nil {
+		t.Fatal(err)
+	}
 	good := extension.Record{ID: "helper", Source: extension.SourceInstalled, Origin: extension.MarketOrigin("off1", "helper"),
 		MarketKey: official, Enabled: true}
 	with := func(edit func(*extension.Record)) extension.Record {
@@ -421,6 +429,7 @@ func TestAgentSkillsAllowedPredicate(t *testing.T) {
 		{"built-in", with(func(r *extension.Record) {
 			r.Source, r.Origin, r.MarketKey = extension.SourceBuiltin, "builtin:helper", ""
 		}), false},
+		{"standard built-in", registry.Get(manifest.ID).Record, true},
 		{"remote plugin", with(func(r *extension.Record) { r.Remote = &extension.Remote{} }), false},
 		{"origin of another id", with(func(r *extension.Record) { r.Origin = extension.MarketOrigin("off1", "other") }), false},
 		{"market the manager no longer has", with(func(r *extension.Record) { r.Origin = extension.MarketOrigin("gone", "helper") }), false},
@@ -429,12 +438,67 @@ func TestAgentSkillsAllowedPredicate(t *testing.T) {
 		if got := agentSkillsAllowed(p, specOf); got != tc.allowed {
 			t.Errorf("%s: allowed = %v, want %v", tc.name, got, tc.allowed)
 		}
-		if tc.rec.Source != extension.SourceDev {
-			if got := officialPackage(tc.rec, specOf); got != tc.allowed {
-				t.Errorf("%s: officialPackage = %v, want %v", tc.name, got, tc.allowed)
-			}
+		wantOfficial := tc.allowed && tc.rec.Source == extension.SourceInstalled
+		if got := officialPackage(tc.rec, specOf); got != wantOfficial {
+			t.Errorf("%s: officialPackage = %v, want %v", tc.name, got, wantOfficial)
 		}
 	}
+}
+
+// A config save publishes a new record even when the enabled switch stays on.
+// Both the node's skills and the hub's report must read a stable record.
+func TestAgentSkillsAndReportDuringConfigSave(t *testing.T) {
+	h := newTestManager(t)
+	useOfficialMarket(t, "github:example/plugins", newMarketKey(t).text)
+	store := newExtensionStore()
+	const id = "helper-market"
+	seedInstalledExtension(t, h, store, extension.Record{
+		ID: id, Source: extension.SourceInstalled, Version: "1.0.0", Enabled: true,
+		Origin: extension.MarketOrigin("official", id), MarketKey: extension.Official.SigningKey,
+		Manifest: json.RawMessage(`{"manifest_version":1,"id":"helper-market","name":"Helper","version":"1.0.0",
+			"configuration":{"type":"object","properties":{"value":{"type":"integer"}}},
+			"permissions":{"hub":["notify"]},
+			"contributes":{"skills":[{"id":"helper","dir":"skills/helper","agents":true}],
+			"notification_categories":[{"id":"digest","title":"Digest"}]}}`),
+	})
+	ps := newExtensions(h.cfg.dir, nil, h.logf)
+	h.extensions = ps
+	ps.reg = extension.NewRegistry(ps.root, store, nil, h.build.Number)
+	if err := ps.reg.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p := ps.reg.Snapshot(id)
+	if p == nil || p.Dir == "" || p.Problem != "" {
+		t.Fatalf("installed package: %+v", p)
+	}
+	writePackageFile(t, p.Dir, "skills/helper/SKILL.md", "# Helper\n")
+	spec := func(string) (string, bool) { return extension.Official.Spec, true }
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for i := range 100 {
+			raw := json.RawMessage(fmt.Sprintf(`{"value":%d}`, i))
+			if err := ps.reg.SetConfig(t.Context(), id, raw, "test"); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	close(start)
+	for range 100 {
+		skills := ps.agentSkills("linux-amd64", spec)
+		if len(skills) != 1 || skills[0].wire.Extension != id || skills[0].wire.Name != "helper" {
+			t.Errorf("skills during config save = %+v", skills)
+			break
+		}
+		categories := h.report().NotifyCategories
+		if len(categories) != 1 || categories[0].ID != "digest" {
+			t.Errorf("categories during config save = %+v", categories)
+			break
+		}
+	}
+	wg.Wait()
 }
 
 // A package under `extension dev` hands the computer its skill marked agents and only that one: first the digests

@@ -16,14 +16,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
 
 // Client makes the app's REST calls with a tenant access token it keeps fresh.
 type Client struct {
 	appID, appSecret string
-	domain           string
-	http             *http.Client
+	// tokens, when set, supplies the tenant tokens and the long connection's address instead of appSecret (then "").
+	tokens botcard.TokenSource
+	domain string
+	http   *http.Client
 
 	mu         sync.Mutex
 	token      string
@@ -35,6 +38,12 @@ type Client struct {
 
 func New(appID, appSecret, domain string) *Client {
 	return &Client{appID: appID, appSecret: appSecret, domain: ResolveDomain(domain), http: &http.Client{Timeout: 30 * time.Second}}
+}
+
+// NewWithTokens is a client of the app whose tokens come from tokens instead of the app secret: it never holds or sends
+// one, and a failure of tokens fails the call (docs/extensions/lark-token-providers.md).
+func NewWithTokens(appID string, tokens botcard.TokenSource, domain string) *Client {
+	return &Client{appID: appID, tokens: tokens, domain: ResolveDomain(domain), http: &http.Client{Timeout: 30 * time.Second}}
 }
 
 // WithHTTP replaces the HTTP client (tests).
@@ -93,8 +102,22 @@ func (c *Client) tenantToken(ctx context.Context, fresh bool) (string, error) {
 	}
 }
 
+// finalTokenError is a token failure the token source says asking again soon cannot fix (an extension that is missing,
+// refused, answered something unusable or is over its rate): a call stops at it instead of retrying with backoff.
+type finalTokenError interface{ FinalToken() bool }
+
 // fetchTenantToken performs HTTP outside the cache lock using the refreshing caller's context.
 func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Time, error) {
+	if c.tokens != nil {
+		token, lifetime, err := c.tokens.TenantToken(ctx)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		if token == "" {
+			return "", time.Time{}, &APIError{Op: "token", Msg: "the token source answered no token"}
+		}
+		return token, time.Now().Add(max(lifetime-300*time.Second, 60*time.Second)), nil
+	}
 	body, _ := json.Marshal(map[string]string{"app_id": c.appID, "app_secret": c.appSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.domain+"/open-apis/auth/v3/tenant_access_token/internal", bytes.NewReader(body))
 	if err != nil {
@@ -230,6 +253,10 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 	for attempt := 0; attempt < callMaxAttempts; attempt++ {
 		tok, err := token(ctx, forcedFresh)
 		if err != nil {
+			var final finalTokenError
+			if errors.As(err, &final) && final.FinalToken() {
+				return err // asking the token source again in a moment cannot change its answer
+			}
 			// Idempotent endpoint and unsent body: keep forcedFresh on failure so a forced fetch retries, never replays the stale token.
 			lastErr = err
 			if !c.waitRetry(ctx, attempt, waits, 0) {
@@ -283,7 +310,7 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 					retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 				case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 					if env.Code != 0 { // a parseable body on 429/5xx still means the request did not land
-						lastErr = &APIError{Op: op, Code: env.Code, Msg: env.Msg}
+						lastErr = NewHTTPStatusError(op, resp.StatusCode, &APIError{Op: op, Code: env.Code, Msg: env.Msg})
 					} else {
 						lastErr = NewHTTPStatusError(op, resp.StatusCode, nil)
 					}
@@ -493,6 +520,15 @@ func (c *Client) ChatKind(ctx context.Context, chatID string) (chatMode, groupMe
 	return out.ChatMode, out.GroupMessageType, nil
 }
 
+// InChat asks about the principal of this client's tenant token, the bot.
+func (c *Client) InChat(ctx context.Context, chatID string) (bool, error) {
+	var out struct {
+		InChat bool `json:"is_in_chat"`
+	}
+	err := c.call(ctx, "chat membership", http.MethodGet, "/open-apis/im/v1/chats/"+url.PathEscape(chatID)+"/members/is_in_chat", nil, &out)
+	return err == nil && out.InChat, err
+}
+
 // Recall withdraws a message the bot sent.
 func (c *Client) Recall(ctx context.Context, messageID string) error {
 	return c.call(ctx, "recall", http.MethodDelete, "/open-apis/im/v1/messages/"+url.PathEscape(messageID), nil, nil)
@@ -504,10 +540,24 @@ func (c *Client) UpdateCard(ctx context.Context, messageID, card string) error {
 }
 
 func (c *Client) Message(ctx context.Context, messageID string) ([]Item, error) {
+	return c.message(ctx, messageID, false)
+}
+
+// MessageCardContent reads one interactive message with card_msg_content_type=user_card_content so Feishu returns
+// the full Card JSON 2.0 payload instead of the simplified fallback. Callers must only opt in for single cards.
+func (c *Client) MessageCardContent(ctx context.Context, messageID string) ([]Item, error) {
+	return c.message(ctx, messageID, true)
+}
+
+func (c *Client) message(ctx context.Context, messageID string, userCardContent bool) ([]Item, error) {
 	var out struct {
 		Items []Item `json:"items"`
 	}
-	err := c.call(ctx, "read message", http.MethodGet, "/open-apis/im/v1/messages/"+url.PathEscape(messageID)+"?user_id_type=open_id", nil, &out)
+	q := "?user_id_type=open_id"
+	if userCardContent {
+		q += "&card_msg_content_type=user_card_content"
+	}
+	err := c.call(ctx, "read message", http.MethodGet, "/open-apis/im/v1/messages/"+url.PathEscape(messageID)+q, nil, &out)
 	return out.Items, err
 }
 

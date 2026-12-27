@@ -26,7 +26,7 @@ const (
 // The item id of the hub's own layer.
 const HubID = "hub"
 
-// The state closed set (manager-handover.md §11, "State"). A state outside it is shown as blocked with an "other" blocker.
+// The state closed set (manager-handover.md §11, "Status layers schema"). A state outside it is shown as blocked with an "other" blocker.
 const (
 	StateNotNeeded  = assistantwire.SwitchNotNeeded
 	StatePending    = assistantwire.SwitchPending
@@ -87,14 +87,15 @@ var deployStates = map[string]assistantwire.SwitchState{
 type HubInput struct {
 	state    string
 	from, to assistantwire.SwitchVersion
-	busy     []assistantwire.SwitchRef
+	blockers []assistantwire.SwitchBlock
 	degraded []string
 }
 
-// NewHubInput is the hub's own update: its state (hub/selfupdate.go's), the versions it moves between, the
-// conversations the restart would interrupt (busy) and the §9 paths this update took (degraded).
-func NewHubInput(state string, from, to assistantwire.SwitchVersion, busy []assistantwire.SwitchRef, degraded []string) HubInput {
-	return HubInput{state: state, from: from, to: to, busy: busy, degraded: degraded}
+// NewHubInput is the hub's own update: its state (hub/selfupdate.go's), the versions it moves between, the §11
+// blockers the update is waiting on and the §9 paths this update took (degraded). Conversation refs carry the
+// session id; a node-level blocker has no refs.
+func NewHubInput(state string, from, to assistantwire.SwitchVersion, blockers []assistantwire.SwitchBlock, degraded []string) HubInput {
+	return HubInput{state: state, from: from, to: to, blockers: blockers, degraded: degraded}
 }
 
 // ManagerInput is one manager on the roster, as NewManagerInput makes it.
@@ -157,8 +158,8 @@ func hubItem(in HubInput) assistantwire.UpdateLayer {
 		it.State = StateBlocked
 		it.Blockers = append(it.Blockers, assistantwire.SwitchBlock{Code: blockerOther, Count: 1})
 	}
-	if n := len(in.busy); n > 0 {
-		it.Blockers = append(it.Blockers, assistantwire.SwitchBlock{Code: "conversation_turn", Count: n, Refs: capRefs(in.busy)})
+	for _, b := range in.blockers {
+		it.Blockers = append(it.Blockers, assistantwire.SwitchBlock{Code: blockerCode(b.Code), Count: b.Count, Refs: capRefs(b.Refs)})
 	}
 	return it
 }

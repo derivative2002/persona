@@ -6,6 +6,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // A Claude session already open in another client — Claude's desktop app, a terminal Persona does not drive — is not
@@ -127,11 +130,15 @@ var runningPIDsFrom = 200 // a variable so tests can take the list for a few fil
 // read again only once it changed (claudefiles.go). Most files there are left by claudes that exited; on Linux those
 // whose pid no process has are passed over by name (runningPIDs), so a pass costs what the running claudes cost.
 func (n *Node) liveClaudes() []claudeProc {
+	return n.liveClaudesInDirs(n.existingClaudeDirs())
+}
+
+func (n *Node) liveClaudesInDirs(configDirs []string) []claudeProc {
 	n.liveClaudeScans.Add(1)
 	var out []claudeProc
 	seen := map[int]bool{}
 	var dirs []string
-	for _, dir := range n.existingClaudeDirs() {
+	for _, dir := range configDirs {
 		dirs = append(dirs, filepath.Join(dir, "sessions"))
 	}
 	names := make([][]string, len(dirs))
@@ -159,7 +166,7 @@ func (n *Node) liveClaudes() []claudeProc {
 			}
 			f := filepath.Join(sessions, name)
 			st, err := os.Stat(f)
-			if err != nil || st.Size() > claudeFileMaxBytes {
+			if err != nil || st.Size() > claude.FileMaxBytes {
 				continue
 			}
 			listed[f] = true
@@ -185,7 +192,7 @@ func (n *Node) liveClaudesIn(pass *codexListPass) []claudeProc {
 		return n.liveClaudes()
 	}
 	if !pass.liveClaudesSet {
-		pass.liveClaudes = n.liveClaudes()
+		pass.liveClaudes = n.liveClaudesInDirs(n.existingClaudeDirsIn(pass))
 		pass.liveClaudesSet = true
 	}
 	return pass.liveClaudes
@@ -225,7 +232,7 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	// A process in a child Linux PID namespace writes sessions/<inner-pid>.json using its container PID,
 	// never sessions/<host-pid>.json. Checking only the inner PID avoids reading a stale host-PID file.
 	filePID := pid
-	if inner := procInnerNSPID(pid); inner > 0 {
+	if inner := hostproc.ProcInnerNSPID(pid); inner > 0 {
 		filePID = inner
 	}
 	var dirs []string
@@ -249,7 +256,7 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 		}
 		seen[f] = true
 		st, err := os.Stat(f)
-		if err != nil || st.Size() > claudeFileMaxBytes {
+		if err != nil || st.Size() > claude.FileMaxBytes {
 			continue
 		}
 		c, ok := n.cfiles.parse(f, st)
@@ -302,10 +309,10 @@ func desktopEntrypoint(entrypoint string) bool {
 	return strings.HasPrefix(entrypoint, "claude-desktop")
 }
 
-// openElsewhereRefusal is the refusal for a resume of a session open in another client, nil when none has it open.
-// Its words name no device: the send may have come from the phone, the web or a computer.
-func (n *Node) openElsewhereRefusal(id string) error {
-	pid, where, ok := n.claudeOpenElsewhere(id)
+// openElsewhereRefusal is the refusal for a resume of a session open in another client, nil when none has it open,
+// passing over the processes in excludePids (claudeOpenElsewhereExcept). Its words name no device.
+func (n *Node) openElsewhereRefusal(id string, excludePids ...int) error {
+	pid, where, ok := n.claudeOpenElsewhereExcept(id, excludePids...)
 	if !ok {
 		return nil
 	}
