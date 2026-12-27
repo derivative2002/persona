@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -26,7 +26,7 @@ import (
 
 // organizeWeeklyCountLine is the answer's last line: the marker, a colon and the number of entries (in a code span or
 // bold, as models write it).
-var organizeWeeklyCountLine = regexp.MustCompile("(?m)^[\\s`*>]*" + organizeWeeklyMarker + "\\s*:\\s*(\\d+)[\\s`*]*$")
+var organizeWeeklyCountLine = lazyre.New("(?m)^[\\s`*>]*" + organizeWeeklyMarker + "\\s*:\\s*(\\d+)[\\s`*]*$")
 
 // errOrganizeListTooBig: the session's list is longer than a list of the round's limits can be.
 var errOrganizeListTooBig = errors.New("the weekly list is too long")
