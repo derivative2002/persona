@@ -1654,7 +1654,7 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 		}
 		aliases := strings.Join(s.host.PhysicalAliases(machine.ID), "\x00")
 		for _, c := range list {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
 				return
 			}
 			if !c.Assistant || c.PaneID != "" || c.IsDeleted() || shadowed(machine.ID, c.SessionID) {

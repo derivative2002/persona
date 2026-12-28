@@ -807,14 +807,10 @@ func (s *Service) logicalSweep(ctx context.Context) {
 	}) + 1
 	for i := range rows {
 		c := rows[(start+i)%len(rows)]
-		closing := false
-		for _, seg := range c.Segments {
-			closing = closing || seg.ClosePending
-		}
-		if c.Switch == nil && !pending[[2]string{c.MachineID, c.SessionID}] && !closing {
+		key := [2]string{c.MachineID, c.SessionID}
+		if !convswitch.NeedsSweep(c, pending[key]) {
 			continue
 		}
-		key := [2]string{c.MachineID, c.SessionID}
 		capReached, busy := lh.BeginSweep(key, logicalSweepAdvanceLimit)
 		if capReached {
 			break
@@ -827,6 +823,9 @@ func (s *Service) logicalSweep(ctx context.Context) {
 			run, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
 			if logicalhistory.ClearIntent(c.Switch) == nil && s.expireLogicalSwitch(run, st, &c, time.Now()) {
+				if next, err := st.LogicalConversation(run, c.MachineID, c.SessionID); err == nil && next != nil && next.Switch == nil {
+					_ = s.drainLogicalInput(run, st, next)
+				}
 				return
 			}
 			if err := s.advanceLogicalConversation(run, st, &c); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, db.ErrConversationEpoch) {
