@@ -68,7 +68,6 @@ func TestNeedsSweepSkipsIdleActiveSwitch(t *testing.T) {
 		t.Fatal("phase=active switch with pending input must need sweep")
 	}
 	withClose := idleActive
-	withClose.Segments = append(withClose.Segments, db.LogicalConversation{}.Segments...)
 	withClose.Segments = append(withClose.Segments, logwire.Segment{ID: "seg-1", ClosePending: true})
 	if !NeedsSweep(withClose, false) {
 		t.Fatal("phase=active switch with ClosePending segment must need sweep")

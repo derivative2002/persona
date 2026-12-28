@@ -243,3 +243,41 @@ func TestSweepStopsMidListWhenPressureEngages(t *testing.T) {
 		t.Fatalf("Sweep kept probing sessions after pressure engaged: synced=%v, want [chat-1]", synced)
 	}
 }
+
+func TestSweepStopsBeforeQuietScanAndNextMachineWhenPressureEngages(t *testing.T) {
+	base, st := newCountingSweepHost(t)
+	h := &inventoryHost{countingSweepHost: base}
+	var c *Component
+	var calls []string
+	h.HandleCalls(func(_ context.Context, target, method string, params any) (any, error) {
+		switch {
+		case target == assistantwire.DeviceAll && method == assistantwire.DeviceDevicesList:
+			return map[string]any{"devices": []assistantwire.Device{upDevice("pc-1"), upDevice("pc-2")}, "complete": true}, nil
+		case method == assistantwire.DeviceSessionItems:
+			sid, _ := params.(map[string]any)["session_id"].(string)
+			calls = append(calls, target+":"+sid)
+			for range 8 {
+				c.history.pressure.Failed(sweepClock)
+			}
+			return nil, context.DeadlineExceeded
+		default:
+			calls = append(calls, target+":"+method)
+			return map[string]any{"sessions": []any{}}, nil
+		}
+	})
+	c = New(h)
+	UseClock(c, func() time.Time { return sweepClock })
+	// Leave quiet.next due on pc-1 so sweepQuiet would invoke quietScan if Sweep did not stop.
+	h.setSessions("pc-1", []proto.Session{
+		{MachineID: "pc-1", SessionID: "last-chat", Assistant: true, Status: proto.StatusIdle, Rev: 1, UpdatedAt: sweepClock},
+	})
+	h.setSessions("pc-2", []proto.Session{
+		{MachineID: "pc-2", SessionID: "other-chat", Assistant: true, Status: proto.StatusIdle, Rev: 1, UpdatedAt: sweepClock},
+	})
+
+	c.Sweep(t.Context(), st)
+
+	if len(calls) != 1 || calls[0] != "pc-1:last-chat" {
+		t.Fatalf("Sweep continued to quietScan or next machine after pressure engaged: calls=%v, want [pc-1:last-chat]", calls)
+	}
+}

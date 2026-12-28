@@ -128,6 +128,9 @@ func RunHistoryLoop(ctx context.Context, history *durablehistory.Component, p Hi
 				return
 			case <-histWake:
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			if st := history.DB(ctx); st != nil {
 				history.Sweep(ctx, st)
 			} else if st, ok := p.Store().(durablehistory.PageStore); ok && p.HasLogicalIndex(ctx) {

@@ -823,10 +823,11 @@ func (s *Service) logicalSweep(ctx context.Context) {
 			run, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
 			if logicalhistory.ClearIntent(c.Switch) == nil && s.expireLogicalSwitch(run, st, &c, time.Now()) {
-				if next, err := st.LogicalConversation(run, c.MachineID, c.SessionID); err == nil && next != nil && next.Switch == nil {
-					_ = s.drainLogicalInput(run, st, next)
+				next, err := st.LogicalConversation(run, c.MachineID, c.SessionID)
+				if err != nil || next == nil || next.Switch != nil {
+					return
 				}
-				return
+				c = *next
 			}
 			if err := s.advanceLogicalConversation(run, st, &c); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, db.ErrConversationEpoch) {
 				s.logf("assistant: segment operation awaits reconciliation: %v", err)

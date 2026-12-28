@@ -2,7 +2,6 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -167,5 +166,4 @@ func TestExpiredSwitchDrainsQueuedInputInSameSweepPass(t *testing.T) {
 	if len(sends) != 1 || sends[0].SessionID != "chat" || sends[0].ClientMsgID != "msg-expired-1" {
 		t.Fatalf("expected queued message delivered to source chat, got %+v", sends)
 	}
-	_ = json.RawMessage(nil)
 }
