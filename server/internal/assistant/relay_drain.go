@@ -480,12 +480,12 @@ func (l relayLine) candidate(m relayMsg, now time.Time) relay.Candidate {
 // is read before the relay lock is taken.
 type relayRow struct {
 	relayLine
-	s           *Service
-	c           proto.Session
+	s                 *Service
+	c                 proto.Session
 	placeholder       bool // the active physical segment is not in the node's session list yet
 	shut, yieldSwitch bool // shut suppresses a direct send; yieldSwitch marks no non-queue switch blocker
-	background  bool // the list used for this try showed background work
-	parkedQueue bool // it is idle and still holds a parked non-relayed runtime queue
+	background        bool // the list used for this try showed background work
+	parkedQueue       bool // it is idle and still holds a parked non-relayed runtime queue
 }
 
 // relayRows leaves out where something else has to go in first, or that is not the assistant's to write to.
