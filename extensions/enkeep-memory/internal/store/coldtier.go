@@ -1261,6 +1261,11 @@ func (s *Store) loadColdLocked() error {
 		s.coldLoaded = true
 		return nil
 	}
+	// The cold segments hold bodies while the lazy ledger may hold only their stubs. Materialize that ledger before
+	// merging the bodies below; otherwise a later re-tier mistakes the missing bodies for forgotten digests.
+	if err := s.ensureLedgerLoadedLocked(LedgerDomainDigests); err != nil {
+		return err
+	}
 	gen := uint64(0)
 	if s.publishedGen > 0 {
 		gen = s.publishedGen + 1
@@ -1623,9 +1628,11 @@ func (s *Store) dropColdTierLocked() error {
 	}
 	old := s.cold
 	s.cold = nil
+	s.coldPrivacyIdx = nil
 	s.coldLoaded = true
 	s.coldFlattened = false
 	s.coldDirty = nil
+	_ = s.refreshPrivacyIndexLocked()
 	if old != nil {
 		if err := os.Remove(filepath.Join(old.dir, ColdManifestName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

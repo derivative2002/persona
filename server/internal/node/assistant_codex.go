@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // The assistant on a Codex launcher runs `codex app-server` (Codex's JSON-RPC server for IDEs, newline-delimited JSON
@@ -56,6 +58,7 @@ type codexConn struct {
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
 	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
+	sendNowDoubt        *codexSendNowDoubt            // a steer succeeded but queue removal is unconfirmed
 	checklist           codexChecklist
 	boundaryHookHash    string
 	boundaryApprovals   map[string]codexBoundaryApproval
@@ -68,8 +71,9 @@ type codexConn struct {
 	serviceTier         string
 	serviceTierRevision uint64
 	models              map[string]codexModelEfforts
-	loop                codexCompactionLoop // the running turn's compactions that made no room (#10278)
+	loop                nodeassistant.CodexCompactionLoop // the running turn's compactions that made no room (#10278)
 	startup             mcpcatalog.CodexStartup
+	sampleUnsupported   bool // app-server returned method_not_found / unsupported for thread/sample (#49310)
 }
 
 type codexReply struct {
@@ -78,6 +82,14 @@ type codexReply struct {
 }
 
 type codexError = nodekit.CodexError
+
+// codexSendNowDoubt records the submission a successful turn/steer targeted
+// while its queue deletion was not confirmed. A retry must never steer it
+// again: it only re-checks the queue and finishes the safe removal (#44285).
+type codexSendNowDoubt struct {
+	submissionID string
+	clientMsgID  string
+}
 
 // codexMessage is any line from the app-server: a response (id + result / error), a notification (method + params)
 // or a request to us (id + method + params).
@@ -102,6 +114,11 @@ func (c *codexConn) send(v any) error {
 
 // call sends a request and waits for its response (or the process ending, or ctx).
 func (c *codexConn) call(ctx context.Context, method string, params any, out any) error {
+	return c.CallWithID(ctx, method, params, out, nil)
+}
+
+// CallWithID sends a JSON-RPC request and invokes onID(requestID) before writing on the wire.
+func (c *codexConn) CallWithID(ctx context.Context, method string, params any, out any, onID func(int64)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -120,11 +137,17 @@ func (c *codexConn) call(ctx context.Context, method string, params any, out any
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}()
+	if onID != nil {
+		onID(id)
+	}
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
 		return err
 	}
+	if method == "turn/start" {
+		telemetry.NodeSendOf(ctx).Mark("codex_turn_sent", true)
+	}
 	ended := c.ended
-	if ended == nil {
+	if ended == nil && c.p != nil {
 		ended = c.p.exited
 	}
 	select {
@@ -143,8 +166,8 @@ func (c *codexConn) call(ctx context.Context, method string, params any, out any
 	}
 }
 
-func (c *codexConn) reply(id json.RawMessage, result any) {
-	_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+func (c *codexConn) reply(id json.RawMessage, result any) error {
+	return c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 func (c *codexConn) replyError(id json.RawMessage, code int, msg string) {

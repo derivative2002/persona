@@ -43,6 +43,7 @@ interface DetachedViewEntry {
   readonly view: WebContentsView;
   readonly contents: WebContents;
   readonly pendingNavigations: Set<PendingNavigation>;
+  loadSeq: number;
 }
 
 interface DocumentAuthorization {
@@ -123,9 +124,15 @@ export class HtmlSandboxController implements DesktopHtmlSandboxIPC {
   };
 
   private readonly onBridgeMessage = (event: Electron.IpcMainEvent, raw: unknown): void => {
+    if (this.disposed) return;
     const entry = this.viewsByContents.get(event.sender);
     if (!entry) return;
-    if (event.senderFrame !== event.sender.mainFrame) return;
+    try {
+      if (event.sender.isDestroyed()) return;
+      if (!event.senderFrame || event.senderFrame.detached || event.senderFrame !== event.sender.mainFrame) return;
+    } catch {
+      return;
+    }
     if (!raw || typeof raw !== "object") return;
     const msg = raw as Record<string, unknown>;
     if (msg.kind === "reply" && typeof msg.text === "string") {
@@ -150,7 +157,11 @@ export class HtmlSandboxController implements DesktopHtmlSandboxIPC {
 
   setForeground(active: boolean): void {
     this.foreground = active;
-    for (const entry of this.views.values()) entry.view.setVisible(active && entry.visible);
+    for (const entry of this.views.values()) {
+      try {
+        if (!entry.contents.isDestroyed()) entry.view.setVisible(active && entry.visible);
+      } catch { /* ignore teardown race */ }
+    }
   }
 
   constructor(
@@ -269,6 +280,7 @@ export class HtmlSandboxController implements DesktopHtmlSandboxIPC {
       view,
       contents,
       pendingNavigations: new Set(),
+      loadSeq: 0,
     };
     this.hardenDetachedWebContents(entry);
     this.views.set(options.id, entry);
@@ -280,26 +292,43 @@ export class HtmlSandboxController implements DesktopHtmlSandboxIPC {
       this.emit({ id: entry.id, nonce: entry.nonce, kind: "crashed", reason: details.reason || "crashed" });
     });
 
-    view.setBackgroundColor(options.dark ? "#0b0b0c" : "#ffffff");
-    view.setBounds(options.bounds);
-    this.window.contentView.addChildView(view);
-    view.setVisible(this.foreground && entry.visible);
+    try {
+      view.setBackgroundColor(options.dark ? "#0b0b0c" : "#ffffff");
+      view.setBounds(options.bounds);
+      this.window.contentView.addChildView(view);
+      view.setVisible(this.foreground && entry.visible);
+    } catch {
+      this.destroyEntry(options.id, false);
+      return {
+        ok: false,
+        error: this.disposed || this.window.isDestroyed() || !this.verified ? "sandbox_unverified" : "view_create_failed",
+      };
+    }
 
     const dataURL = encodeDetachedHtmlDataURL(options.html);
     const pendingNav: PendingNavigation = { url: dataURL };
+    const loadSeq = ++entry.loadSeq;
     this.authorizeDocumentOnce(dataURL);
     entry.pendingNavigations.add(pendingNav);
     try {
       await contents.loadURL(dataURL);
     } catch (error) {
+      const errCode = (error as { code?: unknown } | undefined)?.code;
       // A blocked escape navigation (e.g. inline script calling location.href before did-finish-load)
       // rejects loadURL with ERR_ABORTED even though our authorized dataURL already committed.
       const blockedEscapeAfterCommit =
         !contents.isDestroyed() &&
         contents.getURL() === dataURL &&
-        (error as { code?: unknown } | undefined)?.code === "ERR_ABORTED";
-      if (!blockedEscapeAfterCommit) {
-        if (this.views.get(options.id) === entry) {
+        errCode === "ERR_ABORTED";
+      // A concurrent updateDetached({ html }) on the same live entry aborts this initial loadURL with
+      // ERR_ABORTED; never destroy the live view out from under the superseding update.
+      const supersededByUpdate =
+        !contents.isDestroyed() &&
+        this.views.get(options.id) === entry &&
+        entry.loadSeq !== loadSeq &&
+        errCode === "ERR_ABORTED";
+      if (!blockedEscapeAfterCommit && !supersededByUpdate) {
+        if (this.views.get(options.id) === entry && entry.loadSeq === loadSeq) {
           this.destroyEntry(options.id, false);
         }
         if (this.disposed || this.window.isDestroyed() || !this.verified) {
@@ -343,16 +372,23 @@ export class HtmlSandboxController implements DesktopHtmlSandboxIPC {
     if (options.html !== undefined) {
       const dataURL = encodeDetachedHtmlDataURL(options.html);
       const pendingNav: PendingNavigation = { url: dataURL };
+      const loadSeq = ++entry.loadSeq;
       this.authorizeDocumentOnce(dataURL);
       entry.pendingNavigations.add(pendingNav);
       try {
         await entry.contents.loadURL(dataURL);
       } catch (error) {
+        const errCode = (error as { code?: unknown } | undefined)?.code;
         const blockedEscapeAfterCommit =
           !entry.contents.isDestroyed() &&
           entry.contents.getURL() === dataURL &&
-          (error as { code?: unknown } | undefined)?.code === "ERR_ABORTED";
-        if (!blockedEscapeAfterCommit) {
+          errCode === "ERR_ABORTED";
+        const supersededByUpdate =
+          !entry.contents.isDestroyed() &&
+          this.views.get(options.id) === entry &&
+          entry.loadSeq !== loadSeq &&
+          errCode === "ERR_ABORTED";
+        if (!blockedEscapeAfterCommit && !supersededByUpdate) {
           if (this.disposed || this.window.isDestroyed() || !this.verified) {
             return { ok: false, error: "sandbox_unverified" };
           }
@@ -401,12 +437,15 @@ export class HtmlSandboxController implements DesktopHtmlSandboxIPC {
     this.authorizedDocuments.clear();
     this.trackedFrameIds.clear();
     this.ipc.removeListener("html-sandbox:bridge", this.onBridgeMessage);
-    const contentsDestroyed = typeof this.window.webContents.isDestroyed === "function"
-      ? this.window.webContents.isDestroyed()
-      : this.window.isDestroyed();
-    if (!contentsDestroyed) {
-      this.window.webContents.removeListener("will-frame-navigate", this.onWillFrameNavigate);
-      this.window.webContents.removeListener("frame-created", this.onFrameCreated);
+    if (!this.window.isDestroyed()) {
+      try {
+        const contents = this.window.webContents;
+        const contentsDestroyed = typeof contents.isDestroyed === "function" ? contents.isDestroyed() : false;
+        if (!contentsDestroyed) {
+          contents.removeListener("will-frame-navigate", this.onWillFrameNavigate);
+          contents.removeListener("frame-created", this.onFrameCreated);
+        }
+      } catch { /* ignore destroyed window/webContents teardown race */ }
     }
   }
 

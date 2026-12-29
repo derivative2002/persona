@@ -331,7 +331,7 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 	ft := newFleetTest(t)
 	machine, _ := ft.s.fleetMachine("mac")
 	setSettings(t, ft.s, func(v *Settings) { v.Main, v.MainMachineID = "conv", machine.ID })
-	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle}
+	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle}
 	agent := proto.Session{SessionID: "agent", Agent: "claude", Cwd: "/home/u/src", PaneID: "p1", Status: proto.StatusIdle}
 	ft.d.setSessions("mac", []proto.Session{conv, agent})
 	ctx := context.Background()
@@ -354,7 +354,7 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 	if err := ft.s.models().SetModelPick(ctx, "conv2", &models.ModelPick{MachineID: "mac", Launcher: "claude", Model: "sonnet", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	ft.d.setSessions("mac", []proto.Session{conv, agent, {SessionID: "conv2", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle}})
+	ft.d.setSessions("mac", []proto.Session{conv, agent, {SessionID: "conv2", Agent: "claude", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle}})
 	rows, _ = ft.s.decoratedUnarchived("mac", true)
 	for _, sess := range rows {
 		if sess.SessionID == "conv2" && (sess.ModelPick == nil || sess.ModelPick.Model != "sonnet") {
@@ -1020,7 +1020,13 @@ func TestSupervisionRelayWaitsForRecipientQuota(t *testing.T) {
 	if err != nil || wait < 59*time.Minute || !held.LookAfter.Equal(reset) || !held.TriedAt.IsZero() || f.sent() != 0 {
 		t.Fatalf("drain consumed a delivery attempt: wait=%v err=%v sends=%d", wait, err, f.sent())
 	}
-	c.TurnErrorResetsAt = new(time.Now().Add(-time.Minute))
+	// The receipt deadline cannot release a relay into a CLI still waiting to resume.
+	c.TurnErrorResetsAt, c.TurnErrorResumes, c.UpdatedAt = nil, true, time.Now().Add(-6*time.Hour)
+	f.setSessions("server", c)
+	if _, _, err := s.sendRelay(t.Context(), "server", "main", msg); !errors.Is(err, rpc.ErrNotSent) || f.sent() != 0 {
+		t.Fatalf("self-resuming CLI: err=%v sends=%d", err, f.sent())
+	}
+	c.TurnErrorResetsAt, c.TurnErrorResumes = new(time.Now().Add(-time.Minute)), false
 	f.setSessions("server", c)
 	if _, _, err := s.sendRelay(t.Context(), "server", "main", msg); err != nil || f.sent() != 1 || f.lastSend(t)["once_id"] != msg.OnceID {
 		t.Fatalf("expected one original request after reset: err=%v sends=%d", err, f.sent())

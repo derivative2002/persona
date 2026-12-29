@@ -73,11 +73,26 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 		return TrashEntry{}, fmt.Errorf("%s: %w", slug, ErrNotFound)
 	}
 	entry := TrashEntry{Kind: KindProject, Slug: p.Slug, Name: p.Name, DeletedAt: now.UTC()}
+	byTarget := map[string][]string{}
 	for _, other := range st.Projects() {
-		if other.MergedInto == p.Slug {
-			entry.Merged = append(entry.Merged, other.Slug)
+		if other.MergedInto != "" && other.Slug != p.Slug {
+			byTarget[other.MergedInto] = append(byTarget[other.MergedInto], other.Slug)
 		}
 	}
+	seenMerged := map[string]bool{p.Slug: true}
+	for queue := []string{p.Slug}; len(queue) > 0; {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range byTarget[cur] {
+			if seenMerged[child] {
+				continue
+			}
+			seenMerged[child] = true
+			entry.Merged = append(entry.Merged, child)
+			queue = append(queue, child)
+		}
+	}
+	sort.Strings(entry.Merged)
 	if err := os.MkdirAll(filepath.Join(st.Dir, trashDirName), 0o755); err != nil {
 		return TrashEntry{}, err
 	}
@@ -111,6 +126,17 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 				err = move(st.path(KindProject, m), st.trashPath(entry.ID, "merged", SafeID(m)))
 			}
 		}
+	}
+	if err == nil && st.recordEvents() && fileExists(st.trashPath(entry.ID, "project", "summary.md")) {
+		// A previously consumed summary will never reach the reader again.
+		// Journal its retirement before releasing the lock or roll back the move.
+		source := summarySourceID(KindProject, p.Slug)
+		digest := sourceDigest([]byte(source))
+		err = st.publishSummaryRef(kbwire.DurableSourceRef{
+			Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), ChatID: kbwire.ArchiveChatID("kb-summary-" + digest),
+			SourceEpoch:    kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)),
+			SourceRevision: kbwire.SourceRevision("withdraw-trash-" + entry.ID), Digest: digest, ObservedAt: entry.DeletedAt,
+		})
 	}
 	if err != nil {
 		for i := len(moved) - 1; i >= 0; i-- {
@@ -286,7 +312,7 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 }
 
 func appendLogFile(path string, raw []byte) error {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

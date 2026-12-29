@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -61,7 +62,8 @@ func (n *Node) steerRuntime(ctx context.Context, h *runtimeConn, id string, assi
 		return false, refusal("steer_interrupt_failed", i18n.T(i18n.From(ctx), "rpc-errors.steer_interrupt_failed"), nil)
 	}
 	return false, interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
-		return n.interruptRuntimeTurn(ctx, h, id, false)
+		outcome, err := n.interruptRuntimeTurn(ctx, h, id, false, "steer", "steer_interrupt")
+		return outcome == agentexec.InterruptSettled, err
 	}, func(context.Context) bool {
 		current, ok := h.row(id)
 		return ok && steerrest.AtRest(current.Status)
@@ -75,10 +77,10 @@ func (n *Node) canSteerClaude(id string) bool {
 	return err == nil && n.refresh(id, f) == nil && f.ClaudeTurnHasProgress()
 }
 
-// steerPane runs under the send's input lock. Recheck the box after Escape.
+// steerPane runs under the send's input lock. Recheck the box after Escape. A host that takes no keys (botmux) queues it.
 func (n *Node) steerPane(ctx context.Context, id, pane, kind string) error {
 	a, live := n.agent(id)
-	if !live || a.AgentStatus != proto.StatusWorking || n.steerBlocked(id) || n.pluginCompactionLive(id, time.Now()) != nil ||
+	if !live || !n.typesInto(pane) || a.AgentStatus != proto.StatusWorking || n.steerBlocked(id) || n.pluginCompactionLive(id, time.Now()) != nil ||
 		kind == "claude" && !n.canSteerClaude(id) {
 		return nil
 	}

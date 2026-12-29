@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,9 +32,10 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	entity := agentdelivery.DecisionEntity(c)
 	c = agentdelivery.PinDecisionSession(c, link.SessionID)
 	ctx = s.withDecisionLink(ctx, t.ID, c, link)
+	_, _, replyDigest := taskapp.DecisionReplyImagesFromContext(ctx)
 	msgKey := ""
 	if at, ok := taskDecisionSend(ctx); ok {
-		msgKey = decisionSendClientMsgID(t.ID, at, c.SessionID, text)
+		msgKey = taskapp.DecisionSendClientMsgIDWithImages(t.ID, at, c.SessionID, text, replyDigest)
 	}
 	preflight := func(cause error) (FeedItem, bool, error) {
 		if msgKey != "" && answerResumeCanTakeOver(cause) {
@@ -73,7 +76,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		ctx = agentdelivery.WithTemporaryDecisionLink(s.withDecisionLink(ctx, t.ID, c, link), relinkedAt)
 		defer func() {
 			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) &&
-				!agentdelivery.DecisionProbeRetainsLink(ctx, relinkedAt, err, errAskStale) {
+				!agentdelivery.DecisionProbeRetainsLink(ctx, relinkedAt, err, acceptance.ErrRoundOver) {
 				_ = s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID, relinkedAt)
 			}
 		}()
@@ -83,6 +86,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		return preflight(agentdelivery.MarkResumePreflight(err))
 	}
 	params := map[string]any{"session_id": c.SessionID, "text": text}
+	told, _ := taskapp.ApplyReplyImagesToParams(ctx, params, text, decisionTextMax)
 	if msgKey != "" {
 		if err := agentdelivery.PrepareDecisionResume(ctx, c.MachineID, c.SessionID, entity, msgKey); err != nil {
 			return FeedItem{}, false, err
@@ -99,7 +103,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	if err := answer.guard(); err != nil {
 		return FeedItem{}, false, err
 	}
-	_, err = s.resumeAndSend(ctx, t.Origin, am, c, params, why, text, "", nil)
+	_, err = s.resumeAndSend(ctx, t.Origin, am, c, params, why, told, "", nil)
 	if err != nil {
 		if answer.startSucceeded {
 			err = agentdelivery.MarkResumeAfterStart(err)
@@ -151,12 +155,15 @@ func (s *Service) rememberUnlistedDecision(ctx context.Context, t Todo, text str
 	if !ok || !agentdelivery.HasDecisionProbe(ctx) {
 		return nil
 	}
+	_, _, replyDigest := taskapp.DecisionReplyImagesFromContext(ctx)
 	return agentdelivery.PrepareUnlistedDecision(t.Agents,
 		func(a TodoAgent) (string, string, bool) {
 			return a.MachineID, a.SessionID, a.active() && agentdelivery.IsAGYDecisionAddress(a.SessionID)
 		},
 		func(a TodoAgent, addr proto.Session) context.Context { return s.withDecisionLink(ctx, t.ID, addr, a) },
-		func(sid string) string { return decisionSendClientMsgID(t.ID, at, sid, text) })
+		func(sid string) string {
+			return taskapp.DecisionSendClientMsgIDWithImages(t.ID, at, sid, text, replyDigest)
+		})
 }
 
 func (s *Service) otherRunningOwnerAnswerAgent(ctx context.Context, t Todo, c proto.Session) *TodoAgent {
@@ -226,9 +233,13 @@ func todoLinkMeta(a TodoAgent) (string, string, time.Time, *time.Time, *time.Tim
 	return a.MachineID, a.SessionID, a.LinkedAt, a.ReleasedAt, a.DismissedAt
 }
 
-func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *acceptAsk, r *decisionAnswerReceipt) error {
+// preflightUnlistedRefusal checks an unsubmitted direct receipt whose live
+// worker is gone. A stopped target that may resume is upgraded into the
+// existing owner-answer resume flow; a forbidden resume records the handback.
+// The first result reports whether the receipt was upgraded for another pass.
+func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *acceptance.Ask, r *agentdelivery.DecisionAnswerReceipt) (bool, error) {
 	if !r.CanPreflightLocalRefusal() {
-		return nil
+		return false, nil
 	}
 	worker, found, err := s.decisionRecipient(ctx, t.ID, a, r)
 	pinned := agentdelivery.PinDecisionSession(worker, r.ProbeSession)
@@ -236,18 +247,30 @@ func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *accep
 	am, ok := s.device(ctx, pinned.MachineID)
 	if err != nil || !found || !linked || link.SessionID != r.ProbeSession || !link.active() || !r.MatchesLink(link.LinkedAt) ||
 		!ok || !am.Reachable || s.otherRunningOwnerAnswerAgent(ctx, t, pinned) != nil {
-		return err
+		return false, err
 	}
 	ownerCtx := s.withDecisionLink(ctx, t.ID, pinned, link)
-	return agentdelivery.PreflightLocalRefusal(ownerCtx, worker, r.ProbeSession, r.ProbeID, func(p proto.Session) error {
+	resumable := false
+	err = agentdelivery.PreflightLocalRefusal(ownerCtx, worker, r.ProbeSession, r.ProbeID, func(p proto.Session) error {
 		if cur, open := s.openTodoOfAgent(am.ID, p.SessionID); open && cur.ID != t.ID {
 			return fmt.Errorf("%s is already active on another open task %s", agentLabel(p), cur.ID)
 		}
-		if err := s.resumeAllowed(ownerCtx, t.Origin, am, p, i18n.T(s.lang(ownerCtx), "assistant-tasks.answer_resume_why"), nil, resumeReview{}); err != nil && s.bindDecision(ctx, t.ID, a, r, true) {
-			return err
+		if err := s.resumeAllowed(ownerCtx, t.Origin, am, p, i18n.T(s.lang(ownerCtx), "assistant-tasks.answer_resume_why"), nil, resumeReview{}); err != nil {
+			if s.bindDecision(ctx, t.ID, a, r, true) {
+				return err
+			}
+			return nil
 		}
+		resumable = true
 		return nil
 	}, answerResumeCanTakeOver, agentUnavailable("assistant-tasks.route_agents_stopped"))
+	if err != nil || !resumable {
+		return false, err
+	}
+	if err := agentdelivery.UpgradeDecisionResume(ownerCtx, pinned.MachineID, pinned.SessionID, agentdelivery.DecisionEntity(pinned), r.ProbeID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // noteAnswerTakeover records why the owner's answer could not stay with the original session. The supervisor handoff
@@ -263,5 +286,5 @@ func answerResumeUncertain(err error) bool {
 func answerResumeCanTakeOver(err error) bool {
 	var notKept errSendNotKept
 	return !errors.As(err, &notKept) && agentdelivery.CanTakeOverResume(err, answerResumeUncertain(err),
-		db.ErrTodoCompleted, db.ErrTodoNotFound, errAcceptStore, errOwnerAnswerActiveAgent, errAskStale)
+		db.ErrTodoCompleted, db.ErrTodoNotFound, acceptance.ErrStore, errOwnerAnswerActiveAgent, acceptance.ErrRoundOver)
 }

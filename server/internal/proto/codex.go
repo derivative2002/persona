@@ -42,6 +42,9 @@ type SessionCapabilities struct {
 	PermissionModes PermissionModeSet `json:"permission_modes,omitempty"`
 	// StopCause qualifies stopped-session recovery; absent/unknown never permits a supervisor resume.
 	StopCause StopCause `json:"stop_cause,omitempty"`
+	// RestartInputHash is the SHA-256 of the exact continuation client message
+	// ID interrupted at runtime shutdown. Older runtimes omit it.
+	RestartInputHash string `json:"restart_input_hash,omitempty"`
 	// A2AWakeOnSend lets a runtime accept task updates for an idle-retired session.
 	A2AWakeOnSend bool `json:"a2a_wake_on_send,omitempty"`
 	// SupervisionPolicy reports that a runtime-hosted session accepts manager-owned supervision_instructions
@@ -57,6 +60,9 @@ type SessionCapabilities struct {
 	// turn when asked (stop), and answers what a rewind would do first (session.rewind_preview). Absent on older nodes, which
 	// take only the owner's own messages of an idle conversation.
 	RewindAnyPoint bool `json:"rewind_any_point,omitempty"`
+	// IndependentTurn is a runtime's positive assertion that it only observes
+	// this working turn and the turn survives disconnection. Rechecked at switch time.
+	IndependentTurn bool `json:"independent_turn,omitempty"`
 	// IdleCompactIfFull permits a checked compaction before input on this live idle session only.
 	IdleCompactIfFull bool `json:"idle_compact_if_full,omitempty"`
 	// ModelQueue permits queuing an in-place model change while the session works.
@@ -113,11 +119,11 @@ func CanModes(on bool) *bool { return &on }
 // Bool returns a pointer to on for optional capability flags.
 func Bool(on bool) *bool { return &on }
 
-// CodeCodexEffortTerminal is a pre-launch refusal until the task card explains the fallback.
+// CodeCodexEffortTerminal is a pre-launch refusal that tells the hub the start needs the terminal fallback.
 const CodeCodexEffortTerminal = "codex_effort_terminal"
 
-// Session starts from a task card first request a notice. Only the acknowledged retry
-// pins the terminal route, so a change in daemon availability cannot stale the notice.
+// A task start that can ask for approval first asks to be told of the fallback. Only the acknowledged retry
+// pins the terminal route, so a change in daemon availability cannot stale the task card's note.
 const (
 	CodexFallbackNotify    = "notify"
 	CodexFallbackAnnounced = "announced"

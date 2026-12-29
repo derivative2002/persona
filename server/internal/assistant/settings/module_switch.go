@@ -37,14 +37,17 @@ func BuiltinModuleAliases() []string {
 }
 
 func BuiltinBootstraps(weekly extension.BuiltinBootstrap) map[string]extension.BuiltinBootstrap {
-	return map[string]extension.BuiltinBootstrap{
-		weeklyReviewAlias:   weekly,
+	bootstraps := map[string]extension.BuiltinBootstrap{
 		cacheMonitorAlias:   db.BootstrapOptInBuiltin,
 		"second-opinion":    db.BootstrapDefaultOnBuiltin,
 		"web-publishing":    db.BootstrapDefaultOnBuiltin,
 		"briefing":          db.BootstrapDefaultOnBuiltin,
 		"knowledge-history": db.BootstrapDefaultOnBuiltin,
 	}
+	if weekly != nil {
+		bootstraps[weeklyReviewAlias] = weekly
+	}
+	return bootstraps
 }
 
 // ModuleOptIns combines the opt-ins known by every build with those declared by its modules.
@@ -338,6 +341,13 @@ func (c *ModuleChanges) Prepare(ctx context.Context, st platform.Store, catalog 
 // Patch applies one validated module choice to the latest row.
 func (c *ModuleChanges) Patch(ctx context.Context, st platform.Store, in assistantwire.ModuleSwitchUpdate, optIn bool) (ModuleSwitch, error) {
 	return c.PatchAs(ctx, st, in, optIn, "")
+}
+
+// Enable turns module id on, as the owner's own switch does.
+func (c *ModuleChanges) Enable(ctx context.Context, st platform.Store, id string) error {
+	in := assistantwire.ModuleSwitchUpdate{Module: id, State: assistantwire.ModuleSwitchStateEnabled}
+	_, err := c.Patch(ctx, st, in, slices.Contains(ModuleOptIns(nil), id))
+	return err
 }
 
 func (c *ModuleChanges) PatchAs(ctx context.Context, st platform.Store, in assistantwire.ModuleSwitchUpdate, optIn bool, actor string) (ModuleSwitch, error) {

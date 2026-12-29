@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/persona-extensions/extensions/spaces/internal/templates"
+	"github.com/nwverse/persona-extensions/extensions/spaces/internal/travel"
 	"github.com/nwverse/persona-extensions/pluginkit/spaces/kernel"
 )
 
@@ -78,7 +79,11 @@ type ctx struct {
 }
 
 // errKeep ends a storage update without saving: nothing changed, or the change was refused.
-var errKeep = errors.New("keep")
+var (
+	errKeep             = errors.New("keep")
+	errMissingSpace     = errors.New("找不到这个空间，它可能刚被删掉了。请刷新后再看")
+	errCrossSpaceEntity = errors.New("找不到这一条，它可能刚被删掉了，或不在当前空间里。请返回列表再看")
+)
 
 // actions are the handlers of the actions, keyed by the part of the action id before ':'. The part after it is the
 // argument. A handler returns nil to draw the page again from the state it changed, or a result; an error is refused
@@ -121,6 +126,14 @@ var actions = map[string]func(c *ctx, arg string) (*wire.ActionResult, error){
 	"cardsave":  actCardSave,
 	"viewsave":  actViewSave,
 	"viewdrop":  actViewDrop,
+}
+
+// readActions only move through pages and change the page state they send
+// back. They read one snapshot instead of taking the write lock and
+// serializing the whole base.
+var readActions = map[string]bool{
+	"tab": true, "view": true, "search": true, "more": true, "fold": true,
+	"space": true, "new": true, "cancel": true, "back": true,
 }
 
 // Page draws the nav page for the request.
@@ -166,30 +179,47 @@ func (a *App) Act(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, erro
 		changed bool
 	)
 	st0 := c.st
-	err := a.st.Update(func(b *kernel.Base, _ time.Time) error {
-		c.b = b
-		c.resolve()
-		before, err := json.Marshal(b)
-		if err != nil {
-			return err
-		}
-		res, refused = fn(c, arg)
-		if refused != nil {
-			return errKeep
-		}
-		after, err := json.Marshal(b)
-		if err != nil {
-			return err
-		}
-		if bytes.Equal(before, after) {
-			return errKeep
-		}
-		changed = true
-		return nil
-	})
+	var err error
+	if readActions[key] {
+		err = a.st.View(func(b *kernel.Base) error {
+			c.b = b
+			c.resolve()
+			res, refused = fn(c, arg)
+			return nil
+		})
+	} else {
+		err = a.st.Update(func(b *kernel.Base, _ time.Time) error {
+			c.b = b
+			if err := c.resolveMutation(key); err != nil {
+				refused = err
+				return errKeep
+			}
+			before, err := json.Marshal(b)
+			if err != nil {
+				return err
+			}
+			res, refused = fn(c, arg)
+			if refused != nil {
+				return errKeep
+			}
+			after, err := json.Marshal(b)
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(before, after) {
+				return errKeep
+			}
+			changed = true
+			return nil
+		})
+	}
 	switch {
 	case refused != nil:
 		c.st = st0
+		if errors.Is(refused, errCrossSpaceEntity) || errors.Is(refused, errMissingSpace) {
+			c.st.E = ""
+			c.st.J = nil
+		}
 		res = &wire.ActionResult{Toast: toastOf(refused)}
 	case err != nil && !errors.Is(err, errKeep):
 		return nil, err
@@ -310,19 +340,74 @@ func (c *ctx) route() (*wire.View, error) {
 	return c.overview()
 }
 
-// resolve finds the entity and the space the state names. An entity id that is not in the base is dropped; the space
-// is the one the state names, else the first one. The state is left naming the space that is shown.
+func (c *ctx) hasSpace(id string) bool {
+	if id == "" {
+		return false
+	}
+	_, err := c.b.Space(id)
+	return err == nil
+}
+
+// resolve finds the entity and the space the state names. An entity id that is
+// not in the base—or that belongs to a different space than an existing S—is
+// dropped so a state scoped to one space never crosses into another.
 func (c *ctx) resolve() {
 	c.e = nil
 	if c.st.E != "" {
 		if sp, e, err := c.b.Find(c.st.E); err == nil {
-			c.open(sp)
-			c.e = e
-			return
+			if c.st.S == "" || sp.ID == c.st.S || !c.hasSpace(c.st.S) {
+				c.open(sp)
+				c.e = e
+				return
+			}
 		}
 		c.st.E = ""
+		c.st.J = nil
 	}
 	c.open(c.pickSpace())
+}
+
+// resolveMutation resolves the target space and entity for a mutating action
+// without falling back to another space when the state explicitly named a
+// space that was deleted or that does not own the target entity.
+func (c *ctx) resolveMutation(key string) error {
+	if key == "create" {
+		c.resolve()
+		return nil
+	}
+	c.e = nil
+	if c.st.E != "" {
+		sp, e, err := c.b.Find(c.st.E)
+		if err == nil {
+			if c.st.S != "" && sp.ID != c.st.S {
+				return errCrossSpaceEntity
+			}
+			c.open(sp)
+			c.e = e
+			return nil
+		}
+		c.st.E = ""
+		if c.st.S != "" {
+			sp, err := c.b.Space(c.st.S)
+			if err != nil {
+				return errMissingSpace
+			}
+			c.open(sp)
+			return nil
+		}
+		c.open(c.pickSpace())
+		return nil
+	}
+	if c.st.S != "" {
+		sp, err := c.b.Space(c.st.S)
+		if err != nil {
+			return errMissingSpace
+		}
+		c.open(sp)
+		return nil
+	}
+	c.open(c.pickSpace())
+	return nil
 }
 
 // open makes sp the space shown, with its index. A nil space shows none.
@@ -333,7 +418,7 @@ func (c *ctx) open(sp *kernel.Space) {
 		return
 	}
 	c.st.S = sp.ID
-	c.w = kernel.Open(sp)
+	c.w = kernel.Open(travel.PublicSpace(sp))
 }
 
 // pickSpace is the space the state names, else the first space; nil when there is none.

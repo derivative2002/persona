@@ -1,12 +1,14 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -67,8 +69,8 @@ func TestHealthAnswersWhileTheDatabaseHangs(t *testing.T) {
 	ask()
 	store.settings.mu.Lock() // no setting is read while it is held
 	defer store.settings.mu.Unlock()
-	h.upd.mu.Lock()
-	defer h.upd.mu.Unlock()
+	h.upd.Mu.Lock()
+	defer h.upd.Mu.Unlock()
 	h.ownersChanged()
 	time.AfterFunc(time.Second, func() { answer <- "nothing within a second" })
 	go ask()
@@ -77,32 +79,34 @@ func TestHealthAnswersWhileTheDatabaseHangs(t *testing.T) {
 }
 
 func TestSidebarVisibilityFollowsDefaultManagerCapability(t *testing.T) {
-	const feature = "navigation_sidebar_visibility_v1"
-	hub := newTestHub(t)
-	hub.keepExtReport("extension", &extwire.Report{Features: []string{feature}})
-	primary := &busConn{presence: busPresence{ID: assistantwire.AssistantID, Features: []string{feature}}}
-	hub.bus.current = map[string]*busConn{
-		assistantwire.AssistantID: primary,
-		"other":                   {presence: busPresence{ID: "other", Capabilities: []string{feature}}},
-	}
-	if slices.Contains(hub.hello().Features, feature) {
-		t.Fatal("a report, unnegotiated feature or non-default Manager enabled sidebar edits")
-	}
-	primary.presence.Capabilities = []string{feature}
-	if !slices.Contains(hub.hello().Features, feature) {
-		t.Fatal("the default Manager's sidebar capability is missing from hello")
-	}
-	primary.presence.Capabilities = nil
-	if slices.Contains(hub.hello().Features, feature) {
-		t.Fatal("a Manager downgrade retained sidebar edits")
+	for _, feature := range []string{"navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"} {
+		hub := newTestHub(t)
+		hub.keepExtReport("extension", &extwire.Report{Features: []string{feature}})
+		primary := &busConn{presence: busPresence{ID: assistantwire.AssistantID, Features: []string{feature}}}
+		hub.bus.current = map[string]*busConn{
+			assistantwire.AssistantID: primary,
+			"other":                   {presence: busPresence{ID: "other", Capabilities: []string{feature}}},
+		}
+		if slices.Contains(hub.hello().Features, feature) {
+			t.Fatalf("a report, unnegotiated feature or non-default Manager enabled %s", feature)
+		}
+		primary.presence.Capabilities = []string{feature}
+		if !slices.Contains(hub.hello().Features, feature) {
+			t.Fatalf("the default Manager's %s capability is missing from hello", feature)
+		}
+		primary.presence.Capabilities = nil
+		if slices.Contains(hub.hello().Features, feature) {
+			t.Fatalf("a Manager downgrade retained %s", feature)
+		}
 	}
 }
 
 func TestSidebarVisibilityManagerRelay(t *testing.T) {
 	hub := newTestHub(t)
 	connectAssistant(t, hub, &platformtest.MemStore{})
-	if !slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v1") {
-		t.Fatal("the connected Manager did not offer sidebar edits")
+	if !slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v1") ||
+		!slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v2") {
+		t.Fatal("the connected Manager did not offer sidebar visibility v1 & v2")
 	}
 	mux := hub.routes()
 	const path = "/api/v1/navigation"
@@ -115,6 +119,14 @@ func TestSidebarVisibilityManagerRelay(t *testing.T) {
 		if keys, _ := out["sidebar_omitted"].([]any); code != http.StatusOK || len(keys) != 1 || keys[0] != "inbox" {
 			t.Fatalf("relayed %s: %d %v", step.method, code, out)
 		}
+	}
+	code, out := call(t, mux, "PATCH", path, hub.cfg.Token, `{"op":"enable_page","page":"settings"}`)
+	if keys, _ := out["sidebar_enabled"].([]any); code != http.StatusOK || len(keys) != 1 || keys[0] != "settings" {
+		t.Fatalf("relayed enable_page settings: %d %v", code, out)
+	}
+	code, out = call(t, mux, "GET", path, hub.cfg.Token, "")
+	if keys, _ := out["sidebar_enabled"].([]any); code != http.StatusOK || len(keys) != 1 || keys[0] != "settings" {
+		t.Fatalf("relayed GET after enable_page: %d %v", code, out)
 	}
 }
 
@@ -257,9 +269,7 @@ func TestFeaturesFollowAMachineToItsNewManager(t *testing.T) {
 	registerMachine(h, newMachine(h, h.cfg.Machines[0]))
 	helloManager(t, h, assistantwire.AssistantID).presence.Capabilities = []string{assistantwire.CapabilityAgentSessionArchives, assistantwire.CapabilityAgentAutoname}
 	move := func(to string) {
-		h.devices.mu.Lock()
-		h.devices.assign = map[string]string{"m1": to} // moveMachineMoving commits it first too
-		h.devices.mu.Unlock()
+		_ = h.devices.owners.Transfer(context.Background(), nil, "m1", to, "") // moveMachineMoving commits it first too
 		h.machineHandedOver("m1", to)
 	}
 	move("away")
@@ -287,4 +297,31 @@ func TestFeaturesChangedWaitsForTheDefaultManager(t *testing.T) {
 	<-time.After(200 * time.Millisecond) // many tries: a list without test-flag would be the next one read
 	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, "work"))
 	nextFeatures(t, page, []string{"test-flag", "test-new"}, nil)
+}
+
+// ownerStallStore never answers who the default manager is: it holds the read until the caller gives up.
+type ownerStallStore struct{ *memManagerStore }
+
+func (s ownerStallStore) Setting(ctx context.Context, _ string, _ any) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+// A stalled store holds neither an app's hello nor a phone call for good: once the kept owner expires, each read ends
+// after 3 seconds with the default manager offline. Without that deadline the bubble deadlocks.
+func TestDefaultManagerReadEndsWhenTheStoreStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		setDefaultManagerFeatures(h, []string{"modules"}, "phone_health", assistantwire.CapabilityHealthIntake)
+		requireThat(t, slices.Contains(h.features(), assistantwire.CapabilityHealthIntake), "a live manager's feature is missing")
+		h.bus.idents = ownerStallStore{newMemManagerStore()}
+		h.owners.mu.Lock()
+		h.owners.until = time.Time{} // the kept owner has expired
+		h.owners.mu.Unlock()
+		start := time.Now()
+		res := h.callPhone(t.Context(), "phone_health_summary", nil)
+		requireThat(t, res.IsError && strings.Contains(textOf(res), "disabled"), "the health tool was not refused")
+		requireEqual(t, time.Since(start), 3*time.Second, "the phone gate's wait")
+		requireThat(t, !slices.Contains(h.features(), assistantwire.CapabilityHealthIntake), "an unread manager's feature is listed")
+	})
 }

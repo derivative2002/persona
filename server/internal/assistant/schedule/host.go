@@ -39,6 +39,9 @@ type Host interface {
 
 	// ActiveExternalWatchWake is the watch of Service.activeExternalWatchWake's mark (1 uses).
 	ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
+	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
+	// The root implementation owns all safety fences and the activity-aware commit.
+	ArchiveQuietScheduledConversation(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error)
 	// ArmFanoutWake is Service.armFanoutWake (1 uses).
 	ArmFanoutWake(w DelayedWait, persisted bool)
 	// ArmReceiptRecheck is Service.armReceiptRecheck (1 uses).
@@ -94,8 +97,6 @@ type Host interface {
 	LoadWork(ctx context.Context) bool
 	// MachineFallbackScheduleMachine is Service.machineFallbackScheduleMachine (1 uses).
 	MachineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string
-	// ManagerCardsOf is Service.managerCardsOf (1 uses).
-	ManagerCardsOf(machine string, id string) (int, bool)
 	// ManagerOriginDecision is Service.managerOriginDecision (1 uses).
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
@@ -112,14 +113,12 @@ type Host interface {
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
 	// NodeLayer is Service.nodeLayer (1 uses).
 	NodeLayer() bool
-	// NoteAsked is Service.noteAsked (1 uses).
+	// NoteAsked records that the conversation pushed what matters itself (donealert.Book).
 	NoteAsked(session string)
-	// NoteReportTurn is Service.noteReportTurn (1 uses).
+	// NoteReportTurn marks the turn a scheduled run starts to be pushed whatever its length (donealert.Book).
 	NoteReportTurn(session string)
 	// ObserveStoreWriteErr is Service.observeStoreWriteErr (12 uses).
 	ObserveStoreWriteErr(err error)
-	// OwnQuestionOut is Service.ownQuestionOut (1 uses).
-	OwnQuestionOut(machine string, id string) bool
 	OwnerHold(now time.Time) func(Task, time.Time) time.Duration
 	// PrepareSpace is Service.prepareSpace (3 uses).
 	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
@@ -181,8 +180,6 @@ type Host interface {
 	ValidateScheduleTodo(ctx context.Context, self string, id *string) error
 	// ValidateTaskSelections is Service.validateTaskSelections (2 uses).
 	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
-	// WaitKey is Service.waitKey (1 uses).
-	WaitKey(machine string, session string, c proto.Session) string
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
 	// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
@@ -208,6 +205,23 @@ type Host interface {
 	ErrNotReady() error
 }
 
+// CardWaits is what the owner of the cards and of the published session states tells of a wait, each answer from one
+// moment.
+type CardWaits interface {
+	// WaitFacts are the ids of the cards session waits on, in any order, and the state published for it on machine with
+	// when it was entered; published is false when none was.
+	WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool)
+	// ManagerCardsOf counts cards on that exact machine. Only manager notices
+	// and the manager's verified nonblocking asks can leave the turn free.
+	ManagerCardsOf(machine, session string) (n int, only bool)
+}
+
+// OwnQuestions is the owner of the questions conversations raise through the manager's own tools.
+type OwnQuestions interface {
+	// OwnQuestionOut reports an outstanding blocking question, including one not yet published.
+	OwnQuestionOut(machine, session string) bool
+}
+
 type PageRoutines interface {
 	WritablePage(ctx context.Context, machine, session, id string, create bool) (RoutinePage, error)
 	Refresh(ctx context.Context, id string)
@@ -222,10 +236,14 @@ type RoutinePush func(ctx context.Context, source string, notice assistantwire.N
 
 // Component is the assistant's scheduler, with the state that was the Service's.
 type Component struct {
-	host        Host
-	briefing    Briefing
-	pages       PageRoutines
-	pushRoutine RoutinePush
+	host         Host
+	briefing     Briefing
+	pages        PageRoutines
+	pushRoutine  RoutinePush
+	cards        CardWaits
+	questions    OwnQuestions
+	sourceChecks questionChecks
+	fleetLocal   func() bool // this manager publishes the session states itself, so it can read one before that
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog
@@ -322,6 +340,12 @@ type Option func(*Component)
 // tasks at construction, avoiding a second composition-root call.
 func WithOwnedSlotResolver(fn func(Task) (modapi.ScheduleConsumer, error)) Option {
 	return func(c *Component) { c.ownedSlotResolver = fn }
+}
+
+// WithWaits wires the owners of the cards and of the conversations' own questions, and whether this manager runs the
+// fleet itself.
+func WithWaits(cards CardWaits, questions OwnQuestions, fleetLocal func() bool) Option {
+	return func(c *Component) { c.cards, c.questions, c.fleetLocal = cards, questions, fleetLocal }
 }
 
 // logf, lang, location and store are the Host's base under the names they had as the Service's methods, which

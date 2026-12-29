@@ -145,6 +145,11 @@ The prefix `folder:` alone is ambiguous (#43832). A repository called `folder` h
 and Orca registers it later, retain the parent selector from before creation. A fresh lookup by path could attach
 the child to a replacement workspace.
 
+Orca 1.4.323 can accept a missing parent on group creation and silently ungroup a project moved to an unknown
+destination (#43899). Confirm both IDs against the host's complete current lists. Deleting a group can also
+drop descendant groups and standalone folder registrations. An empty worktree list cannot prove a group is
+empty. Keep the delete decision and membership count together on the host adapter.
+
 ## Orca's schema is not its behavior: fences, folders and tab names (#17043)
 
 On Orca 1.4.277's local socket, `terminal.split` and `terminal.closeTab` accept `expectedIncarnationId` but do not
@@ -166,6 +171,20 @@ counted, long after its question is gone. What decides about a question on a scr
 one read shows is not enough either way: a screen caught half drawn, Codex's transcript over the dialog, or a list scrolled
 to its footer all look as though the question were gone. A read that fails says only that nobody can tell. Put the card
 away then, say so, and take it back as the same one: "answered elsewhere" would be a lie, and a second push a nuisance.
+
+## A screen that did not change does not say the key was lost (#45688)
+
+- herdr 0.8.0 reads a full-screen program's history (`--source recent`, plain) by scrolling it page by page, about 4 s
+  for 100 lines and up to about 15 s. Keys arrive at once meanwhile, but `--source visible` gives the picture from before
+  the read began. The mode switch pressed shift+tab again whenever the footer had not changed after 350 ms, so after
+  somebody scrolled back it went past the target: accept edits to plan ended in auto, with accept edits still listed.
+- After a key, wait for its effect and only then decide on the next one; when the effect stays unseen, stop, say the
+  outcome is unknown, and take the state from the next screen that shows another one (`modelpool.DriveTuiMode`,
+  `SeeMode`). Pressing again is right only for a key that does nothing the second time.
+- The same picture passes a check made before a key: dialog A's revision still matched after A was answered at the
+  computer and B had come up, so the answer went to B. Compare with what the node knows without the screen (the waiting
+  hooks, `hooks.ActiveAsks.Replaced`) and hold the typing lock from the check to the key. A dialog no hook reports has
+  no second source: that risk stays.
 
 ## A terminal with no session row, and a wait with no end (#6327)
 

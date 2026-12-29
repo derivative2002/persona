@@ -24,7 +24,12 @@ type indexState struct {
 	unaligned    map[string]bool
 	crossFold    CrossFoldBook
 	recentStarts RecentStarts
+	legacy       LegacyListCache
 }
+
+// Legacy returns the bounded versioned-ETag and pre-compressed gzip cache for unpaged GET /api/v1/sessions.
+// It has its own lock and may be used concurrently with or without sessionsMu.
+func (s *IndexState) Legacy() *LegacyListCache { return &s.legacy }
 
 // RecentStarts returns the short-lived exact-lookup fallback book for newly started sessions.
 // It has its own lock and may be accessed concurrently with or without sessionsMu.
@@ -86,7 +91,12 @@ func (s *IndexState) NoteAlignment(mid string, aligned bool) {
 
 // MarkIndexed records that mid has a current indexed pass. It runs after the index replacement. Caller holds
 // sessionsMu.
-func (s *IndexState) MarkIndexed(mid string) { s.machines[mid] = true }
+func (s *IndexState) MarkIndexed(mid string) {
+	if s.machines == nil {
+		s.machines = map[string]bool{}
+	}
+	s.machines[mid] = true
+}
 
 // Indexed reports whether mid has an indexed pass. Caller holds sessionsMu.
 func (s *IndexState) Indexed(mid string) bool { return s.machines[mid] }
@@ -106,6 +116,7 @@ func (s *IndexState) MachineIDs() []string {
 func (s *IndexState) DropMachine(mid string) {
 	s.index.RemoveSource(mid)
 	s.told.RemoveSource(mid)
+	s.legacy.InvalidateMachine(mid)
 	delete(s.machines, mid)
 	delete(s.unaligned, mid)
 }

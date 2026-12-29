@@ -368,6 +368,8 @@ export interface Session {
   start_error_args?: Record<string, string>;
   state?: Extract<AgentPhase, "needs_you" | "working" | "idle"> | "unread" | "offline" | "unknown";
   view?: AgentView;
+  /** Future UTC deadline until which this Agent session is snoozed (#44352); omitted when unset or expired. */
+  snoozed_until?: string;
   /** Local seen-outbox overlay until the manager acknowledges the read. */
   locallySeen?: boolean;
   state_since?: string;
@@ -959,6 +961,10 @@ export interface Botmux {
 export interface Item {
   stored?: { machine_id?: string; session_id?: string; history?: string; item_id?: string; complete?: boolean };
   id: string;
+  /** Former address at this position. Saved user inputs must also match the original time. */
+  previous_item_id?: string;
+  /** Opaque source generation for an exact numeric user block. */
+  input_generation?: string;
   seq: number;
   ts?: string;
   role: "user" | "assistant" | "system";
@@ -989,7 +995,7 @@ export interface Item {
   fold?: { items: number; tools: number; thoughts: number; errors?: number; tool_names?: string[]; until?: string; through_seq: number; through_id?: string; scope?: "work" | "background" | (string & {}); rounds?: number; categories?: FoldCategoryCount[]; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; plan_snapshot?: PlanSnapshot; latest_thinking?: Item; supervision_user?: boolean; owner_alert?: "none" | "attempt" | (string & {}); unrecovered_error?: "none" | "unrecovered" | (string & {}); changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
-  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
+  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string; original_path?: string };
   /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
    *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
    *  carried here. */
@@ -1053,6 +1059,15 @@ export interface Item {
   /** The wire field behind it (proto.Item.SupervisionUser, `supervision_user`): a user's visible action folded into this
    *  work item. Absent from older nodes; either spelling promotes a round. */
   supervision_user?: boolean;
+  /** Sanitized reference memories automatically injected into this turn's model context (main and direction chats). */
+  memory_injections?: TurnMemoryInjection[];
+}
+
+export type TurnMemorySource = "local_kb" | "extension" | "project_shared" | (string & {});
+
+export interface TurnMemoryInjection {
+  summary: string;
+  source: TurnMemorySource;
 }
 
 export type BranchKind = "edit" | "rewind";
@@ -1485,11 +1500,16 @@ export interface Interaction {
   /** Session.folded_as of the card's session (#5180): `"worker"` when a lead's worker asks, `"side"` when a side
    *  session does (#7944). */
   folded_as?: "worker" | "side";
+  /** Set by this page, never by the hub: Main chat's copy of a card another Persona conversation asked (lib/main-chat-cards.ts). */
+  from_conversation?: true;
   /** Session.folded_side of the card's session (#7944): the side session whose chat the card is answered in. */
   folded_side?: string;
   elicitation?: Elicitation;
   /** Whether this assistant-owned operation can take a non-final owner question. */
   can_clarify?: boolean;
+  /** The manager requires the owner to open the complete card before Allow is offered (#44271); mirrored on `card`.
+   *  Absent or false: quick Allow paths keep their existing behavior. */
+  requires_review?: boolean;
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
@@ -1847,6 +1867,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
+  /** Hide tasks owned by resident directions from the main conversation's non-Needs-you task trays; null until chosen. */
+  main_tray_exclude_directions?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
   sidebar_derived_click_popover?: UILabChoice;
   /** The feature channel and what it decides; omitted by managers without `feature_channels`. */
@@ -1892,6 +1914,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   main_background_folded?: boolean;
   /** "Follow-up messages while replying" in effect. Off by default and absent from older managers. */
   interject_background?: boolean;
+  /** Show per-turn automatically injected reference memories above assistant replies (default true). */
+  memory_turn_display?: boolean;
   /** Opt-in to fold routine relay replies and skip their finished notification in the main conversation. */
   fold_routine_relay_replies?: boolean;
   /** Opt-in to detach routine background rounds and scheduled conclusions out of main chat (#24004); default off. */
@@ -1921,8 +1945,6 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** The background supervisor's conversation (#4927, lib/background-supervisor.ts): its session id once the hub made
    *  it; absent before that and from an older hub. Read-only. */
   background_supervisor?: string;
-  /** Task Kernel Labs toggle (#19908). On by default and absent from older hubs. */
-  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */

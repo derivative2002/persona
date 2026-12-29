@@ -244,7 +244,7 @@ If the manager's snapshot still reports a card whose answer was delivered to it 
 
 - A turn ends (working → done / idle in `setSessions`, at the same point as the "Completed" push). If it remains inactive for `triage_settle_seconds` (default 15 seconds), begin triage.
   If work resumes during that interval (a Stop hook continues it, or another message arrives immediately), do not triage that turn.
-- After every manager connection and once per minute afterward, catch up stopped sessions whose turns ended within 24 hours, are still unread, and have not yet been triaged (including turns that ended after deployment or while the manager was disconnected; see "Responsibilities").
+- After every manager connection and once per minute afterward, catch up stopped sessions whose turns ended within 24 hours, are still unread, and have not yet been triaged (including turns that ended after deployment or while the manager was disconnected; see "Responsibilities"), as well as read sessions whose in-memory record shows failed model triage for that same turn (see "Model").
 - Do not triage assistant chats (`assistant`, including AI twins and Lark /agent) or sessions outside the host (`offline`). Muted sessions are still triaged, but no cards are created.
 
 ### Rules first, then the model
@@ -299,7 +299,8 @@ Apply in order; on a match, do not call the model:
 
 - Purpose `agent.triage`, "Session Triage" (**Settings › Model Settings**, under "Information filtering"; defaults to inheriting the inexpensive Inbox triage model).
 - Input: Agent name, directory / project, the user's request for this turn (`lastTurn` ask), final reply (first and last 1500 characters), other working Agents on the same computer (name + short id), current time, and up to 20 resolved user question/answer pairs from the session's latest 100 interactions, newest first. Each question and answer is capped at 200 runes. Non-question interactions, assistant-authored answers, cancellations and deferrals (including localized canned pause/wait/hold answers) are excluded. A history read failure leaves triage retryable. This history is decision context, not permission to send an automatic wake.
-- The model's input is read once per turn (#8132): a turn whose model call failed is tried again (an unread one within a day, every 10 minutes), and the retry uses what the first attempt read rather than asking the node again (only a read that failed is read again). A session not running is not triaged, and a read its runtime refuses because it would start the agent (`not_loaded`: Paseo loads an Agent it let go to read it) counts as read with nothing in it: the row's last words stand in for the reply, and the retries ask nothing either.
+- Within 24 hours of the turn ending, the manager retries failed model triage at ten-minute intervals. Reading the session does not cancel the retry. For ordinary idle sessions the manager must still have the failed attempt for that same turn in memory.
+- Retries reuse the transcript from the first successful read (#8132). Only a failed read is repeated. A session not running is not triaged, and a read its runtime refuses because it would start the agent (`not_loaded`: Paseo loads an Agent it let go to read it) counts as read with nothing in it: the row's last words stand in for the reply, and the retries ask nothing either.
 - JSON output (`server/internal/prompts/agents/triage.md`):
 
   ```json
@@ -481,7 +482,9 @@ later without sending.
 ### Upstream invalid argument
 
 - The model service can answer a turn that planned tool calls with its bare generic HTTP 400: `INVALID_ARGUMENT (code 400):
-  Request contains an invalid argument.`, a provider error of `{"code": 400, "message": "Request contains an invalid
+  Request contains an invalid argument.` (or wrapped by Antigravity's transport prefix `transport error (InvalidArgument, HTTP
+  400): Request contains an invalid argument.`, alone, wrapping `INVALID_ARGUMENT (code 400): ...`, or after `API error
+  (attempt N): `), a provider error of `{"code": 400, "message": "Request contains an invalid
   argument.", "status": "INVALID_ARGUMENT"}` with no `details` (no `ErrorInfo` reason, no `BadRequest` field violation). None
   of the planned calls ran, and the same conversation usually goes on when asked again. The companion published every 4xx
   as `turn_error_kind: "user"` (#11742) and the word `400` is permanent for `modelretry.Permanent`, so the card read as a
@@ -589,7 +592,7 @@ default, what to call something) the Agent can go on with its own judgment inste
   back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a
   restart restores pending resumable cards with them, so the first check after a restart answers what came due
   meanwhile. Turning the setting on applies to questions already waiting too.
-- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the fleet lock). An
+- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the cards' lock). An
   answer from the owner, a supervisor or the assistant that came first stays, and a later one finds the card answered.
 
 Code: `server/internal/assistant/ask_timeout.go`; tests `ask_timeout_test.go`.

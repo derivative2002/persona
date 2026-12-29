@@ -10,12 +10,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 const (
 	ResidentAge = 7 * 24 * time.Hour
 	windowBatch = 128
+	// Full lists retain all historical rows anyway. Amortize per-page stage
+	// and brief reads without enlarging targeted reads or eviction sweeps.
+	historyScanBatch = 512
+	// A list header scan skips the cold detail ledger. Each batch still
+	// expands the same legacy stage map, so group more IDs for that path.
+	headerScanBatch = 2048
 )
 
 type WindowStore interface {
@@ -161,21 +169,54 @@ func (w *Window[T]) Missing(ctx context.Context, selected map[string]bool) (map[
 	s.mu.RLock()
 	resident := s.residentLocked()
 	s.mu.RUnlock()
+	batch := historyScanBatch
+	if HeaderOnly(ctx) {
+		batch = headerScanBatch
+	}
 	after := ""
 	for {
-		ids, err := s.store.TodoHistoryPage(ctx, after, resident, windowBatch)
+		ids, err := s.store.TodoHistoryPage(ctx, after, resident, batch)
 		if err != nil || len(ids) == 0 {
 			return out, err
 		}
-		rows, err := s.load(ctx, ids, true)
-		if err != nil {
-			return nil, err
+		// Only a full header scan can have another independent page. Keep
+		// selection ordered and share neither row maps nor a mutable cursor.
+		last := ids
+		var next []string
+		if HeaderOnly(ctx) && len(ids) == batch {
+			next, err = s.store.TodoHistoryPage(ctx, ids[len(ids)-1], resident, batch)
+			if err != nil {
+				return nil, err
+			}
+			last = next
 		}
-		maps.Copy(out, rows)
-		if len(ids) < windowBatch {
+		if len(next) == 0 {
+			rows, err := s.load(ctx, ids, true)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(out, rows)
+		} else {
+			g, readCtx := errgroup.WithContext(ctx)
+			var pages [2]map[string]*T
+			for i, page := range [][]string{ids, next} {
+				g.Go(func() error {
+					rows, err := s.load(readCtx, page, true)
+					pages[i] = rows
+					return err
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return nil, err
+			}
+			for _, rows := range pages {
+				maps.Copy(out, rows)
+			}
+		}
+		if len(last) < batch {
 			return out, nil
 		}
-		after = ids[len(ids)-1]
+		after = last[len(last)-1]
 	}
 }
 

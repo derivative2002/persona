@@ -248,7 +248,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 	}
 	out := make([]timelinewire.FeedItem, 0, len(items))
 	for _, it := range items {
-		if readTaskNotice(it).Kind != feedNotice {
+		if it.Kind != feedNotice && !feedwindow.IsCodexRouteFeed(it.ID, it.Kind, it.Ref, it.Body) {
 			out = append(out, timelinewire.FeedItem{ID: it.ID, At: it.At, Kind: it.Kind, Body: it.Body})
 		}
 	}
@@ -282,7 +282,7 @@ func (s *Service) todoMachineNames(ctx context.Context, feed []timelinewire.Feed
 	}
 	names := map[string]string{}
 	if s.fleetOn() {
-		for _, m := range s.strictFleetMachines() {
+		for _, m := range s.listFleetMachines(false) {
 			names[m.ID] = m.Name
 		}
 		return names

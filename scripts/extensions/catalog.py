@@ -67,7 +67,7 @@ LEGACY_MANIFEST_FIELDS = {
     "manifest_version", "id", "name", "version", "description", "publisher", "homepage",
     "engines", "runtime", "node", "activation_events", "contributes", "off_by_default",
     "depends", "exports", "extension_pack", "configuration", "secrets", "settings_check",
-    "permissions", "tools", "auth", "host_integrations",
+    "permissions", "tools", "auth",
 }
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:[A-Za-z0-9-]+)(?:\.[A-Za-z0-9-]+)*)?")
 
@@ -233,6 +233,14 @@ def check_repository_hosts_floor(manifest):
     if newer and persona_floor(manifest) <= REPOSITORY_HOSTS_REFUSED_BUILD:
         raise ValueError(f"repository_providers hosts {', '.join(newer)} require engines.persona >= the first published "
                          f"Hub build that accepts them (later than {REPOSITORY_HOSTS_REFUSED_BUILD})")
+
+
+def check_fields_floor(manifest):
+    """Refuse a manifest with a field old Hubs do not know when it names no Hub build: they cannot read it at all."""
+    newer = sorted(manifest.keys() - LEGACY_MANIFEST_FIELDS)
+    if newer and persona_floor(manifest) == 0:
+        raise ValueError(f"top-level fields {', '.join(newer)} require engines.persona >= the first published Hub build "
+                         "that knows them")
 
 
 def needs_fallback(manifest, previous):
@@ -502,7 +510,12 @@ def key_id(raw):
 
 def openssl(*args):
     try:
-        result = subprocess.run(["openssl", *map(str, args)], capture_output=True, timeout=30)
+        result = subprocess.run(
+            ["openssl", *map(str, args)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
     except (OSError, subprocess.TimeoutExpired) as error:
         # Never surface process errors, diagnostics or key paths.
         raise ValueError("OpenSSL operation failed: " + str(args[0])) from error
@@ -665,6 +678,20 @@ def package_platform(package):
             not re.fullmatch(r"(?:linux|darwin|windows)-(?:amd64|arm64)", platforms[0])):
         raise ValueError("unsafe or duplicate package platform")
     return platforms[0]
+
+
+def package_platforms(manifest):
+    """The platforms a new version is published for, one package each; empty: one package for every platform.
+
+    Only a hub program is per platform. A node program or a skill's program goes to other computers, and a web page
+    to the apps, so an extension with any of those keeps the one package that holds everything."""
+    contributes = manifest.get("contributes") or {}
+    command = (manifest.get("runtime") or {}).get("command")
+    if (not isinstance(command, dict) or len(command) < 2 or manifest.get("node") or contributes.get("web_shells") or
+            any(skill.get("programs") for skill in contributes.get("skills") or ()) or
+            any("web_bundle" in item for item in contributes.get("ui") or ())):
+        return []
+    return sorted(command)
 
 
 def envelope(payload, signatures):

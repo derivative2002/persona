@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
@@ -20,6 +21,7 @@ func (s *Service) Run(ctx context.Context) {
 	defer stopTelemetry()
 	runCtx := ctx
 	s.running.Store(&runCtx)
+	s.work.events.Start()
 	inboxReplayRestoredTaskEvents(s)
 	armRestoredCardReminders(s)
 	// Everything below is the assistant's own work, not a request: it borrows from the background pool, so a stuck
@@ -27,6 +29,9 @@ func (s *Service) Run(ctx context.Context) {
 	ctx = db.Background(ctx)
 	go s.reactions().Run(ctx)
 	go placementusage.Retain(ctx, s.managerIdentity(), func() any { return s.store() })
+	if p := s.backgroundComponents.memoryProvenance; p != nil {
+		go p.RunPurges(ctx)
+	}
 	migration, cancelMigration := context.WithTimeout(ctx, 30*time.Second)
 	s.migrateSupervisors(migration)
 	s.MigrateRoutineRelayPushQuiet(migration)
@@ -47,6 +52,7 @@ func (s *Service) Run(ctx context.Context) {
 	s.recoverManagerApprovalJournals()
 	s.recoverIdleArchiveAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
+	s.convswitch().Warm(recoverCtx)
 	cancel()
 	unsubSendFacts := s.approvalDurable().SubscribeSendFacts(s.handleSettledSendFact)
 	defer unsubSendFacts()
@@ -95,6 +101,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.schedule().FailureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.schedule().WakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	go s.commandGate.Run(ctx)
+	go healthtell.TellToClaim(ctx, s.store(), s.lang(ctx), func(ctx context.Context, title, body string) error {
+		return s.ownerNotice(ctx, cardHealthClaim, healthtell.ClaimNoticeID, title, body, cardHealthClaim, healthtell.ClaimNoticeLink())
+	}, s.logf)
 	go inboxrun.NewRunner(inboxRunHost{s}).LoopWithStore(ctx, s.Store()) // opt-in command sources + run-script rules (#32702, off until configured)
 	s.kernel.StartLoops(ctx)                                             // the loops the modules registered through the kernel (kernel/seam: knowledge, capture sort, rulebook views)
 	s.schedule().ScheduleLoop(ctx)
@@ -122,11 +131,14 @@ func stopTasks(s *Service) {
 // shutdown is the end of Run and of Close alike: the To-dos view's timers (todo_view_push.go), the idle archive
 // audit's retry, and the drain of the work under way.
 func shutdown(s *Service, budget time.Duration) {
-	s.todoViewsStop()
-	s.directionsStop()
+	s.viewBook.Stop()
+	s.directions().Stop()
 	s.directionTreeStop()
 	s.stopIdleArchiveAuditRetry()
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
 	s.drainInflight(budget)
+	s.work.events.Drain(ctx)
 }
 
 // runSuperviseLoop executes one catch-up sweep immediately on startup so a newly promoted slot does not wait a full
@@ -135,7 +147,7 @@ func (s *Service) runSuperviseLoop(ctx context.Context) {
 	s.turnOf(ctx, "")
 	if ctx.Err() == nil && !s.hello(ctx).Assistant.Standby {
 		now := time.Now()
-		s.pruneExpiredAgentSendWaits(now)
+		s.tasks.replyWaits.Prune(now)
 		s.sweepAgentSendReplyWaits(now)
 		s.rehomeLeaderlessWorkers(ctx)
 		s.handOverFormerMainTasks(ctx)

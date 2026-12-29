@@ -416,8 +416,13 @@ func TestAskTodoSourceCheckIsPrivateAndLeavesOwnerControl(t *testing.T) {
 		call("c1x1x1", "todo_update", bad, true)
 	}
 	call("c1x1x1", "todo_update", `,"ask_unknown":"source unavailable"`, false)
-	if got := call("c1x1x1", "todo_get", "", false); !strings.Contains(got, `unknown, "source unavailable"`) {
+	if got := call("c1x1x1", "todo_get", "", false); !strings.Contains(got, `unknown, "source unavailable"`) ||
+		!strings.Contains(got, "source_unknown") || !strings.Contains(got, "latest evidence gap") {
 		t.Fatalf("missing unknown outcome: %s", got)
+	}
+	if got := call("m1", "todo_get", "", false); !strings.Contains(got, "source_unknown") ||
+		strings.Contains(got, "latest evidence gap") || strings.Contains(got, "source unavailable") {
+		t.Fatal("another conversation must see only the shared outcome")
 	}
 	call("c1x1x1", "todo_update", `,"ask_valid":"review remains open"`, false)
 	if got := call("c1x1x1", "todo_get", "", false); !strings.Contains(got, `valid, "review remains open"`) || !strings.Contains(got, "owner confirmation required") {
@@ -533,5 +538,72 @@ func TestSourceReportsInvalidateWarmReadsWithoutChangingTheRound(t *testing.T) {
 			t.Fatalf("record check: %+v", res)
 		}
 		verify(step.group, step.reason)
+	}
+}
+
+// A superseded report is not an answer. Only eligible asks leave the queue;
+// protected questions retain an explicit disposition and the owner's choice.
+func TestSupersededQuestionHistory(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		age    time.Duration
+		retire bool
+	}{
+		{"decision_outward", 72 * time.Hour, true},
+		{"decision_outward", time.Hour, false},
+		{"plan_money", 72 * time.Hour, false},
+		{"decision_irreversible", 72 * time.Hour, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.source, tc.age), func(t *testing.T) {
+			e := newAskerDBEnv(t)
+			st := e.st.(*repositorystore.Store)
+			const id = "todo_ask_202020202020"
+			at := time.Now().UTC().Add(-tc.age).Truncate(time.Second)
+			if err := st.CreateTodo(t.Context(), db.TodoRow{ID: id, Title: "Send?", CreatedAt: at, UpdatedAt: at, LifecycleState: db.ItemLifecycleNeedsRecheck, LifecycleProtected: true}); err != nil {
+				t.Fatal(err)
+			}
+			book := []askround.AskTodo{{TodoID: id, MachineID: "server", SessionID: "c1x1x1", AskedAt: at, Questions: []string{"Send?"}, CardSource: tc.source, Protected: true}}
+			if err := st.PutSetting(t.Context(), askround.Key, book); err != nil {
+				t.Fatal(err)
+			}
+			const evidence = "private event confirms the reply was sent after the question"
+			report := func(session string) proto.ToolResult {
+				args, _ := json.Marshal(map[string]string{"id": id, "ask_superseded": evidence})
+				return e.s.Tool(t.Context(), assistant.ToolCall{Name: "todo_update", MachineID: "server", SessionID: session, Arguments: args})
+			}
+			if !report("m1").IsError || !e.todoOpen(id) {
+				t.Fatal("unrelated conversation could retire a question")
+			}
+			result := report("c1x1x1")
+			if result.IsError || e.todoOpen(id) == tc.retire || len(e.hub.told("c1x1x1")) != 0 {
+				t.Fatalf("unexpected disposition or delivery: %+v", result)
+			}
+			read := func(path string) string {
+				t.Helper()
+				s := e.mustApp(http.MethodGet, "/api/v1/"+path, "").Body.String()
+				if strings.Contains(s, evidence) {
+					t.Fatal("private evidence in " + path)
+				}
+				return s
+			}
+			active := read("tasks?filter=active&include=owner_rows")
+			if strings.Contains(active, id) == tc.retire {
+				t.Fatalf("wrong active membership: %.500s", active)
+			}
+			if !tc.retire {
+				if !strings.Contains(active, `"freshness_reason":"source_superseded"`) {
+					t.Fatalf("lost protected disposition: %.600s", active)
+				}
+				return
+			}
+			closed, detail := read("tasks?filter=closed&include=owner_rows"), read("todos/"+id)
+			if !strings.Contains(closed, id) || !strings.Contains(detail, `"done_by":"asker_closed"`) {
+				t.Fatalf("missing history: %.450s; %.500s", closed, detail)
+			}
+			e.mustApp(http.MethodPatch, "/api/v1/todos/"+id, `{"done":false}`)
+			if !report("c1x1x1").IsError || !e.todoOpen(id) || strings.Contains(read("todos/"+id), "source_superseded") {
+				t.Fatal("reopen lost to obsolete evidence")
+			}
+		})
 	}
 }

@@ -148,9 +148,19 @@ func (c *Component) reconcileReceiptHistory(ctx context.Context, runs []Schedule
 				text = s.TurnError
 			}
 		}
+		if text == "" {
+			var known bool
+			if text, known = c.questionCheckFailure(ctx, r); !known {
+				continue
+			}
+			r.ToolRecovery.ChecksMissing = text != ""
+		}
 		original := r
-		if text == "" && !c.recoveredRunSuccess(ctx, r, turn) {
-			continue
+		if text == "" {
+			if !c.recoveredRunSuccess(ctx, r, turn) {
+				continue
+			}
+			r.ToolRecovery.ShellOnly = shellOnlyTurn(r, turn)
 		}
 		r.Phase = assistantwire.ScheduleSucceeded
 		status := RunOK

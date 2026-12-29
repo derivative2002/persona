@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -360,13 +361,13 @@ func TestAnInboxRoundInAWaitedChatReadsItAndLeavesTheItem(t *testing.T) {
 	default:
 		t.Fatal("a new message in the waited chat asks for a read")
 	}
-	var item *InboxItem
+	var item *record.InboxItem
 	for _, it := range openItems(h) {
 		if it.Source == "larkx" {
 			item = it
 		}
 	}
-	if item == nil || item.externallyRouted() || item.ExternalRouteOf != "" {
+	if item == nil || item.ExternallyRouted() || item.ExternalRouteOf != "" {
 		t.Fatalf("the chat's item stays the Inbox's: %+v", item)
 	}
 	// The same newest message again asks for nothing; another chat's neither.

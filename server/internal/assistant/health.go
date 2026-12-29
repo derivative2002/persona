@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -36,7 +37,7 @@ func (s *Service) healthTell() *healthtell.Component {
 		},
 		HealthDisabled: func() bool { return !s.healthOn() },
 		MachineID:      func(ctx context.Context) string { return s.settings(ctx).MachineID },
-		NoteReportTurn: s.noteReportTurn,
+		NoteReportTurn: func(session string) { s.fleet.done.NoteReportTurn(session, time.Now()) },
 		SendText: func(ctx context.Context, ref SessionRef, text, clientMsgID string) error {
 			params, err := s.SendParams(ctx, SendParams{MachineID: ref.MachineID, SessionID: ref.SessionID,
 				Params: map[string]any{"session_id": ref.SessionID, "text": text, "client_msg_id": clientMsgID}})
@@ -88,8 +89,8 @@ func (s *Service) healthTrainingChatOpen(ctx context.Context, machine, session s
 		row, ok := s.session(ctx, machine, session)
 		target := cmp.Or(string(row.ExecutionMachineID()), machine)
 		_, installed := s.device(ctx, target)
-		archived, err := s.archiveSnapshot(ctx)
-		return ok && installed && err == nil && archived[session] == nil &&
+		archived, err := s.archive().Snapshot(ctx)
+		return ok && installed && err == nil && !archived.Has(session) &&
 			row.Assistant && row.Space == SpaceHealth && !row.Archived && !row.IsDeleted()
 	}
 	_, ok := s.schedule().TaskSourceCwd(ctx, schedule.Task{Space: SpaceHealth, MachineID: machine, SessionID: session})

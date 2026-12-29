@@ -2,11 +2,13 @@ package stoploss
 
 import (
 	"cmp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // FenceOption configures a reconnect stop-loss sync Fence.
@@ -25,15 +27,16 @@ func WithFenceClock(fn func() time.Time) FenceOption {
 // Ready() stays open until either an authoritative snapshot is applied (via state.load or ControlLane)
 // or MarkLegacyReady() is called for an N-1 Manager without stoploss_sync_v1.
 type Fence struct {
-	mu        sync.Mutex
-	readyInit sync.Once
-	ready     chan struct{}
-	readyOnce sync.Once
-	synced    bool
-	legacy    atomic.Bool
-	rev       int64
-	cache     atomic.Pointer[cachedSnap]
-	clock     func() time.Time
+	mu          sync.Mutex
+	readyInit   sync.Once
+	ready       chan struct{}
+	readyOnce   sync.Once
+	synced      bool
+	legacy      atomic.Bool
+	rev         int64
+	fallbackSeq int64
+	cache       atomic.Pointer[cachedSnap]
+	clock       func() time.Time
 }
 
 func (f *Fence) ensureReady() chan struct{} {
@@ -100,38 +103,54 @@ func (f *Fence) MarkLegacyReady() {
 	if f == nil {
 		return
 	}
-	f.legacy.Store(true)
+	f.mu.Lock()
+	if !f.synced {
+		f.legacy.Store(true)
+	}
+	f.mu.Unlock()
 	ch := f.ensureReady()
 	f.readyOnce.Do(func() { close(ch) })
 }
 
 // ApplySnapshot monotonically installs snap and releases the reconnect barrier.
-// Older or duplicate revisions (snap.Revision <= current) are rejected after initial sync so out-of-order
-// or same-revision stale deliveries never regress or erase active directives.
+// Older revisions are always rejected after initial sync. At the same revision, authoritative snapshots
+// (FallbackSeq == 0) cannot be replaced, while a non-authoritative fallback (FallbackSeq > 0) may be
+// superseded by a strictly newer fallback correction (higher FallbackSeq) or an authoritative heal (FallbackSeq == 0).
 func (f *Fence) ApplySnapshot(snap proto.StopLossSnapshot) (applied bool, rev int64) {
 	if f == nil {
 		return false, 0
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.synced && snap.Revision <= f.rev {
-		return false, f.rev
+	seq := max(snap.FallbackSeq, 0)
+	if f.synced {
+		if snap.Revision < f.rev {
+			return false, f.rev
+		}
+		if snap.Revision == f.rev {
+			if f.fallbackSeq == 0 || (seq != 0 && seq <= f.fallbackSeq) {
+				return false, f.rev
+			}
+		}
 	}
 	now := f.now()
-	curMachine := snap.MachineID
+	curMachine := wireids.MachineID(strings.TrimSpace(string(snap.MachineID)))
 	if curMachine == "" {
 		if cur := f.cache.Load(); cur != nil {
 			curMachine = cur.snap.MachineID
 		}
 	}
 	norm := proto.StopLossSnapshot{
-		Revision:   snap.Revision,
-		MachineID:  curMachine,
-		Directives: activeDirectivesAt(snap.Directives, now),
-		SyncedAt:   cmp.Or(snap.SyncedAt, now),
+		Revision:    snap.Revision,
+		FallbackSeq: seq,
+		MachineID:   curMachine,
+		Directives:  activeDirectivesAt(snap.Directives, now),
+		SyncedAt:    cmp.Or(snap.SyncedAt, now),
 	}
 	f.rev = norm.Revision
+	f.fallbackSeq = seq
 	f.synced = true
+	f.legacy.Store(false)
 	f.cache.Store(&cachedSnap{snap: norm})
 	ch := f.ensureReady()
 	f.readyOnce.Do(func() { close(ch) })
@@ -170,10 +189,11 @@ func (f *Fence) Snapshot() proto.StopLossSnapshot {
 		return proto.StopLossSnapshot{}
 	}
 	return proto.StopLossSnapshot{
-		Revision:   cur.snap.Revision,
-		MachineID:  cur.snap.MachineID,
-		Directives: activeDirectivesAt(cur.snap.Directives, f.now()),
-		SyncedAt:   cur.snap.SyncedAt,
+		Revision:    cur.snap.Revision,
+		FallbackSeq: cur.snap.FallbackSeq,
+		MachineID:   cur.snap.MachineID,
+		Directives:  activeDirectivesAt(cur.snap.Directives, f.now()),
+		SyncedAt:    cur.snap.SyncedAt,
 	}
 }
 

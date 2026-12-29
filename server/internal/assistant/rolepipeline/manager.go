@@ -233,12 +233,25 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 			return nil, nil
 		}
 	}
-	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active)
+	if p.State == assistantwire.RolePipelineStateRework && !p.Stages[stageIndex].ReadOnly && prev.ReadOnly {
+		// The reviewer may have changed directories or already been released.
+		// Keep its identity for release, but pin the launch to the last writer's
+		// checkout before resolving permissions and saving the restart claim.
+		if writer, found := latestWriter(p); found {
+			if writer.MachineID != prev.MachineID || writer.Cwd == "" {
+				return nil, ErrConflict
+			}
+			prev.Cwd, prev.Worktree = writer.Cwd, writer.Worktree
+		}
+	}
+	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active, false)
 }
 
 // On restart re-resolve permissions and launch settings from the original
-// checkout, never from a worker that happened to become active afterwards.
-func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, prev assistantwire.RolePipelineStageSession, active bool) (*DispatchPlan, error) {
+// checkout, never from a worker that happened to become active afterwards. claimed
+// keeps the new Agent a saved claim asked for: the owner may have changed
+// readonly_mode since, and with it whether prev could take the stage.
+func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, prev assistantwire.RolePipelineStageSession, active, claimed bool) (*DispatchPlan, error) {
 	stage := p.Stages[stageIndex]
 	var worker any
 	mode, planCap := "", ""
@@ -280,7 +293,10 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 			}
 		}
 	}
-	existing := active && compatible && !NeedsHandoff(p, prev, launch)
+	if prior, ok := h.ResolvedLaunchFor(string(prev.MachineID), string(prev.SessionID)); ok && losesReadonlyGuard(prior, resolved) {
+		compatible = false
+	}
+	existing := !claimed && active && compatible && !NeedsHandoff(p, prev, launch)
 	target := assistantwire.RolePipelineStageSession{StageIndex: stageIndex, MachineID: prev.MachineID, Cwd: cwd, Agent: launch.Runtime, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Channel: launch.Channel, ReadOnly: launch.ReadOnly, Worktree: launch.Worktree}
 	if other := resolved.ReadonlyFallback; other != nil && other.Reason == assistantwire.ReadonlyFallbackOutsideRole {
 		target.InsteadOf, target.Used = other.Preferred, other.Actual
@@ -408,17 +424,17 @@ func replayStageStart(ctx context.Context, h ManagerHost, p *assistantwire.RoleP
 		(machine != string(from.MachineID) || session != string(from.SessionID)) {
 		return ErrConflict
 	}
-	plan, err := planStageFrom(ctx, h, id, p, p.Current, from, op.Previous != "")
+	plan, err := planStageFrom(ctx, h, id, p, p.Current, from, op.Previous != "", true)
 	if err != nil {
 		return err
 	}
 	plan.Target.At = op.Target.At
-	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || op.Target.Cwd != from.Cwd) {
+	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || !SameStagePath(op.Target.Cwd, from.Cwd)) {
 		// Preparation already saved the isolated checkout.
 		plan.Target.Cwd, plan.Launch.Worktree = op.Target.Cwd, false
 	}
 	plan.Target.InsteadOf, plan.Target.Used = op.Target.InsteadOf, op.Target.Used // names for people, not the launch
-	if plan.Existing || plan.Previous != op.Previous || plan.Target != op.Target || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
+	if plan.Previous != op.Previous || plan.Target != op.Target || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
 		return ErrConflict
 	}
 	startWorkerAt(ctx, h, id, p, plan, now)
@@ -476,6 +492,10 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			if key != "" && string(latest.Delivery.Key) == key && latest.Delivery.Target.StageIndex == stageIndex {
 				return recoveryInProgressErr(h.Lang(ctx))
 			}
+			if attempt > 0 && key == "" && latest.Delivery.Target.StageIndex == stageIndex &&
+				sameStageLaunch(p, latest) && latest.Delivery.HotSwapKey == pendingHotSwapKey(latest, stageIndex) {
+				return nil
+			}
 			return ErrConflict
 		}
 		if attempt > 0 {
@@ -484,6 +504,9 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 				if key != "" {
 					return ErrConflict
 				}
+				return nil
+			}
+			if key == "" && !needsStageHandoff(latest) && boundThisRound(latest) {
 				return nil
 			}
 		}
@@ -729,6 +752,22 @@ func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assi
 		return p, ErrConflict
 	}
 	if err := host.Dispatch(ctx, todoID, p); err != nil {
+		if !errors.Is(err, ErrConflict) {
+			return p, err
+		}
+		if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil && cur.ArchivedAt.IsZero() && cur.CreatedAt.Equal(p.CreatedAt) {
+			for i := len(cur.HotSwaps) - 1; i >= 0; i-- {
+				got := cur.HotSwaps[i]
+				if got.StageIndex != swap.StageIndex {
+					continue
+				}
+				if got.RequestKey == swap.RequestKey && got.At.Equal(swap.At) && got.ToRole == swap.ToRole &&
+					(got.HandoffSent || sameStageRound(p, cur) && cur.Delivery != nil && ownsHotSwapDelivery(cur.Delivery, got)) {
+					return cur, nil
+				}
+				break
+			}
+		}
 		return p, err
 	}
 	cur, err := host.Load(ctx, todoID)

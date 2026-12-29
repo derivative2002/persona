@@ -69,6 +69,7 @@ type app struct {
 	route          *model.Route     // initial model route (runtime readers use currentRoute())
 	routeRef       *model.RouteRef  // atomic active model route swapped by UpdateConfig without disturbing in-flight calls
 	routeStats     *model.Stats     // shared model-routes.json stats preserved across hot route rebuilds
+	curationLimit  model.Limiter    // pass-scoped curation concurrency; the shared limiter keeps the process RPM
 	recalls        *store.RecallLog // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
 	marksMu        sync.Mutex       // the queued marks' file (marks.go)
 	rerunsMu       sync.Mutex       // the queued reruns' file (rerun_queue.go)
@@ -257,6 +258,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -424,16 +426,22 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	var collect curate.Collector
 	var src kbsrc.Source = a.source
 	if src == nil {
-		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, convsrc.Hub{H: hub}, loc)
+		conversations := convsrc.Hub{H: hub}
+		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, conversations, loc)
 		withConversations.Logf = func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) }
 		var h hubapi.Hub = hubapi.None{}
 		if hh := hubapi.FromInit(in); hh != nil {
-			hh.Call = hub.Call // assistant.memory is an RPC, not a route
+			hh.Call = hub.Call
+			if a.hubSupportsSessionPlaces() {
+				hh.LookupRoots = conversations.SessionRoots
+			}
+			hh.ItemsBackoff = hubapi.OpenItemsBackoff(dir, withConversations.Logf)
 			h = hh
 		}
 		a.hubAPI = h
 		more := sources.With(withConversations, h, loc)
 		more.Logf = withConversations.Logf
+		more.ProvenanceRules = entry.NewSessionProvenanceRulesLoader(dir, more.Logf)
 		src, collect = more, more
 	}
 	// The model route (docs/model-routes.md): each call names its model and falls back by length; its counts are kept
@@ -447,10 +455,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		SupportsCandidateEffort: model.SupportsCandidateEffort(a.hubCapabilities()),
 		SupportsCacheSystem:     model.SupportsCacheSystem(a.hubCapabilities())}, St: st, Cfg: cfg, Loc: loc,
 		Lang: in.Hub.Locale, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
-		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{},
-		// Four calls at once in the daily pass: what the project's limit allows (model.LimitConcurrent);
-		// every call still waits for a turn of the shared limiter, reruns behind the scheduled passes.
-		Workers: model.LimitConcurrent}
+		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{}, Workers: cfg.CurationConcurrency}
 	if hub != nil {
 		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without
 		// host.pressure reads as no pressure (fail-open L0).
@@ -1150,6 +1155,9 @@ func (a *app) endFast() {
 }
 
 func (a *app) executeFast(ctx context.Context) error {
+	if a.hostPressureHigh(ctx) {
+		return nil
+	}
 	a.ensureLiveDeltaHooks()
 	var err error
 	if a.fastRun != nil {
@@ -1257,6 +1265,12 @@ func (a *app) cfg() curate.Config {
 	return a.c.Config()
 }
 
+// withCurationLimit bounds background passes; fast-path contexts do not inherit it.
+func (a *app) withCurationLimit(ctx context.Context) context.Context {
+	a.curationLimit.SetGateConcurrency(a.cfg().CurationConcurrency)
+	return model.WithGate(ctx, &a.curationLimit)
+}
+
 // UpdateConfig publishes a new runtime configuration before invalidating its dependent views.
 // TestUpdateConfigFields classifies all settings, including those kept at their startup values.
 func (a *app) UpdateConfig(raw json.RawMessage) error {
@@ -1284,6 +1298,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	a.mu.Lock()
 	old := a.cfg()
 	dailyAtChanged := old.DailyAt != cfg.DailyAt
+	curationConcurrencyChanged := old.CurationConcurrency != cfg.CurationConcurrency
 	languageChanged := old.Language != cfg.Language
 	timezoneChanged := old.Timezone != cfg.Timezone
 	// Compare the resolved policy, including the default-true S6 switch, by value.
@@ -1344,8 +1359,11 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.PeoplePortraitDualChannel = cfg.PeoplePortraitDualChannel
 		cf.AllowS6CorroboratedFourFacets = nextS6
 		cf.PauseBackground = cfg.PauseBackground
+		cf.ReviewArchiveDays = cfg.ReviewArchiveDays
+		cf.ReviewArchiveThrough = cfg.ReviewArchiveThrough
 		cf.DailyAt = cfg.DailyAt
 		cf.WeeklyAt = cfg.WeeklyAt
+		cf.CurationConcurrency = cfg.CurationConcurrency
 		cf.HistoryLane = nextHistory
 		cf.StandingAutoPromote = cfg.StandingAutoPromote
 		cf.OverviewStanding = cfg.OverviewStanding
@@ -1370,7 +1388,14 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelLongAbove = cfg.ModelLongAbove
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
+		cf.Sources = cfg.Sources
+		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.IncludeMachines = cfg.IncludeMachines
+		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
+	if curationConcurrencyChanged {
+		a.c.SetWorkers(cfg.CurationConcurrency)
+	}
 	if timezoneChanged {
 		a.readLoc.Store(readLoc)
 	}
@@ -1787,11 +1812,15 @@ func (a *app) tick(ctx context.Context) {
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
+	pressureBlocked := a.hostPressureHigh(tickCtx)
 	if next := a.backfillNext(); next != "" && !a.attempted("backfill@"+next) {
-		if !a.pressureHeld(tickCtx, "backfill@"+next, nowFn()) {
+		if !pressureBlocked && !a.pressureHeld(tickCtx, "backfill@"+next, nowFn()) {
 			a.startPass(ctx, "backfill", next)
+			return
 		}
-		return
+		if !pressureBlocked {
+			return
+		}
 	}
 	dailyAtStr, weeklyAtStr := a.scheduleTimes()
 	// One ordered daily queue: durable unfinished checkpoints, pressure-owed
@@ -1819,13 +1848,13 @@ func (a *app) tick(ctx context.Context) {
 		// A day that is temporarily waiting never blocks another date. The
 		// queue is revisited on the next tick, and yesterday's due slot keeps
 		// its old priority for weekly work only while it remains runnable.
-		if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
 		return
 	}
-	if yesterdayDue {
+	if yesterdayDue && !pressureBlocked {
 		return
 	}
 	// The weekly pass, once due, goes before the reruns (reruns are the low-priority queue; a long
@@ -1836,19 +1865,21 @@ func (a *app) tick(ctx context.Context) {
 	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
 	weeklyDue := weeklyEnabled && (now.Weekday() != time.Monday || !now.Before(weeklyAt))
 	weeklyDone := a.ran("weekly", lastWeek) && !a.hasPendingWeeklyCheckpoint(lastWeek)
-	if weeklyDue && !weeklyDone {
+	if weeklyDue && !weeklyDone && !pressureBlocked {
 		a.startPass(ctx, "weekly", lastWeek)
 		return
 	}
 	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
 	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
-	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) {
+	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) && !pressureBlocked {
 		a.startPass(ctx, kindOverview, lastWeek)
 		return
 	}
 	if weeklyDue {
 		if month := a.monthDue(monday, lastWeek); month != "" {
-			a.startPass(ctx, kindOverviewMonth, month)
+			if !pressureBlocked {
+				a.startPass(ctx, kindOverviewMonth, month)
+			}
 			return
 		}
 	}
@@ -1890,14 +1921,14 @@ func (a *app) tick(ctx context.Context) {
 	}
 	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
 	for _, day := range forced {
-		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+		if pressureBlocked || day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
 		return
 	}
 	for _, day := range days {
-		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+		if pressureBlocked || a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
 			continue
 		}
 		if a.pressureHeld(tickCtx, day, nowFn()) {
@@ -1907,7 +1938,7 @@ func (a *app) tick(ctx context.Context) {
 		return
 	}
 	// After the days of rerun_range are digested with the current prompt, their judgements are filed once.
-	if len(days) > 0 && a.reran(days[len(days)-1]) && !a.synthAfterDaily(days[len(days)-1]) && !a.attempted("synth@"+days[len(days)-1]) {
+	if !pressureBlocked && len(days) > 0 && a.reran(days[len(days)-1]) && !a.synthAfterDaily(days[len(days)-1]) && !a.attempted("synth@"+days[len(days)-1]) {
 		a.startPass(ctx, "synth", days[len(days)-1])
 		return
 	}
@@ -2198,7 +2229,7 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	}
 	var days []string
 	for d, st := range a.dailyBackoff {
-		if now.Before(st.nextTry) {
+		if now.Before(st.nextTry) || st.failures > 0 {
 			days = append(days, d)
 		}
 	}
@@ -2209,7 +2240,11 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	parts := make([]string, 0, len(days))
 	for _, d := range days {
 		st := a.dailyBackoff[d]
-		parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		if now.Before(st.nextTry) {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, retry_due)", d, st.failures))
+		}
 	}
 	return "Daily failure backoff: " + strings.Join(parts, "; ") + "."
 }
@@ -2374,6 +2409,7 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)
 	}
+	runCtx = a.withCurationLimit(runCtx)
 	prompt := map[string]string{"daily": schema.DailyPrompt, "backfill": schema.DailyPrompt, "weekly": schema.WeeklyPrompt, "synth": schema.SynthPrompt,
 		kindOverview: overview.Prompt, kindOverviewMonth: overview.Prompt, kindBacktest: overview.Prompt, kindAudit: overview.Prompt}[kind]
 	log.Printf("enkeep-memory: %s %s starts (prompt=%s ruleset=%s)", kind, period, prompt, schema.Ruleset)

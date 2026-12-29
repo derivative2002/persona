@@ -39,6 +39,14 @@ func (s *Service) handlePut(w http.ResponseWriter, r *http.Request, id string) {
 	// Persist and publish under one per-recording lock. A delayed older PUT
 	// cannot publish over a newer accepted state, and a failed/stale commit
 	// leaves the current projection untouched.
+	var told docwriter.MeetingTimeline
+	defer func() { s.TimelineTold(r.Context(), id, told, true) }() // after the lock: the sentences' own comes before it
+	var uploaded bool
+	defer func() {
+		if uploaded { // after unlock: the check takes the recording lock itself
+			s.checkSilentJob(r.Context(), id, s.now(), s.uploadAttached(id))
+		}
+	}()
 	unlock := s.lockRecording(id)
 	defer unlock()
 
@@ -69,6 +77,9 @@ func (s *Service) handlePut(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	stale := out != nil && out.Status == docwriter.StatusStale
+	if out != nil && out.Status == docwriter.StatusStored {
+		told, _ = docwriter.ParseTimeline(req.Timeline)
+	}
 	var meeting *putMeetingWire
 	if docs, ok := s.docs.(capturedDocs); ok && req.Capture != nil {
 		// What is stored of the capture, which keeps whom the meeting is for once, whatever a later upload says: the
@@ -151,7 +162,7 @@ func (s *Service) handlePut(w http.ResponseWriter, r *http.Request, id string) {
 	rec := *st
 	s.recMu.Unlock()
 	if !stale && rec.transcription == docwriter.TranscriptionHub {
-		s.deviceUploaded(r.Context(), id)
+		uploaded = s.deviceUploaded(r.Context(), id)
 	}
 
 	resp := putResponse{

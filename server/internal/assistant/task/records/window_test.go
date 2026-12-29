@@ -3,6 +3,8 @@ package records
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -139,5 +141,114 @@ func TestTodoWindowStoredTime(t *testing.T) {
 	at := time.Unix(100, 12_000)
 	if !SameStoredTime(at.Add(999*time.Nanosecond), at) || !SameStoredTime(at, at.Add(time.Nanosecond)) || SameStoredTime(at, at.Add(time.Microsecond)) {
 		t.Fatal("incorrect page version precision")
+	}
+}
+
+type historyScanStore struct {
+	WindowStore
+	ids []string
+}
+
+func (s historyScanStore) TodoHistoryPage(_ context.Context, after string, _ []string, limit int) ([]string, error) {
+	start, found := slices.BinarySearch(s.ids, after)
+	if found {
+		start++
+	}
+	return s.ids[start:min(len(s.ids), start+limit)], nil
+}
+
+func TestHistoryScanBatches(t *testing.T) {
+	st := historyScanStore{ids: make([]string, 1100)}
+	for i := range st.ids {
+		st.ids[i] = fmt.Sprintf("task-%04d", i)
+	}
+	var w Window[int]
+	var seen []string
+	calls := 0
+	w.Bind(st, new(sync.RWMutex), new(atomic.Uint64), map[string]*int{}, func(_ context.Context, ids []string, transient bool) (map[string]*int, error) {
+		if !transient || len(ids) > 512 {
+			t.Fatalf("unbounded or persistent read: %d, %t", len(ids), transient)
+		}
+		calls++
+		seen = append(seen, ids...)
+		rows := map[string]*int{}
+		for _, id := range ids {
+			rows[id] = new(int)
+		}
+		return rows, nil
+	}, nil)
+	rows, err := w.Missing(t.Context(), nil)
+	if err != nil || len(rows) != len(st.ids) || !slices.Equal(seen, st.ids) {
+		t.Fatalf("history mismatch: %d rows, %v", len(rows), err)
+	}
+	if calls > 3 {
+		t.Fatalf("loaded 1100 historical tasks in %d batches, want at most 3", calls)
+	}
+}
+
+func TestHistoryHeaderScanAmortizesStageReads(t *testing.T) {
+	st := historyScanStore{ids: make([]string, 4101)}
+	for i := range st.ids {
+		st.ids[i] = fmt.Sprintf("task-%05d", i)
+	}
+	var w Window[int]
+	var mu sync.Mutex
+	var sizes []int
+	var seen []string
+	w.Bind(st, new(sync.RWMutex), new(atomic.Uint64), map[string]*int{}, func(ctx context.Context, ids []string, transient bool) (map[string]*int, error) {
+		if !HeaderOnly(ctx) || !transient {
+			t.Fatal("header scan loaded persistent details")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, ids...)
+		sizes = append(sizes, len(ids))
+		return nil, nil
+	}, nil)
+	if _, err := w.Missing(WithHeaderOnly(t.Context()), nil); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(seen)
+	slices.Sort(sizes)
+	if !slices.Equal(seen, st.ids) || !slices.Equal(sizes, []int{5, 2048, 2048}) {
+		t.Fatalf("unexpected header scan: %v", sizes)
+	}
+}
+
+func TestHeaderPagesOverlapAndCancelOnFailure(t *testing.T) {
+	st := historyScanStore{ids: make([]string, 2*headerScanBatch+1)}
+	for i := range st.ids {
+		st.ids[i] = fmt.Sprintf("t%06d", i)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var w Window[int]
+	failure := errors.New("second page failed")
+	var calls atomic.Int32
+	first := make(chan struct{})
+	stopped := make(chan struct{})
+	w.Bind(st, new(sync.RWMutex), new(atomic.Uint64), map[string]*int{}, func(ctx context.Context, ids []string, _ bool) (map[string]*int, error) {
+		calls.Add(1)
+		if ids[0] == st.ids[0] {
+			close(first)
+			<-ctx.Done()
+			close(stopped)
+			return nil, ctx.Err()
+		}
+		select {
+		case <-first:
+			return nil, failure
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}, nil)
+	rows, err := w.Missing(WithHeaderOnly(ctx), nil)
+	if !errors.Is(err, failure) || rows != nil || calls.Load() != 2 {
+		t.Fatalf("rows=%d err=%v calls=%d", len(rows), err, calls.Load())
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("first page still running after failure")
 	}
 }

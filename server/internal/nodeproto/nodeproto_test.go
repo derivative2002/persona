@@ -134,6 +134,15 @@ func TestTelemetryRelayIsAnnounced(t *testing.T) {
 	if slices.Contains(Required, TelemetryRelay) {
 		t.Fatal("telemetry_relay is required: managers must keep driving nodes from before it")
 	}
+	if TelemetryRelayOnDemand != "telemetry_relay_on_demand" {
+		t.Fatalf("TelemetryRelayOnDemand = %q, want telemetry_relay_on_demand", TelemetryRelayOnDemand)
+	}
+	if !slices.Contains(Announced, TelemetryRelayOnDemand) {
+		t.Fatalf("Announced lacks %q", TelemetryRelayOnDemand)
+	}
+	if slices.Contains(Required, TelemetryRelayOnDemand) {
+		t.Fatalf("%q is required: managers must keep driving older nodes without it", TelemetryRelayOnDemand)
+	}
 }
 
 func TestNodeInstanceIsAnnounced(t *testing.T) {
@@ -241,6 +250,15 @@ func TestStopLossSyncOptionalAndControlLane(t *testing.T) {
 		if !slices.Contains(ControlLane, name) {
 			t.Fatalf("ControlLane lacks %q", name)
 		}
+	}
+	if StopLossFallbackSeq != "stoploss_fallback_seq_v1" {
+		t.Fatalf("StopLossFallbackSeq = %q, want stoploss_fallback_seq_v1", StopLossFallbackSeq)
+	}
+	if !slices.Contains(Announced, StopLossFallbackSeq) {
+		t.Fatalf("Announced lacks %q", StopLossFallbackSeq)
+	}
+	if slices.Contains(Required, StopLossFallbackSeq) {
+		t.Fatalf("%q must be optional, never in Required", StopLossFallbackSeq)
 	}
 }
 

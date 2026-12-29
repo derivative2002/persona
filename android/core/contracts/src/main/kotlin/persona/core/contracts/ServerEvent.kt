@@ -86,6 +86,12 @@ data class Hello(
         (imageLimits ?: ImageLimitsTable.Standard).forAgent(agent)
 }
 
+/** The event, and the client feature that asks for it, that replaces a hello's features on the same socket. */
+const val FeaturesChangedFeature = "features_changed"
+
+/** The features and public layout owner a hello to this socket would carry now, replacing the ones it had. */
+data class FeaturesChangedEvent(val features: List<String>, val uiPlacementsOwner: UIPlacementOwnerRef?) : ServerEvent
+
 @KeepGeneratedSerializer
 @Serializable(with = HubMeshSerializer::class)
 data class HubMesh(val hubs: List<MeshHub> = emptyList())
@@ -282,6 +288,8 @@ data class NotifyEvent(
     @SerialName("delivery_id") val deliveryId: String? = null,
     /** An optional hub-validated app path this push opens (e.g. `/reviews/2026-W49`, #19485); absent on older hubs. */
     val link: String? = null,
+    /** The to-do whose decision this notice asks for; absent for every other notice and on older hubs. */
+    @SerialName("todo_id") val todoId: String? = null,
 ) : ServerEvent
 
 /**
@@ -526,6 +534,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         return when (type) {
             "hello" -> input.json.decodeFromJsonElement<Hello>(obj)
+            FeaturesChangedFeature -> input.json.decodeFromJsonElement<Hello>(obj).let { FeaturesChangedEvent(it.features, it.uiPlacementsOwner) }
             "ui_placements_changed" -> UIPlacementsChangedEvent(input.json.decodeFromJsonElement(obj))
             "items" -> input.json.decodeFromJsonElement<ItemsEvent>(obj)
             "sessions" -> input.json.decodeFromJsonElement<SessionsEvent>(obj).let { event ->
@@ -662,6 +671,8 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         val output = encoder as? JsonEncoder ?: throw SerializationException("Events require JSON")
         val (type, payload) = when (value) {
             is Hello -> "hello" to output.json.encodeToJsonElement(value)
+            is FeaturesChangedEvent -> FeaturesChangedFeature to
+                output.json.encodeToJsonElement(Hello(features = value.features, uiPlacementsOwner = value.uiPlacementsOwner))
             is UIPlacementsChangedEvent -> "ui_placements_changed" to output.json.encodeToJsonElement(value.invalidation)
             is ItemsEvent -> "items" to output.json.encodeToJsonElement(value)
             is SessionRowEvent -> "session" to output.json.encodeToJsonElement(value)

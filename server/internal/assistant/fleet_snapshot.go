@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"sort"
 	"time"
 
@@ -12,6 +11,12 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+func (s *Service) FleetSessionView(id string) (SessionView, bool) {
+	s.fleet.rep.mu.RLock()
+	v, ok := s.fleet.rep.sessions[id]
+	s.fleet.rep.mu.RUnlock()
+	return v, ok
+}
 func (r *fleetReport) tagsKnown() bool {
 	r.mu.RLock()
 	known := r.got || r.seedComplete
@@ -45,16 +50,14 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 	ready := r.got || r.seedComplete
 	needTodos := !r.got && r.links == nil && r.completed == nil && r.quiet == nil && r.originWork == nil
 	r.mu.RUnlock()
-	if needTodos {
-		if err := s.ensureTodosLoaded(ctx); err == nil {
-			if report := s.loadedTodoReport(); report != nil {
-				r.mu.Lock()
-				if !r.got {
-					r.links, r.completed, r.quiet, r.originWork, _ = fleetinventory.SeedTodoLinks(report, r.links, r.completed, r.quiet, r.originWork)
-					r.rev.Add(1)
-				}
-				r.mu.Unlock()
+	if needTodos && fleetinventory.SeedLinksNow(ctx, s.todosLoaded) && s.ensureTodosLoaded(ctx) == nil {
+		if report := s.loadedTodoReport(); report != nil {
+			r.mu.Lock()
+			if !r.got {
+				r.links, r.completed, r.quiet, r.originWork, _ = fleetinventory.SeedTodoLinks(report, r.links, r.completed, r.quiet, r.originWork)
+				r.rev.Add(1)
 			}
+			r.mu.Unlock()
 		}
 	}
 	if ready {
@@ -103,10 +106,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	var changed []string
 	// An empty cache can use provisional views until the first complete report.
 	if !snap.Partial || !r.got && len(r.sessions) == 0 {
-		views := make(map[string]SessionView, len(snap.Sessions))
-		for _, v := range snap.Sessions {
-			views[v.SessionID] = v
-		}
+		views := fleetinventory.IndexSessionViews(snap.Sessions)
 		changed = fleetinventory.ChangedMachines(r.sessions, views)
 		r.sessions, r.got = views, !snap.Partial
 	}
@@ -128,27 +128,17 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	if in := snap.Inbox; in != nil {
 		r.inbox = fleetinventory.IndexInboxAgents(in)
 	}
-	add := func(mid string) {
-		if !slices.Contains(changed, mid) {
-			changed = append(changed, mid)
-		}
-	}
-	for _, mid := range r.unknownTags.Pending(r.got || r.seedComplete) {
-		add(mid)
-	}
+	changed = fleetinventory.AppendUniqueStrings(changed, r.unknownTags.Pending(r.got || r.seedComplete)...)
 	if oldOn != r.workOn || fleetinventory.UnreadInputsChanged(s.agentPrefs().UnreadQuietPolicy().Any(), oldReady, r.got && !r.stalePartial, oldProfile, r.profile, oldInbox, r.inbox) {
-		for _, m := range s.fleetMachines() {
-			add(m.ID)
+		for _, m := range s.listFleetMachines(true) {
+			changed = fleetinventory.AppendUniqueStrings(changed, m.ID)
 		}
 	}
-	// A todo changed under an origin conversation: refresh the machine hosting that conversation even when the todo has no linked agent or its agent runs on another computer.
 	main, mainMachine, profileMachine := "", "", ""
 	if p := r.profile; p != nil {
 		main, mainMachine, profileMachine = p.Main, p.MainMachineID, p.MachineID
 	}
-	for _, mid := range fleetinventory.ChangedOriginMachines(oldOrigins, r.originWork, r.sessions, main, mainMachine, profileMachine) {
-		add(mid)
-	}
+	changed = fleetinventory.AppendUniqueStrings(changed, fleetinventory.ChangedOriginMachines(oldOrigins, r.originWork, r.sessions, main, mainMachine, profileMachine)...)
 	changed, left := fleetinventory.DiffFleetSnapshotMaps(changed, oldWork, r.work, oldLinks, r.links, oldCompleted, r.completed, oldQuiet, r.quiet, oldMarks, r.marks)
 	return func() {
 		s.quietTasksLeft(left) // before publishing the affected lists
@@ -174,19 +164,13 @@ func (s *Service) quietSession(mid, sid string) bool {
 }
 
 func (s *Service) pendingInteractionsForSession(machine, session string) []proto.Interaction {
-	s.fleet.mu.Lock()
-	raw := make([]proto.Interaction, 0, len(s.fleet.interactions))
-	for _, p := range s.fleet.interactions {
-		if p == nil || p.claimed || p.graceEnded || p.expired || p.route != nil {
+	var raw []proto.Interaction
+	for _, v := range s.fleet.cards.ViewsOf(session) {
+		if v.Claimed() || v.GraceEnded() || v.Expired() || v.Routed() || v.MachineID() != machine {
 			continue
 		}
-		ix := p.displayInteraction()
-		if ix.MachineID != machine || ix.SessionID != session {
-			continue
-		}
-		raw = append(raw, ix)
+		raw = append(raw, v.Display())
 	}
-	s.fleet.mu.Unlock()
 
 	reviewCards, _ := s.sessionReviewInteractions(context.Background())
 	reviewCurrent := make(map[string]bool, len(reviewCards))

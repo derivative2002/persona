@@ -186,7 +186,7 @@ Because a missing flag means off, every flag a client gates on has to be announc
   tag, the module and kernel tests and a `-run` subset of `internal/assistant` (Brief, Module, Setting, Routine, Facts,
   ScheduledConfiguration, NorthStar, Accept, Later, Golden): the assistant's tests of the briefing itself skip
   (`needsBriefingModule`), and `TestBuildWithoutBriefingLoadsNone` checks the core without it. Every server package
-  passes with `persona_core_only` too: the `core-node`, `core-managers` and `core-other` lanes run the whole suite
+  passes with `persona_core_only` too: the `core-node`, `core-managers`, `core-managers-large` and `core-other` lanes run the whole suite
   with it ("How to build and run the core alone" below).
 - **At run time**: the settings row `modules` (the `settings` table, as every other setting; no state file) holds
   `{"disabled": ["<id>", …], "enabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
@@ -275,14 +275,14 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
 | `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history; the core-owned `kb.import_checkpoint` still reads host-held consent state, while `kb.sent_markers` is refused without the importer seam; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
-| `server/internal/assistant/meetingbook` (`RecordingInBuild`) | `recording` | Recording extension absent: no recording business routes, audio socket, room tools, final passes or meeting capabilities; Core KB history reads stay intact |
+| `server/internal/assistant/meetingbook` (`RecordingRuntime.Enabled`) | `recording` | Recording extension absent (the module is off, or neither the built-in program nor the official package supplies it): no recording business routes, audio socket, room tools, final passes or meeting capabilities; Core KB history reads stay intact |
 | `server/internal/captureshost` | `captures` | No layer: `POST /api/v1/assistant/captures` is unbound and answers 405 and the sort/file loop does not start; the Core read plane (`GET /api/v1/assistant/captures`, `BriefLines`, sensitivity redaction) keeps serving existing rows |
 | `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
 | `server/internal/node/engineport` | `engines-extra` | `node.info` reports Tern and Rex with `available: false` without invoking external binaries; selecting Tern/Rex returns an error; codex takeover falls back cleanly; core engines keep working |
 | `server/internal/node/imessageport` | `imessage` | The node's built-in Messages reader follows `module.imessage` (the approved package decides the flag once it takes the id): with the module off the node answers as a computer without Messages, the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs. On a node announcing `builtin_handoffs: ["imessage"]` a running official package reader answers `plugin.node.call {id: imessage}` instead of the built-in |
 | `server/internal/node/iphoneport` | `phone-extra` | The node lists no `iphone` program and has none of its methods; the manager drops `iphone` from the node's built-in programs, so it offers and calls no phone control |
 | `server/internal/node/screenport` | `screen-share` | The node offers no screen session: a live screen is the plain relayed stream; the clients hide screen sharing (flag gone) |
-| `server/internal/nodecmd/commandport` (`AddCommand`) | `office`, `phone-extra` | **Binary-only**. The local commands stay until a build omits the module. The built-in `persona-office` script requires the Office command. The official skill supplies its own program on either build. |
+| `server/internal/nodecmd/commandport` (`AddCommand`) | `phone-extra` | **Binary-only**. The local command stays until a build omits the module. |
 
 A node learns the switch at its next `node.configure` (on every connection): its first `node.info` is answered before
 that, which is why the manager filters the node's built-in programs itself. Client-only modules (`modapi.ClientModules`)
@@ -337,19 +337,19 @@ Persona Core is a product on its own: a hub built without any module starts, ser
   user already has is asserted the other way: a stored recording is still listed and opens read-only in the web app,
   with none of the module's controls and none of its chunks. A module move merges only after it passes on its
   branch (docs/operations/testing.md "Module e2e gate", #14417).
-- **Tests**: `GOFLAGS="-trimpath -tags=persona_core_only" python3 scripts/ci/server-shards.py <node|managers|other>
+- **Tests**: `GOFLAGS="-trimpath -tags=persona_core_only" python3 scripts/ci/server-shards.py <node|managers|managers-large|other>
   --database-file <file with database_url>` runs a shard's every package without modules; a test of a module's own
   behaviour skips without it (`needsBriefingModule`, `needsVoiceModule`, `needsVolcModule`). Locally the `other` shard
   needs Bun 1.4.2 on `PATH`, as in CI.
 - **CI** (`scripts/ci/server.sh`): the `core-other` lane runs 'Core-only install from packages'; the `build` lane runs 'Core-only hub smoke' and 'Builds without each module' (each
   `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list tests, so
   a module that moves is covered with no edit; then the guard tests once, untagged, since no tag changes what they
-  check, #30089); the `core-node`, `core-managers` and `core-other` lanes (and
+  check, #30089); the `core-node`, `core-managers`, `core-managers-large` and `core-other` lanes (and
   `all`) run 'Server <shard> tests with Postgres, core only'. Measured on the hub machine (64 cores, shared): node
   about 5.5 minutes, managers about 6, other about 3.5.
   The per-module steps ('Builds without the … module(s)', 'Core-only and module-less builds') run in the `node`,
-  `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow a hosted job's
-  20 minutes. Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
+  `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow one hosted job.
+  Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
   list tests are 'Builds without each module' (with the guard tests once), and every package's tests with `persona_core_only` are the
   core lanes' (the node step keeps the one `persona_core_only` build, Windows' node included). Where a module section
   below names `persona_core_only` among a step's tags, the core lanes run those tests.
@@ -492,7 +492,7 @@ Such a module keeps its manager side small: the module's root package (`internal
 manifest and a `modapi.Module` that registers nothing, and `internal/modules/all` lists it, so a hub announces its flag
 (`module.<id>`) when the manager has it. The node half lives in a sub-package (`internal/modules/<id>/<pkg>`) that only
 the node's root imports, so the manager does not link it. With the module left out nothing is provided: the command is
-unknown and missing from the usage (`TestOfficeFollowsTheBuildTags` in the node's root), and
+unknown and missing from the usage (checked in `server/internal/modules/all/node/node_test.go`), and
 `scripts/ci/core-only-smoke.py` builds `persona-node` as well and checks that a core-only `personad` and `persona-node`
 lack every command the node's root provides. `scripts/ci/server.sh build` runs "Builds without the node modules" with
 each such module's tag and `persona_core_only`, Windows' node included. Switched off in the `modules` row, the node's
@@ -501,9 +501,6 @@ from the node's info; a device command stays in the binary ("The switch").
 
 The modules of this kind:
 
-- `office` (`server/internal/modules/office`, #14258): `personad office …`, the Office files generator
-  (`docs/assistant/office.md`), shares its implementation in `server/extensions/office` with the official skill.
-  The module keeps the legacy flag and catalog metadata.
 - `screen-share` (`server/internal/modules/screen-share`, #14258): the node's screen sessions
   (`internal/modules/screen-share/screenlink`, the relays and direct routes of `docs/extensions/computer-use.md`) and
   the measuring tool `vncbench`. Its manifest's flag `module.screen-share` replaces the id's place in
@@ -647,6 +644,9 @@ extension package without its clients noticing. Only the host decides which: `mo
   `modules` row switched off, installed packages included. A dormant row is not listed, nothing runs it, it supplies no
   flag, and nothing in it changes: its settings, switches, sealed secrets and files stay as they were. Load never fails
   because of one. Switching the module back on and restarting reads the row again as it was.
+- **Installing while the module is off** (`Registry.HeldInstall`): a new install of a held id is refused with the identity
+  error unless the host allows that package. Only recording's complete official package is allowed, on a build without
+  the built-in program, when the owner never switched recording off ("Recording" below).
 - **Adopting an orphan**: the catalog offers the official package of an orphan's id as an install. The registry's
   commit (`validatePlan`, which every install entry point goes through: the catalog, a bundle, an upload, the command
   line) takes the orphan's row over in place only for a package from the official market verified with its current
@@ -657,6 +657,10 @@ extension package without its clients noticing. Only the host decides which: `mo
   row that changed meanwhile is refused. Anything else over an orphan (a local upload, a private market, a missing
   contribution, a module switched off) is refused with the identity error and writes nothing. Once adopted it is an
   ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
+- **A server that skips the hand-off release** (#45504) may have no installation row for the official package to adopt. Before reading the plugins table, `Registry.Load` consults the frozen manifests in `server/internal/modules/all/retired_builtins.go`. The program table also covers programs held off or missing after a failed registration. None of these run the retirement path. When the program is absent, each entry selects exactly one path.
+  - **Import legacy data.** Only an explicit import entry can run its existing bootstrap with a frozen manifest. Weekly review uses the same importer for history, preferences, bookings and call receipts. Cache monitor uses its existing opt-in bootstrap for an explicit module choice. The import and retirement of the old producer share the original transaction. Core builds omit both import entries. Retained settings, a removal receipt, an independent package or nothing to persist roll the transaction back, including the claim and any new prior-manager snapshot. A switch-only migration can reconcile its own saved built-in row on first claim. An existing row never authorizes retiring unimported data. Purging the final retained settings for an otherwise vacant import slot records the existing removal receipt in the purge transaction. A simultaneous reinstall keeps the new installation. There is no disabled replacement shell. The saved installation carries the owner's choice. Disabling the old module alias prevents the old producer from running and leaves an enabled successor eligible for adoption.
+  - **Backfill a missing default-on row.** The four receipt-based entries still use only the `migrations.default_on_builtin.<id>` proof. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions. Recording still lacks a supported transactional proof of use and has a separate writer cutover.
+  - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
   package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds
@@ -715,7 +719,27 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
 - **The seam (Wave C6/C7 retired the legacy host)**: the legacy in-process recording module and recordinghost seam are retired. `server/internal/modules/all/recording.go` registers the standard extension
   under `!persona_without_recording && !persona_core_only` with `AutoHandoff: true` for the official standalone package
   under `extensions/recording/`. Core reaches the running extension through `server/internal/assistant/meetingbook` and
-  the per-run UDS host bridges in `server/internal/extmgr/`.
+  `server/internal/recordinghost`, which owns its private bridges, run credentials, admission, activation and writer
+  switch. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
+  does not name recording. What a recording package must declare is the `moduleslot.Contract` that
+  `managerhost.AttachRecording` gives the manager as data.
+- **Who supplies recording** (#38391): the built-in program, or on a build without it (`persona_without_recording`,
+  `persona_core_only`) the installed official package. `RecordingRuntime.Enabled` is the one answer: the module was on
+  when the manager started, and one of the two is there. The assistant starts before the extension registry loads, so
+  the manager tells `recordinghost` (`PackageChanged`) after the load and whenever the slot changes, which tells the shared
+  runtime about the package (`SetPackaged`);
+  code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
+  contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
+  (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
+  selection, the directory check and readiness are the same for both, and there is still one writer. The official
+  signature is what lets the package run, not whether it took a built-in over: one installed on a build without the
+  built-in keeps its slot and works after a change to the full edition, and once it is uninstalled there the built-in is
+  back with the next restart.
+- **Installing it on a build without the built-in** (`moduleslot.InstallRefusal`): recording is off by default, so
+  confirming the official package also turns the module on, through the same write as the switch in Settings. The module
+  choice is read at startup: the package is installed at once and its program starts after the restart that Settings asks
+  for. When the module was already on, no restart is needed. An owner who switched recording off is told to turn it on in
+  Settings first. So is one whose build has the built-in program with recording off.
 - **The host is a narrow boundary**: `meetingbook.Ports` exposes only the domain-neutral `kbdoc` store, resident
   `meetingsession` port, audio range bridge, transcription stream bridge, and bounded room/policy ports.
 - **Shared with the core**: the knowledge base (through `recordingwire` interfaces), the transcription job's socket
@@ -748,7 +772,7 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   rest of the manager (day-recap pushes over the channels, the evening facts, `kb_get`, the fleet's attendee facts,
   meeting turns against tool calls, hub transcription end to end) stay in `internal/assistant` and skip without the
   module (`needsRecordingModule`).
-- **With the module absent** (`persona_without_recording`, `persona_core_only`, or switched off) the recording routes
+- **With the module absent** (switched off, or `persona_without_recording` / `persona_core_only` without the official package) the recording routes
   answer 404, the audio socket is unknown (so are the photo upload and delete routes; the list stays readable below), the hello names none of the nine meeting and recording capabilities (so
   the hub announces none of their feature flags), no room tool is offered and no final pass or attending feeder runs
   (`TestRecordingFollowsItsModule`). The recordings already stored stay in the knowledge base, **listed, readable
@@ -840,15 +864,25 @@ and explicitly claimed by the owner (X5-A).
 - **Unclaimed / disabled / core-only**: when no claimed `extensions/health/` provider is active (or in
   `persona_without_health` / `persona_core_only` builds), all legacy writable Health routes return 404, `module.health`
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
-  (`server/internal/assistant/health_module_test.go`). Existing data stays untouched in PostgreSQL and remains
+  (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
+  extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`). Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
+- **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the
+  four Health capabilities in one status, without a restart (`Commit` in
+  `server/internal/extmgr/healthclaim`). The module is hot-reloadable. A claim that fails or is given up
+  leaves the switch as it was.
 - **History stays host-owned** (#38977). The assistant mounts `/api/v1/assistant/health/history/{intake,strength,samples}`
   and each dataset's `/export` unconditionally (`server/internal/healthhost/history`). The pages use the existing
   change-sequence cursor and include undo tombstones; export streams the same records as NDJSON. Intake and strength
   require a full credential; only the two sample routes are in `health.archive.read`'s scope map.
   `server/internal/db/health_record_history.go` routes reads by persisted `health_authority` (`LEGACY`/`FROZEN` from
   legacy tables, `CLAIMED` directly from the claimed RecordStore space) without starting an extension runtime.
+- **An upgraded owner is told once** (`TellToClaim` in `server/internal/assistant/healthtell`): when the manager starts, nobody has
+  claimed Health or started to, the owner did not switch it off, and either its switch is on or a legacy table has a row.
+  The push opens the extension's page in the official market, where it can be installed and then set up. A new
+  installation has neither sign of use and hears nothing. Nothing is installed or claimed for the owner.
 
 ### Knowledge history import
 
@@ -868,9 +902,10 @@ extension and its host binding share the ID `knowledge-history` (#31852).
   after backup. The process receives no file paths, names, messages, credentials or KB permissions.
   A verified official package can replace the program in its slot. Work is cancelled when its process ends,
   including on replacement, disable and uninstall. Restoring a built-in after uninstall requires enabling it.
-- **Archive.** One driver from the same Go module runs inside the manager against
-  `server/internal/knowledgeuihost/historyadapt`. It shares one call lock across the four existing
-  `kb_history_*` tools, selection requests and import rounds. The adapter backs up the open archive.
+- **Archive.** The four owner tools and the selection page use independent controls supplied by
+  `server/internal/knowledgeuihost/historyadapt`. Only scheduled work needs the in-process driver.
+  Listings and imports share a call lock. A fresh selection is required for consent and provider
+  reads even when daily ingestion can continue from cache. The adapter backs up the open archive.
   The host checks selection, retention, revocation and widening through `server/internal/kb/historyconsent`
   and revalidates each write in `server/internal/kb/history_assets.go`. Day files, attachments, plans,
   STOP, cursors, anchor snapshots and journal, pacing and staged media stay in place. No extension

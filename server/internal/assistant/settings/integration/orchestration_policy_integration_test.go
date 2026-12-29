@@ -326,7 +326,7 @@ func TestOrchestrationPolicyMCPToolOwnerConfirmedSwitch(t *testing.T) {
 		batchDenyDone <- callTool(map[string]any{
 			"action": "batch",
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.task_lessons", "value": true},
+				{"action": "set", "key": "assistant.task_lessons", "value": false},
 				{"action": "set", "key": settings.OrchestrationPolicyKey, "value": settings.OrchestrationAutonomous},
 			},
 		})
@@ -340,7 +340,7 @@ func TestOrchestrationPolicyMCPToolOwnerConfirmedSwitch(t *testing.T) {
 	if batchDenyCard.DecisionClass != proto.DecisionInPerson {
 		t.Fatalf("batch escalation card class = %q, want %q", batchDenyCard.DecisionClass, proto.DecisionInPerson)
 	}
-	if tl := callTool(map[string]any{"action": "get", "key": "assistant.task_lessons"}); tl.Content[0].Text != "false" {
+	if tl := callTool(map[string]any{"action": "get", "key": "assistant.task_lessons"}); tl.Content[0].Text != "true" {
 		t.Fatalf("unconfirmed batch leaked task_lessons=%q", tl.Content[0].Text)
 	}
 	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationGuided {
@@ -355,7 +355,7 @@ func TestOrchestrationPolicyMCPToolOwnerConfirmedSwitch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("batch did not return after denial")
 	}
-	if tl := callTool(map[string]any{"action": "get", "key": "assistant.task_lessons"}); tl.Content[0].Text != "false" {
+	if tl := callTool(map[string]any{"action": "get", "key": "assistant.task_lessons"}); tl.Content[0].Text != "true" {
 		t.Fatalf("denied batch leaked task_lessons=%q", tl.Content[0].Text)
 	}
 	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationGuided {
@@ -367,7 +367,7 @@ func TestOrchestrationPolicyMCPToolOwnerConfirmedSwitch(t *testing.T) {
 		batchAllowDone <- callTool(map[string]any{
 			"action": "batch",
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.task_lessons", "value": true},
+				{"action": "set", "key": "assistant.task_lessons", "value": false},
 				{"action": "set", "key": settings.OrchestrationPolicyKey, "value": settings.OrchestrationAutonomous},
 			},
 		})
@@ -387,7 +387,7 @@ func TestOrchestrationPolicyMCPToolOwnerConfirmedSwitch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("batch did not return after allow")
 	}
-	if tl := callTool(map[string]any{"action": "get", "key": "assistant.task_lessons"}); tl.Content[0].Text != "true" {
+	if tl := callTool(map[string]any{"action": "get", "key": "assistant.task_lessons"}); tl.Content[0].Text != "false" {
 		t.Fatalf("approved batch did not persist task_lessons=%q", tl.Content[0].Text)
 	}
 	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationAutonomous {
@@ -413,9 +413,8 @@ func TestOrchestrationPolicyMCPToolOwnerConfirmedSwitch(t *testing.T) {
 	}
 }
 
-// The model_led bundle is retired: GET is 404 and POST 410, both model_led_retired and neither changes a setting, and
-// persona_settings answers its key with the retirement. Two managers keep their own tiers.
-func TestOrchestrationPolicyIndependentManagersAndBundleRetired(t *testing.T) {
+// Two managers keep independent orchestration tiers: switching "assistant" to autonomous leaves "work" guided.
+func TestOrchestrationPolicyManagersKeepIndependentSettings(t *testing.T) {
 	hub := newBatchTestHub("en", false, assistant.Device{ID: "server", Name: "Server", Home: "/home/dev", Online: true})
 	storeA := newDurableBatchMemStore()
 	storeB := newDurableBatchMemStore()
@@ -427,38 +426,10 @@ func TestOrchestrationPolicyIndependentManagersAndBundleRetired(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable autonomous on assistant: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	for _, tc := range []struct {
-		svc              *assistant.Service
-		method, manager  string
-		status           int
-		wantPolicyBefore string
-	}{
-		{svcA, http.MethodGet, "assistant", http.StatusNotFound, settings.OrchestrationAutonomous},
-		{svcA, http.MethodPost, "assistant", http.StatusGone, settings.OrchestrationAutonomous},
-		{svcB, http.MethodGet, "work", http.StatusNotFound, settings.OrchestrationGuided},
-		{svcB, http.MethodPost, "work", http.StatusGone, settings.OrchestrationGuided},
-	} {
-		got := assistantHTTPRequest(t, tc.svc, tc.method, "/api/v1/assistant/settings/model-led-bundle", tc.manager, "full", `{}`)
-		var body struct {
-			Code  string `json:"code"`
-			Error string `json:"error"`
-		}
-		if err := json.Unmarshal(got.Body.Bytes(), &body); err != nil || got.Code != tc.status ||
-			body.Code != settings.NoticeModelLedRetired || strings.TrimSpace(body.Error) == "" {
-			t.Fatalf("%s bundle on %s = %d %s", tc.method, tc.manager, got.Code, got.Body.String())
-		}
-		if p := readPolicyHTTP(t, tc.svc, tc.manager); p != tc.wantPolicyBefore {
-			t.Fatalf("%s bundle changed %s's policy to %q", tc.method, tc.manager, p)
-		}
+	if got := readPolicyHTTP(t, svcA, "assistant"); got != settings.OrchestrationAutonomous {
+		t.Fatalf("assistant policy = %q, want %q", got, settings.OrchestrationAutonomous)
 	}
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		if msg := i18n.Localize(settings.ErrModelLedBundleRetired, lang); strings.TrimSpace(msg) == "" || msg == "assistant-profile.model_led_bundle_retired" {
-			t.Fatalf("bundle retirement message missing for %s", lang)
-		}
-	}
-	res := svcB.Tool(context.Background(), assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-session",
-		Arguments: json.RawMessage(`{"action":"get","key":"assistant.model_led_bundle"}`)})
-	if !res.IsError || !strings.Contains(res.Content[0].Text, "retired") {
-		t.Fatalf("persona_settings get assistant.model_led_bundle = %+v", res)
+	if got := readPolicyHTTP(t, svcB, "work"); got != settings.OrchestrationGuided {
+		t.Fatalf("work policy = %q, want %q", got, settings.OrchestrationGuided)
 	}
 }

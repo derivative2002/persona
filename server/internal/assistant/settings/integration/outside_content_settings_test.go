@@ -80,9 +80,9 @@ func TestATurnWithOutsideContentChangesNoSettingOfTheOwners(t *testing.T) {
 		}{
 			{"assistant.outbound_privacy", `{"action":"set","key":"assistant.outbound_privacy","value":"off"}`, true},
 			{"assistant.outbound_identity", `{"action":"set","key":"assistant.outbound_identity","value":"user"}`, true},
-			{settings.ExternalDeployVerifiersKey, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.delivery.external_deploy_verifiers","value":true}]}`, true},
+			{settings.ExternalDeployVerifiersKey, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":false},{"action":"set","key":"assistant.delivery.external_deploy_verifiers","value":true}]}`, true},
 			{"assistant.standing_authorizations", `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[{"machine_id":"server","directory":"/home/me/project","actions":["push"],"conditions":["none"],"quote":"yes","source":"chat","granted_at":"2026-01-01T00:00:00Z","reversible":true}]}}`, true},
-			{"assistant.task_lessons", `{"action":"set","key":"assistant.task_lessons","value":true}`, false},
+			{"assistant.task_lessons", `{"action":"set","key":"assistant.task_lessons","value":false}`, false},
 		} {
 			ctx, svc, hub := autonomousTurn(t, outside)
 			kept := func() string {
@@ -130,7 +130,7 @@ func TestATurnWithOutsideContentTakesNoPermissionTierDown(t *testing.T) {
 		{"full access", assistant.Settings{PermissionTier: "bypassPermissions", DefaultPermissionMode: "bypassPermissions", OrchestrationPolicy: settings.OrchestrationAutonomous,
 			AutoApproveReversibleSettings: &yes, ParkWatchAutoApprove: &yes}, true},
 		{"no tier stored, the old mode is the lowest", assistant.Settings{DefaultPermissionMode: "default", OrchestrationPolicy: settings.OrchestrationAutonomous}, true},
-		{"no tier stored, the old mode is full access", assistant.Settings{DefaultPermissionMode: "bypassPermissions", OrchestrationPolicy: settings.OrchestrationAutonomous}, false},
+		{"no tier stored, the old mode is full access (downgrades tier once autonomous ends)", assistant.Settings{DefaultPermissionMode: "bypassPermissions", OrchestrationPolicy: settings.OrchestrationAutonomous}, true},
 	} {
 		ctx, svc, hub := turnWith(t, c.v, true)
 		kept := func() string {

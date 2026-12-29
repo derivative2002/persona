@@ -26,12 +26,13 @@ import { uiLabSource } from "../../lib/ui-lab-source";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
 import { graphNarrowLabsSource } from "../../lib/labs-graph-narrow";
+import { workflowPhaseBarsLabsSource } from "../../lib/labs-workflow-phase-bars";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
+import { mainTrayExcludeDirectionsLabsSource } from "../../lib/labs-main-tray-exclude-directions";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
 import { healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
-import { healthStrengthAtlasLabsSource } from "../../lib/labs-health-strength-atlas";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
 import { resolveFeaturePlacement, settledAdvancedFeatureIds } from "../../lib/settings/feature-targets";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
@@ -51,6 +52,7 @@ import { FeatureChannelChoice, useFeatureMarks } from "./FeatureChannel";
 import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
+import { WorkflowBarsPreview } from "./WorkflowBarsPreview";
 import { categoryLabel, V2_CATEGORIES, type V2CategoryId } from "../settings-v2/registry";
 import { Group, Pill } from "./SettingsParts";
 import { useTocItem } from "./SettingsToc";
@@ -62,6 +64,7 @@ export interface LabsModule {
 
 const terminalLocalOutput = terminalLocalOutputLabsSource();
 const graphNarrow = graphNarrowLabsSource();
+const workflowBars = workflowPhaseBarsLabsSource();
 const selectionAutofocus = selectionAutofocusLabsSource();
 const directionOutline = directionOutlineLabsSource();
 const meetingAutoJoin = meetingAutoJoinLabsSource();
@@ -152,6 +155,30 @@ function GraphNarrowLab({ labCard }: { labCard: boolean }) {
       fieldExtra={(field, _ctl, state) => {
         if (field.id !== "graph_narrow") return undefined;
         return <GraphNarrowPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
+      }}
+    />
+  );
+}
+
+/** The workflow-progress lab with its live Before / After miniature (docs/design/PRINCIPLES.md, "Visual and layout
+ *  switches"), following the pending choice before it is saved. */
+function WorkflowBarsLab({ labCard }: { labCard: boolean }) {
+  const [ctl, setCtl] = useState<ConfigurationController | null>(null);
+  useEffect(() => {
+    const controller = new ConfigurationController(workflowBars);
+    setCtl(controller);
+    controller.start();
+    return () => controller.dispose();
+  }, []);
+  if (!ctl) return <Group><div className="px-4 py-3"><Loading /></div></Group>;
+  return (
+    <ConfigurationFormView
+      ctl={ctl}
+      labCard={labCard}
+      tocTitle={labTocTitle}
+      fieldExtra={(field, _ctl, state) => {
+        if (field.id !== "workflow_phase_bars") return undefined;
+        return <WorkflowBarsPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
       }}
     />
   );
@@ -352,7 +379,15 @@ function LabCategory({ category, title, children }: { category: V2CategoryId; ti
   );
 }
 
-function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?: readonly LabId[]; labCard: boolean }) {
+function LabCards({
+  manager,
+  newIds = [],
+  labCard,
+}: {
+  manager: string;
+  newIds?: readonly LabId[];
+  labCard: boolean;
+}) {
   const healthManager = useKnownDefault();
   const decisions = useStore(({ assistant }) =>
     assistant && (!manager || sameManager(assistant.manager, manager)) ? assistant.features : undefined);
@@ -394,10 +429,10 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     })),
     visual_answers: manager && <VisualAnswersLab key={manager} manager={manager} labCard={labCard} />,
     main_context_menu: manager && anchored("main-context-menu-lab", form(mainContextMenuLabsSource(manager), { fieldBadge: badge("main_context_menu") })),
+    main_tray_exclude_directions: manager && anchored("main-tray-exclude-directions-lab", form(mainTrayExcludeDirectionsLabsSource(manager), { fieldBadge: badge("main_tray_exclude_directions") })),
     meeting_auto_join: anchored("meeting-auto-join-lab", form(meetingAutoJoin)),
     online_meetings: anchored("online-meetings-lab", form(onlineMeetings)),
     readable_work_rows: manager && anchored("readable-work-rows-lab", form(readableWorkRowsLabsSource(manager))),
-    health_strength_atlas: healthManager && form(healthStrengthAtlasLabsSource(healthManager)),
     health_main_chat: healthManager && anchored("health-main-chat-lab",
       form(healthMainChatLabsSource(healthManager))),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
@@ -412,6 +447,7 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
     session_insights: anchored("session-insights-lab", form(sessionInsightsLabsSource(manager), { fieldBadge: badge("session_insights") })),
     graph_narrow: anchored("graph-narrow-lab", <GraphNarrowLab labCard={labCard} />),
+    workflow_phase_bars: anchored("workflow-phase-bars-lab", <WorkflowBarsLab labCard={labCard} />),
     selection_menu: anchored("selection-menu-lab", form(selectionMenuLabsSource(manager), { fieldBadge: badge("selection_menu", "enabled") })),
     selection_autofocus: anchored("selection-autofocus-lab", form(selectionAutofocus)),
     direction_outline: anchored("direction-outline-lab", form(directionOutline)),
@@ -429,11 +465,11 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
   const categoryCards: Partial<Record<V2CategoryId, readonly (keyof typeof cards)[]>> = {
     appearance: ["rpg_role_icons", "visual_answers", "readable_work_rows", "graph_narrow"],
     "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "task_detail_tabs", "verify_drawer"],
-    assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
+    assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "main_tray_exclude_directions", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["project_workspace", "kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],
-    agents: ["agents_highlights", "terminal_local_output"],
-    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat", "health_strength_atlas"],
+    agents: ["agents_highlights", "terminal_local_output", "workflow_phase_bars"],
+    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat"],
   };
   return (
     <>
@@ -478,7 +514,15 @@ function LabsVisit({ manager }: { manager: string }) {
   return <LabCards manager={manager} newIds={entry?.unseen} labCard />;
 }
 
-export function LabsSettings({ modules, trackVisit = true, inDialog = false }: { modules?: readonly LabsModule[]; trackVisit?: boolean; inDialog?: boolean } = {}) {
+export function LabsSettings({
+  modules,
+  trackVisit = true,
+  inDialog = false,
+}: {
+  modules?: readonly LabsModule[];
+  trackVisit?: boolean;
+  inDialog?: boolean;
+}) {
   const chosen = useChosenManager();
   const knownDefault = useKnownDefault();
   const manager = chosen ?? knownDefault;

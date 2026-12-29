@@ -39,8 +39,8 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 	look := func(p string, msgs bool) {
 		var raw []byte
 		var err error
-		if base := filepath.Base(p); kind == KindRecording && base != "summary.md" && base != "minutes.md" && base != recapMarkdown && base != photosText {
-			raw = e.Store.recordingSearchText(recording, base) // the uploaded files, as committed (summary, minutes, recap and photos are the hub's)
+		if base := filepath.Base(p); kind == KindRecording && base != "summary.md" && base != "minutes.md" && base != recapMarkdown && base != photosText && base != artifactsText {
+			raw = e.Store.recordingSearchText(recording, base) // the uploaded files, as committed (summary, minutes, recap, photos and artifacts are the hub's)
 		} else if kind == KindProject && (filepath.Base(p) == "log.md" || isProjectLogShardPath(p)) {
 			var ok bool
 			raw, ok, err = readRegularFileStrict(p)
@@ -134,7 +134,7 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 			}
 		}
 	case KindRecording:
-		for _, f := range []string{"summary.md", "minutes.md", recapMarkdown, "transcript.md", photosText, "meta.json"} {
+		for _, f := range []string{"summary.md", "minutes.md", recapMarkdown, "transcript.md", photosText, artifactsText, "meta.json"} {
 			look(e.Store.path(kind, id, f), false)
 		}
 	case KindTopic:
@@ -184,6 +184,42 @@ type DayMessage = kbwire.DayMessage
 
 // Day returns a chat's messages of one day ("2006-01-02") and the days before and after it that have any.
 func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, err error) {
+	if _, perr := time.Parse("2006-01-02", day); perr != nil {
+		return nil, "", "", ErrNotFound
+	}
+	s := e.Store
+	s.lockArchive()
+	defer s.unlockArchive()
+	if err = s.pendingIngestLocked(chatID); err != nil {
+		return nil, "", "", err
+	}
+	if _, err = s.settleChatLocked(chatID); err != nil {
+		return nil, "", "", err
+	}
+	msgs, prev, next, err = e.readDayFiles(chatID, day)
+	if err != nil || len(msgs) == 0 {
+		return msgs, prev, next, err
+	}
+	var c Chat
+	ok, err := readJSON(s.entityPath(KindChat, chatID), &c)
+	if err != nil || !ok {
+		return msgs, prev, next, nil
+	}
+	zone := s.zoneLocked()
+	if raw, rerr := os.ReadFile(s.path(KindChat, chatID, "messages", zoneFile)); rerr == nil {
+		if z, zerr := loadZone(strings.TrimSpace(string(raw))); zerr == nil {
+			zone = z
+		}
+	}
+	rv, rerr := s.receiptView(c.Source, c.SourceID, chatID)
+	if rerr != nil || !rv.hasLines() {
+		return msgs, prev, next, nil
+	}
+	applyDayReceiptView(msgs, day, zone, rv)
+	return msgs, prev, next, nil
+}
+
+func (e *Engine) readDayFiles(chatID, day string) (msgs []DayMessage, prev, next string, err error) {
 	if _, perr := time.Parse("2006-01-02", day); perr != nil {
 		return nil, "", "", ErrNotFound
 	}

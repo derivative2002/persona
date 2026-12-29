@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -81,8 +82,8 @@ func TestAssistantStartAuthorizesRuntimeDiscovery(t *testing.T) {
 			if origin == OriginInbox {
 				f.inbox = newFakeInbox()
 				f.inbox.cfg.Agent.Enabled = true
-				it := &InboxItem{ID: "event", Title: "Message", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "runtime-discovery"}}
-				s.inbox.items = map[string]*InboxItem{it.ID: it}
+				it := &record.InboxItem{ID: "event", Title: "Message", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "runtime-discovery"}}
+				s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 				session.MachineID, session.SessionID, err = s.startInboxAgent(context.Background(),
 					InboxAgentConfig{Enabled: true, Machine: "other"}, it, "Handle this message")
 			} else {
@@ -190,7 +191,7 @@ func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *test
 			t.Fatal("legacy task reminder exposed private text")
 		}
 	}
-	if (larkHost{s: e.s}).ReminderTodo(t.Context(), task.ID) != nil {
+	if (larkHost{channelData: channelData{s: e.s}}).ReminderTodo(t.Context(), task.ID) != nil {
 		t.Fatal("private reminder exposed task text")
 	}
 	title, body := e.s.reminderLarkText(t.Context(), task, time.Now(), time.Now())
@@ -232,16 +233,16 @@ func TestTaskConversationRespectsContextNone(t *testing.T) {
 		t.Fatalf("context:none was bypassed: %+v", got)
 	}
 	e.s.trackReg.mu.Lock()
-	e.s.trackReg.list = append(e.s.trackReg.list, trackEntry{Slug: "private-only", Kind: trackKindOrchestration, Template: trackTemplateSpace, DirName: "tracks/private-only", Config: assistantwire.TrackKindConfig{Template: trackTemplateSpace, SpacePrivacy: true}})
+	e.s.trackReg.list = append(e.s.trackReg.list, trackEntry{Slug: "isolated-space", Kind: trackKindOrchestration, Template: trackTemplateSpace, DirName: "tracks/isolated-space", Config: assistantwire.TrackKindConfig{Template: trackTemplateSpace, SpacePrivacy: true}})
 	e.s.trackReg.at = time.Now()
 	e.s.trackReg.mu.Unlock()
 	setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
-	privSess, err := e.s.Start(t.Context(), StartParams{Task: true, Space: "private-only", Text: "PRIVATE_ONLY_TITLE", MachineID: "server"})
+	privSess, err := e.s.Start(t.Context(), StartParams{Task: true, Space: "isolated-space", Text: "PRIVATE_ONLY_TITLE", MachineID: "server"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	unknown := Todo{ID: taskapp.ConversationID(proto.Session{MachineID: "server", SessionID: "unknown-sess"}), Agents: []TodoAgent{{MachineID: "server", SessionID: "unknown-sess", Via: taskapp.ConversationVia}}}
-	if task, ok := e.s.todoNow(taskapp.ConversationID(privSess)); !ok || driftTrackPolicyBlocked(e.s.trackPolicy(t.Context(), "private-only")) || task.Supervision != nil || strings.Contains(feedKinds(e.s, "conv1"), feedTask) || (taskConversationHost{e.s}).Supervisor(t.Context(), proto.Session{MachineID: "server", SessionID: "unknown-sess"}) != "" || e.s.todoPolicy(t.Context(), unknown) != sceneuse.StrictPolicy() {
+	if task, ok := e.s.todoNow(taskapp.ConversationID(privSess)); !ok || driftTrackPolicyBlocked(e.s.trackPolicy(t.Context(), "isolated-space")) || task.Supervision != nil || strings.Contains(feedKinds(e.s, "conv1"), feedTask) || (taskConversationHost{e.s}).Supervisor(t.Context(), proto.Session{MachineID: "server", SessionID: "unknown-sess"}) != "" || e.s.todoPolicy(t.Context(), unknown) != sceneuse.StrictPolicy() {
 		t.Fatalf("space_privacy or unknown source leaked to main: %+v feed=%q", task, feedKinds(e.s, "conv1"))
 	}
 }
