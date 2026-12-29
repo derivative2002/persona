@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -152,8 +151,11 @@ func TestColdStartWarmPreventsRelayFromStarvingQueuedSwitchAfterRestart(t *testi
 	// Simulate manager restart: fresh Service with empty in-memory convswitchBook.
 	r.start()
 	startServiceLoops(t, r)
-	// Wait briefly for Run's startup Warm + initial history loop before sending the idle edge.
-	time.Sleep(150 * time.Millisecond)
+	// Wait for Run's startup Warm (or initial history loop Refresh) to observe the durable batch,
+	// without any fixed sleep, then send the idle edge.
+	r.settle(t, "cold-start Refresh/Warm observes durable queued batch", func() bool {
+		return pollSwitchSettled(t, r, batchID) == ""
+	})
 	r.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: r.status(proto.StatusIdle)})
 
 	r.settle(t, "queued switch settles after cold-start restart", func() bool {
