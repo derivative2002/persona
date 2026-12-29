@@ -566,3 +566,55 @@ func TestBatchOwnsOperationAndFollowHandoffsRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHasPendingBatchTracksOnlyExplicitNonFreshSwitches(t *testing.T) {
+	base := platformtest.NewBase(t)
+	c := New(fakeHost{base})
+	var state ConversationSwitchState
+
+	// Explicit queued model switch sets HasPendingBatch.
+	submit(t, c, &state, queuedBatch("b-explicit", "chat-1"))
+	if !c.HasPendingBatch("chat-1") {
+		t.Fatal("HasPendingBatch(chat-1) = false after explicit submit, want true")
+	}
+	if c.HasPendingBatch("chat-other") {
+		t.Fatal("HasPendingBatch(chat-other) = true, want false")
+	}
+
+	// Automatic fallback, first-turn restore, auto-fresh rotation, and fresh-segment switches must NOT set HasPendingBatch.
+	fbBatch := queuedBatch("b-fb", "chat-fb")
+	fbBatch.FirstTurn = true
+	fbBatch.Fallback = &ConversationSwitchFallback{}
+	submit(t, c, &state, fbBatch)
+	if c.HasPendingBatch("chat-fb") {
+		t.Fatal("limit fallback batch must not mark HasPendingBatch")
+	}
+
+	afBatch := queuedBatch("b-af", "chat-af")
+	afBatch.AutoFresh = &ConversationSwitchAutoFresh{}
+	submit(t, c, &state, afBatch)
+	if c.HasPendingBatch("chat-af") {
+		t.Fatal("auto-fresh batch must not mark HasPendingBatch")
+	}
+
+	freshBatch := queuedBatch("b-fresh", "chat-fresh")
+	freshBatch.Items[0].FreshSegment = true
+	submit(t, c, &state, freshBatch)
+	if c.HasPendingBatch("chat-fresh") {
+		t.Fatal("fresh-segment batch must not mark HasPendingBatch")
+	}
+
+	// Once settled, HasPendingBatch clears on remember.
+	settled := state.workingCopy()
+	for i := range settled.Batches {
+		for j := range settled.Batches[i].Items {
+			if settled.Batches[i].Items[j].ConversationID == "chat-1" {
+				settled.Batches[i].Items[j].Outcome = Switched
+			}
+		}
+	}
+	c.conversationSwitches.remember(c.conversationSwitches.revision(), settled, false)
+	if c.HasPendingBatch("chat-1") {
+		t.Fatal("HasPendingBatch(chat-1) stayed true after settlement")
+	}
+}

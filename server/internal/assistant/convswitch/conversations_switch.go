@@ -133,6 +133,7 @@ type conversationSwitchBook struct {
 	mu        sync.Mutex
 	writes    uint64
 	starting  map[string]bool
+	pending   map[string]bool
 	scheduled bool
 	idle      bool
 	// due: when a usage-limit fallback next needs a look though nothing is under way (its restore); zero: none.
@@ -168,22 +169,73 @@ func (b *conversationSwitchBook) revision() uint64 {
 	return b.writes
 }
 
+func explicitPendingConversations(state ConversationSwitchState) map[string]bool {
+	var out map[string]bool
+	for _, batch := range state.Batches {
+		if batch.Fallback != nil || batch.MachineFallback != nil || batch.AutoFresh != nil || batch.FirstTurn {
+			continue
+		}
+		for _, item := range batch.Items {
+			if item.FreshSegment || !item.pending() || item.ConversationID == "" {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[item.ConversationID] = true
+		}
+	}
+	return out
+}
+
 // remember caches only scheduling hints. A slow read cannot put newer work to
 // sleep. Overlapping commits may return out of order, so let the next wake read
 // the durable state if another write finished during this one.
 func (b *conversationSwitchBook) remember(start uint64, state ConversationSwitchState, wrote bool) {
 	idle := conversationSwitchStateIdle(state) && !limitFallbackPending(state)
 	due := limitFallbackDue(state)
+	pending := explicitPendingConversations(state)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.writes == start {
-		b.idle, b.due = idle, due
+		b.idle, b.due, b.pending = idle, due, pending
 	} else if wrote {
 		b.idle = false
+		if len(pending) > 0 {
+			if b.pending == nil {
+				b.pending = make(map[string]bool, len(pending))
+			}
+			for id := range pending {
+				b.pending[id] = true
+			}
+		}
 	}
 	if wrote {
 		b.writes++
 	}
+}
+
+// HasPendingBatch reports whether conversation id currently has an unsettled explicit
+// (non-fallback, non-rotation, non-fresh-segment) switch batch waiting to run.
+func (c *Component) HasPendingBatch(id string) bool {
+	if c == nil || id == "" {
+		return false
+	}
+	b := &c.conversationSwitches
+	b.mu.Lock()
+	ok := b.pending[id]
+	b.mu.Unlock()
+	return ok
+}
+
+// YieldsToPendingBatch reports whether conversation id has an unsettled explicit switch
+// batch and wakes the switch runner so it advances ahead of background relay drains.
+func (c *Component) YieldsToPendingBatch(id string) bool {
+	if !c.HasPendingBatch(id) {
+		return false
+	}
+	c.Wake()
+	return true
 }
 
 // Rotations is the idle fresh_segment rotation's book: its cooldowns and backoffs, its clock and its policy

@@ -530,8 +530,8 @@ func (r relayRow) Open() (time.Duration, bool) {
 	if r.shut {
 		return 0, false
 	}
-	if r.s.a2aInTurn.Busy(r.to) {
-		return time.Second, false
+	if wait, ok := supervisequeue.SwitchYieldWait(r.s.a2aInTurn.Busy(r.to), r.s.convswitch().YieldsToPendingBatch(r.to), r.book.st.Queue[r.to], r.book.sentByLocked(r.to), relayRetryGap); !ok {
+		return wait, false
 	}
 	return 0, true
 }

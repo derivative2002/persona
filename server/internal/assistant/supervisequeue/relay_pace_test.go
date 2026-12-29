@@ -795,3 +795,37 @@ func TestOnlyChangeHelpsUntriedLookAfterAndClear(t *testing.T) {
 		t.Fatalf("ResumeWithLookAfter failed: convs=%v changed=%v lookAfter=%v", convs, changed, queues["c3"][0].lookAfter)
 	}
 }
+
+func TestQueueYieldsToSwitchAndSwitchYieldWait(t *testing.T) {
+	now := time.Date(2026, 12, 29, 5, 34, 0, 0, time.UTC)
+	type item struct {
+		id         string
+		mayBeThere bool
+	}
+	sentBy := func(m item) supervisequeue.Sender {
+		return supervisequeue.SentBy(m.id, "supervise", "supervise", m.mayBeThere, now)
+	}
+	h := &hub{queues: map[string][]queuedMessage{}}
+
+	untried := []item{{id: "u1"}}
+	inDoubt := []item{{id: "d1", mayBeThere: true}}
+
+	if supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", untried, sentBy, now, false) {
+		t.Fatal("untried ready relay without pending switch must not yield")
+	}
+	if !supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", untried, sentBy, now, true) {
+		t.Fatal("untried relay must yield when explicit switch batch is queued")
+	}
+	if supervisequeue.QueueYieldsToSwitch(h.holds(), "chat", inDoubt, sentBy, now, true) {
+		t.Fatal("in-doubt relay must never yield to a queued switch")
+	}
+	if wait, ok := supervisequeue.SwitchYieldWait(false, true, untried, sentBy, 30*time.Second); ok || wait != 30*time.Second {
+		t.Fatalf("SwitchYieldWait(untried, switchQueued) = (%v, %v), want (30s, false)", wait, ok)
+	}
+	if wait, ok := supervisequeue.SwitchYieldWait(false, true, inDoubt, sentBy, 30*time.Second); !ok || wait != 0 {
+		t.Fatalf("SwitchYieldWait(inDoubt, switchQueued) = (%v, %v), want (0, true)", wait, ok)
+	}
+	if wait, ok := supervisequeue.SwitchYieldWait(true, false, untried, sentBy, 30*time.Second); ok || wait != time.Second {
+		t.Fatalf("SwitchYieldWait(inTurnBusy) = (%v, %v), want (1s, false)", wait, ok)
+	}
+}
