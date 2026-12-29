@@ -130,16 +130,27 @@ type ConversationSwitchReport struct {
 }
 
 type conversationSwitchBook struct {
-	mu        sync.Mutex
-	writes    uint64
-	starting  map[string]bool
-	pending   map[string]bool
-	scheduled bool
-	idle      bool
+	mu         sync.Mutex
+	writes     uint64
+	commitSeq  uint64
+	appliedSeq uint64
+	starting   map[string]bool
+	pending    map[string]bool
+	warmed     bool
+	scheduled  bool
+	idle       bool
 	// due: when a usage-limit fallback next needs a look though nothing is under way (its restore); zero: none.
 	due                 time.Time
 	autoFresh           segmentrotate.Book
 	machineFallbackRate machineFallbackRateLimiter
+}
+
+func (b *conversationSwitchBook) nextCommitSeq() uint64 {
+	b.mu.Lock()
+	b.commitSeq++
+	seq := b.commitSeq
+	b.mu.Unlock()
+	return seq
 }
 
 // Cover the gap from observing no receipt to starting the operation. A
@@ -188,31 +199,95 @@ func explicitPendingConversations(state ConversationSwitchState) map[string]bool
 	return out
 }
 
+func pendingDiffRemoved(prev, next map[string]bool) []string {
+	if len(prev) == 0 {
+		return nil
+	}
+	var removed []string
+	for id := range prev {
+		if !next[id] {
+			removed = append(removed, id)
+		}
+	}
+	return removed
+}
+
+// syncLoadedPending updates the in-memory pending set from a fresh Load snapshot before
+// Advance runs (e.g. cold start after restart), without overwriting any concurrent write.
+func (b *conversationSwitchBook) syncLoadedPending(start uint64, state ConversationSwitchState) []string {
+	pending := explicitPendingConversations(state)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.writes != start {
+		return nil
+	}
+	removed := pendingDiffRemoved(b.pending, pending)
+	b.pending = pending
+	b.warmed = true
+	return removed
+}
+
 // remember caches only scheduling hints. A slow read cannot put newer work to
-// sleep. Overlapping commits may return out of order, so let the next wake read
-// the durable state if another write finished during this one.
-func (b *conversationSwitchBook) remember(start uint64, state ConversationSwitchState, wrote bool) {
+// sleep. Overlapping commits use their monotonic commitSeq (assigned inside
+// store.UpdateSetting) so a delayed older commit never resurrects a settled ID.
+func (b *conversationSwitchBook) remember(start, commitSeq uint64, state ConversationSwitchState, wrote bool) (cleared []string, resync bool) {
 	idle := conversationSwitchStateIdle(state) && !limitFallbackPending(state)
 	due := limitFallbackDue(state)
 	pending := explicitPendingConversations(state)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.writes == start {
-		b.idle, b.due, b.pending = idle, due, pending
-	} else if wrote {
-		b.idle = false
-		if len(pending) > 0 {
-			if b.pending == nil {
-				b.pending = make(map[string]bool, len(pending))
-			}
-			for id := range pending {
-				b.pending[id] = true
-			}
-		}
-	}
 	if wrote {
+		if commitSeq == 0 || commitSeq > b.appliedSeq {
+			cleared = pendingDiffRemoved(b.pending, pending)
+			b.pending = pending
+			if commitSeq > b.appliedSeq {
+				b.appliedSeq = commitSeq
+			}
+			b.warmed = true
+		} else {
+			resync = true
+		}
+		if b.writes == start {
+			b.idle, b.due = idle, due
+		} else {
+			b.idle = false
+		}
 		b.writes++
+		return cleared, resync
 	}
+	if b.writes == start {
+		cleared = pendingDiffRemoved(b.pending, pending)
+		b.idle, b.due, b.pending, b.warmed = idle, due, pending, true
+	}
+	return cleared, false
+}
+
+func (c *Component) notifyPendingCleared(ctx context.Context, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	h, ok := c.host.(pendingClearedHost)
+	if !ok {
+		return
+	}
+	for _, id := range ids {
+		h.PendingBatchCleared(ctx, id)
+	}
+}
+
+// Warm loads durable switch batches once at startup so HasPendingBatch reflects
+// pre-existing queued explicit switches before the first supervision or relay drain.
+func (c *Component) Warm(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	book := &c.conversationSwitches
+	start := book.revision()
+	state, _, err := c.Load(ctx)
+	if err != nil {
+		return
+	}
+	book.syncLoadedPending(start, state)
 }
 
 // HasPendingBatch reports whether conversation id currently has an unsettled explicit

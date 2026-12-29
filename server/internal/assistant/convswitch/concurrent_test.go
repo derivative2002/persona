@@ -604,7 +604,7 @@ func TestHasPendingBatchTracksOnlyExplicitNonFreshSwitches(t *testing.T) {
 		t.Fatal("fresh-segment batch must not mark HasPendingBatch")
 	}
 
-	// Once settled, HasPendingBatch clears on remember.
+	// Once settled, HasPendingBatch clears on remember and notifies cleared IDs.
 	settled := state.workingCopy()
 	for i := range settled.Batches {
 		for j := range settled.Batches[i].Items {
@@ -613,8 +613,41 @@ func TestHasPendingBatchTracksOnlyExplicitNonFreshSwitches(t *testing.T) {
 			}
 		}
 	}
-	c.conversationSwitches.remember(c.conversationSwitches.revision(), settled, false)
-	if c.HasPendingBatch("chat-1") {
-		t.Fatal("HasPendingBatch(chat-1) stayed true after settlement")
+	cleared, resync := c.conversationSwitches.remember(c.conversationSwitches.revision(), 0, settled, false)
+	if resync || len(cleared) != 1 || cleared[0] != "chat-1" || c.HasPendingBatch("chat-1") {
+		t.Fatalf("remember after settle: cleared=%v resync=%v pending=%v", cleared, resync, c.HasPendingBatch("chat-1"))
+	}
+
+	// Out-of-order stale commit (lower commitSeq) must NEVER resurrect a settled ID and requests resync.
+	staleSeq := c.conversationSwitches.nextCommitSeq()
+	newerSeq := c.conversationSwitches.nextCommitSeq()
+	c.conversationSwitches.remember(c.conversationSwitches.revision(), newerSeq, settled, true)
+	_, resyncStale := c.conversationSwitches.remember(c.conversationSwitches.revision(), staleSeq, state, true)
+	if !resyncStale || c.HasPendingBatch("chat-1") {
+		t.Fatalf("stale commit resurrected chat-1: resync=%v pending=%v", resyncStale, c.HasPendingBatch("chat-1"))
+	}
+
+	// Cold-start Warm loads durable queued explicit batches into b.pending before any Refresh/Advance.
+	var coldState ConversationSwitchState
+	coldBatch := queuedBatch("b-warm", "chat-warm")
+	coldBase := platformtest.NewBase(t)
+	coldWriter := New(fakeHost{coldBase})
+	submit(t, coldWriter, &coldState, coldBatch)
+	restarted := New(fakeHost{coldBase})
+	if restarted.HasPendingBatch("chat-warm") {
+		t.Fatal("fresh component before Warm unexpectedly had chat-warm pending")
+	}
+	restarted.Warm(t.Context())
+	if !restarted.HasPendingBatch("chat-warm") {
+		t.Fatal("Warm did not populate HasPendingBatch(chat-warm) from durable store")
+	}
+
+	// Cold-start Refresh syncs pending BEFORE Advance runs.
+	restarted2 := New(fakeHost{coldBase})
+	if _, err := restarted2.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if !restarted2.HasPendingBatch("chat-warm") {
+		t.Fatal("Refresh did not sync HasPendingBatch(chat-warm) from durable store")
 	}
 }
