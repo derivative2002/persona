@@ -1554,11 +1554,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["cwd"], params["workspace_id"] = wt.Path, wt.WorkspaceID
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
 		}
-		if s.settings(sctx).NotesEnabled() && self != "" {
-			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
-				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, targetTodo.ID, a.AgentNotes, params["prompt"].(string))
-			}
-		}
+		params["prompt"] = s.withAgentNotes(sctx, am, "", a.Cwd, targetTodo.ID, true, a.AgentNotes, nil, func() (bool, error) { _, g, err := s.guestOf(sctx, machine, self); return g, err }, self != "", params["prompt"].(string))
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {
 			handed := s.handAttachments(sctx, machine, am.ID, atts, mentioned)

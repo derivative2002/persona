@@ -425,7 +425,7 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 }
 func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
 	params := rolepipeline.WorkerParams(resolved, pick != nil && pick.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
-	params["prompt"], params["tab_name"] = s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), localTabName(title)
+	params["prompt"], params["tab_name"] = s.withTodoAgentNotes(ctx, Device{}, string(resolved.Machine), resolved.Workdir, t.ID, confirmed, true, s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick)), localTabName(title)
 	agentnaming.SetExplicitStartTitle(params, title)
 	if bc := proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc

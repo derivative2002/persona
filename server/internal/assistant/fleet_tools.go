@@ -315,7 +315,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if s.ext != nil {
 		tools = slices.DeleteFunc(tools, func(t proto.Tool) bool { return !s.ext.ConnectorTool(t.Name) })
 	}
-	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
+	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return knowledge.IsPrivateTool(t.Name) }), nil
 }
 
 // guestRefuses refuses a guest conversation's call of a tool it was not given (and any call of one the hub cannot
@@ -331,7 +331,7 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 		return proto.TextResult("tool unavailable for the moment: "+name, true), true
 	case !guest && guestHint:
 		return proto.TextResult("unknown tool "+name, true), true
-	case guest && (isPrivateKnowledgeTool(name) || !slices.Contains(allowed, name)):
+	case guest && (knowledge.IsPrivateTool(name) || !slices.Contains(allowed, name)):
 		return proto.TextResult("unknown tool "+name, true), true
 	}
 	if guest {

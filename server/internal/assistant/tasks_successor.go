@@ -110,7 +110,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		prompt = s.withTodoDecisions(sctx, t.ID, prompt)
 	}
 	prompt = prompts.WithReadonlyTaskConstraint(prompt, answerLanguage(s.hello(ctx).Locale), resolved.PromptOnlyReadonly()) // nothing else keeps the new Agent from writing
-	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)
+	prompt = s.withTodoAgentNotes(sctx, m, "", last.Cwd, t.ID, confirmed, true, s.withRoleInstruction(sctx, agent, prompt, pick))
 	params := map[string]any{"cwd": last.Cwd, "tab_name": t.Title, "prompt": prompt}
 	taskapp.ApplyReplyImagesToParams(ctx, params, text, decisionTextMax)
 	agentnaming.SetExplicitStartTitle(params, t.Title)

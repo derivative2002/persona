@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -50,7 +51,7 @@ func (s *Service) fetchGroupKBScope(ctx context.Context, chatID string, out *ass
 }
 func (s *Service) groupGuestListed(ctx context.Context, key string, allowed []string) []proto.Tool {
 	return kbtools.FilterGroupListed(s.larkModule().HandoffTools(), exttools.GuestConnectors(ctx, s.ext),
-		func() []proto.Tool { return s.mcpTools(ctx, true) }, allowed, kbtools.ResolveGroupKBScope(ctx, key, s.fetchGroupKBScope), isPrivateKnowledgeTool)
+		func() []proto.Tool { return s.mcpTools(ctx, true) }, allowed, kbtools.ResolveGroupKBScope(ctx, key, s.fetchGroupKBScope), knowledge.IsPrivateTool)
 }
 func (s *Service) unmatchedGuestRefusal(ctx context.Context, machine, session, name string, guestHint bool) (proto.ToolResult, bool) {
 	_, guest, err := s.guestOf(ctx, machine, session)

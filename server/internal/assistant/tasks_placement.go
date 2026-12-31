@@ -769,11 +769,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt += "\n\n" + framework // old nodes must receive every required rule
 		}
 	}
-	if s.settings(ctx).NotesEnabled() && !facts.Guest {
-		if todo, ok := s.todoNow(t.TodoID); ok && todo.Origin != "" && todo.DoneAt == nil {
-			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.TodoID, t.AgentNotes, prompt)
-		}
-	}
+	prompt = s.withTodoAgentNotes(ctx, m, "", t.Cwd, t.TodoID, t, !facts.Guest, prompt)
 	basePrompt := prompt
 	var handed handedAttachments
 	if len(t.Attachments)+len(t.Mentioned) > 0 {

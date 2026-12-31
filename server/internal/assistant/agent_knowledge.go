@@ -8,17 +8,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-var agentKnowledgeToolNames = []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead}
+var agentKnowledgeToolNames = knowledge.AgentToolNames()
 
 // NotesEnabled reports whether dispatched Agents get the owner's working rules; unset is off.
 func (v Settings) NotesEnabled() bool { return settings.BoolOn(v.AgentNotesDispatch) }
-
-func isPrivateKnowledgeTool(name string) bool {
-	return knowledge.IsFolderTool(name) || slices.Contains(agentKnowledgeToolNames, name)
-}
 
 // Discovery and direct calls both require an open task link.
 func (s *Service) agentKnowledgeAllowed(ctx context.Context, machine, session string) bool {
@@ -27,14 +22,24 @@ func (s *Service) agentKnowledgeAllowed(ctx context.Context, machine, session st
 }
 
 func (s *Service) agentKnowledgeDestination(ctx context.Context, machine string) bool {
-	// Current hubs have one fleet. Older peers can still name legacy work destinations.
-	return machine != "" && s.knowledge.On(ctx) && !s.machinePending(ctx, machine) &&
-		!slices.ContainsFunc(s.hello(ctx).Assistant.WorkMachines, func(work string) bool { return s.sameMachine(machine, work) })
+	return s.knowledge.AllowsDestination(ctx, machine, s.machinePending(ctx, machine), s.hello(ctx).Assistant.WorkMachines, s.sameMachine)
 }
 
-func (s *Service) withAgentNotes(ctx context.Context, m Device, cwd, todoID string, named []string, prompt string) string {
-	if todo, _ := s.todoNow(todoID); s.agentKnowledgeDestination(ctx, m.ID) && s.visitorTodo(ctx, todoID) == "" { // its project's note counts as named; a visitor's Agent gets none
-		return s.knowledge.AppendAgentNotes(ctx, m, cwd, todo.Project, named, settings.AgentNotesDispatchBudget(s.settings(ctx).AgentNotesDispatchBytes), repoLookup, prompt)
+func (s *Service) withAgentNotes(ctx context.Context, m Device, machineID, cwd, todoID string, hasNamed bool, named []string, resolveNamed func() []string, guestCheck func() (bool, error), allowed bool, prompt string) string {
+	todo, _ := s.todoNow(todoID)
+	return s.knowledge.AppendDispatchedAgentNotes(ctx, allowed && s.settings(ctx).NotesEnabled(), m, func() (Device, bool) { return s.device(ctx, machineID) }, func(id string) bool { return s.agentKnowledgeDestination(ctx, id) }, func() string { return s.visitorTodo(ctx, todoID) }, guestCheck, cwd, todo.Project, hasNamed, named, resolveNamed, settings.AgentNotesDispatchBudget(s.settings(ctx).AgentNotesDispatchBytes), repoLookup, prompt)
+}
+
+func (s *Service) withTodoAgentNotes(ctx context.Context, m Device, machineID, cwd, todoID string, plan *PlanTask, allowed bool, prompt string) string {
+	if todo, ok := s.todoNow(todoID); allowed && ok && todo.Origin != "" && todo.DoneAt == nil {
+		return s.withAgentNotes(ctx, m, machineID, cwd, todoID, false, nil, func() []string {
+			if plan != nil {
+				return plan.AgentNotes
+			} else if p, i, err := s.findPlanAssignment(ctx, todo, nil); err == nil && p != nil && i >= 0 {
+				return p.Tasks[i].AgentNotes
+			}
+			return nil
+		}, func() (bool, error) { _, g, err := s.meetingSession().GuestTools(ctx, todo.Origin); return g, err }, true, prompt)
 	}
 	return prompt
 }
