@@ -1862,6 +1862,35 @@ describe("sending in order, and with no row yet", () => {
     }
   });
 
+  it.each([
+    ["embedded under a panel's tabs", { embedded: true, embeddedPanel: "task" as const }],
+    ["in a panel with its own header", { panel: { kind: "task" as const, onClose: () => {}, title: "Task" } }],
+  ])("keeps a missing conversation's notice inside its side panel: no link wording, no button that leaves the page (%s)", async (_, panelProps) => {
+    captured.session = undefined;
+    captured.features = [SESSIONS_LOOKUP_FEATURE];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}))));
+    try {
+      history.replaceState(null, "", "/persona/host-0000");
+      act(() => root.render(<ChatView mid="hub" sid="nope-0000" {...panelProps} />));
+      await flush();
+      // The exact-session read and the lazy notice are asynchronous (see the test above): wait for the visible notice.
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+        expect(host.querySelector("[data-chat-not-found]")).not.toBeNull();
+      }, { timeout: 5000, interval: 20 });
+      const notice = host.querySelector("[data-chat-not-found]")!;
+      // The panel was opened from a task or an Agent on this page, not from a link, and its way back is its own close.
+      expect(notice.textContent).toContain(t("chat-notfoundnotice.body_panel"));
+      expect(notice.textContent).not.toContain(t("chat-notfoundnotice.body"));
+      expect([...notice.querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("sidebar.retry")]);
+      expect(host.textContent).not.toContain("nope-0000");
+      expect(location.pathname).toBe("/persona/host-0000");
+    } finally {
+      captured.features = [];
+      history.replaceState(null, "", "/");
+    }
+  });
+
   it.each([false, true])("reads the assistant's conversation list again before a not-found Retry looks the chat up once more (assistant=%s)", async (assistant) => {
     captured.session = undefined;
     captured.features = [SESSIONS_LOOKUP_FEATURE];
