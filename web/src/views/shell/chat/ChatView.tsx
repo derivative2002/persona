@@ -4130,9 +4130,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
   const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
-  // Reuse the pill's catalog without starting a read or following a pending switch.
+  // Reuse the pill's catalog without starting a read or following a pending switch. An embedded or direction-leader
+  // assistant chat shows the assistant pill without the `assistant` prop, so follow the same classification.
   const replyCatalog = useSyncExternalStore(subscribeModelLists, () => session && askedModel
-    ? modelList(assistant ? displayMachineId : mid, sessionLauncher(session), assistant ? "assistant" : undefined, sessionModelHost(session)).list
+    ? modelList(isAssistantChat ? displayMachineId : mid, sessionLauncher(session), isAssistantChat ? "assistant" : undefined, sessionModelHost(session)).list
     : undefined, () => undefined);
   const askedAliases = useMemo(() => replyAliases(replyCatalog?.models, askedModel), [askedModel, replyCatalog]);
   const replyModelAgent = liveModelState ? session?.agent : undefined;
