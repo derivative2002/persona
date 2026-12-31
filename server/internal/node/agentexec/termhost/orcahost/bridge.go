@@ -315,7 +315,8 @@ func (b *Bridge) refresh(ctx context.Context) {
 	if running {
 		b.recheckBots(ctx, chats)
 	}
-	names := chatNames(chats, tabTitles, tabCustomTitles, b.bots.botMeta())
+	meta := b.bots.botMeta()
+	names := chatNames(chats, tabTitles, tabCustomTitles, meta)
 	var st *orcart.Status
 	var agents []string // the agents Orca found installed and runs as chats (bridge_start.go)
 	if running {
@@ -340,6 +341,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	orcaOf := map[string]string{}
 	waiting := map[string]waitingChat{}    // by Orca session id, sessions with a prompt pending
 	open := map[string]bool{}              // Orca session ids of the chats open in Orca
+	nobodys := map[string]bool{}           // by Persona session, whether an open chat was seen to be no bot's
 	opts := map[string][]*orcart.Options{} // the open chats' options, by provider: their launchers' models
 	for _, c := range chats {
 		open[c.orca] = true
@@ -350,8 +352,13 @@ func (b *Bridge) refresh(ctx context.Context) {
 		}
 		entry, name := bookEntry(c.orca, c.agent, h.provider, c.tree, c.rev), names[c.orca]
 		entry.Title, entry.Named, entry.BotID, entry.Bot, entry.Home, entry.Untitled = name.title, name.named, name.botID, name.bot, name.home, name.untitled
+		entry.Nobodys = name.nobodys
+		if meta != nil {
+			_, entry.OwnershipChecked = meta.nobodys[c.orca]
+		}
 		entry = b.local.NoteChat(entry, now)
 		persona := entry.Persona
+		nobodys[persona] = entry.Nobodys
 		if orcaOf[persona] != "" {
 			continue // two chats on one conversation (Orca opened it again): the first listed
 		}
@@ -435,6 +442,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.prompts(ctx, waiting, takes)
 	b.tellBots(chats, orcaOf)
+	b.tellNobodys(nobodys)
 	b.botsTick(ctx, chats, orcaOf, closed)
 }
 

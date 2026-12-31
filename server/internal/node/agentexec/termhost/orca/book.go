@@ -180,6 +180,13 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 			e.Updated = now.UnixMilli()
 		}
 	}
+	// Whose chat it was stands: that Orca names no bot for it now does not make it nobody's.
+	wasNobody := old != nil && old.Nobodys
+	e.Nobodys = (e.Nobodys || wasNobody && !e.OwnershipChecked) && e.BotID == "" && e.Bot == ""
+	e.OwnershipChecked = false
+	if e.Nobodys != wasNobody || e.BotID != "" && (old == nil || old.BotID != e.BotID) {
+		b.savedAt = time.Time{} // written with the next Flush: the manager is told then to ask (chatsOfBots)
+	}
 	e.Seen = now.UnixMilli()
 	if e.Home { // a bot has one Home Chat: the one it had before a reset is a chat like any other from now on
 		for _, o := range b.byOrca {

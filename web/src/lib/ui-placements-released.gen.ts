@@ -1514,7 +1514,6 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       count_rule: "none",
       entries: [
         { id: "module/task-workspace/direction-okr", visibility: "pinned" },
-        { id: "module/task-workspace/direction-okr-collection", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1523,7 +1522,6 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       count_rule: "none",
       entries: [
         { id: "module/task-workspace/direction-okr", visibility: "pinned" },
-        { id: "module/task-workspace/direction-okr-collection", visibility: "hidden" },
       ],
     },
   },
@@ -1678,6 +1676,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/devices.share-setup", visibility: "pinned" },
         { id: "core/devices.connection-details", visibility: "pinned" },
         { id: "core/devices.paired-devices", visibility: "pinned" },
+        { id: "core/devices.work-dir", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1692,6 +1691,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/devices.share-setup", visibility: "pinned" },
         { id: "core/devices.connection-details", visibility: "pinned" },
         { id: "core/devices.paired-devices", visibility: "pinned" },
+        { id: "core/devices.work-dir", visibility: "hidden" },
       ],
     },
   },

@@ -1,4 +1,5 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
+import { lazy, lazyPart } from "../../LazyPart";
 import { countUse, withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
 import { tagGroupCapsuleStyle } from "../../../lib/extension-ui-colors";
 import { useHeaderConversationGroups } from "../../chat/use-header-conversation-groups";
@@ -12,7 +13,7 @@ import { supervisorHeld, userCards } from "../../../lib/supervisor-held";
 import { taskInConversation } from "../../../lib/task-cards";
 import { byTime, isMeaningfulTime } from "../../../lib/times";
 import { decisionLaterKey } from "../../../lib/assistant-entries";
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
+import { lazy as reactLazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, credentialOwner, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
@@ -29,7 +30,7 @@ import { invalidateOverviewPanel } from "../../../lib/use-shortcuts";
 import { escapeHint, runShortcut, useEscapeMode } from "../../../lib/shortcuts";
 import { useEscapeInterrupt } from "../../../lib/escape-interrupt";
 import { openLink } from "../../../lib/links";
-import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
+import { closePanel, directoryPanelKey, getPanel, openPanel, panelOwner, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
 import { usePhoneNavMode } from "../../../lib/phone-nav";
 import { backgroundPanelOf, hasBackgroundWork, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, toggleBackgroundPanel, WORKFLOWS_COMMAND } from "../../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
@@ -92,7 +93,6 @@ import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { useBotChatShut } from "../../../lib/bot-shut";
-import { lazyPage } from "../../../lib/lazy-page";
 import type { EphemeralChat } from "../../../lib/ephemeral-chat";
 import { acceptOutgoing, canRecoverEdgeAuthToDraft, checkOutbox, claimedLines, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepInChat, keepOutgoing, mergePlacedFailures, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWentIn, outboxWhileLoading, placeFailed, placeUndelivered, pruneOutboxBefore, registerOutboxRecheck, relayNotice, releaseQueuedOutbox, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, standsInChat, takeFromChat, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
@@ -140,7 +140,7 @@ const ArchivedNotice = lazy(() => import("../../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("../../chat/TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("../../chat/ClosedTaskNotice"));
 // Put in terminal on a reply's shell code blocks (ui/code-terminal.ts): its own chunk, loaded once one is drawn
-const PutInTerminal = lazy(() => import("../../chat/PutInTerminal").then((m) => ({ default: m.PutInTerminal })));
+const PutInTerminal = lazy(() => import("../../chat/PutInTerminal").then((m) => m.PutInTerminal));
 // The first page refused while the chat's computer is updated (#35788): off the first screen, words and all. The
 // load-error notice and hint show it in their place, so they keep their conditions and Retry.
 const ItemsUpdatingNotice = lazy(() => import("../../chat/ItemsUpdatingNotice"));
@@ -154,7 +154,6 @@ import { workHeadCover } from "../../chat/work-head";
 import type { GlideOptions } from "../../chat/glide";
 import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
-import { CollapsedComposerModel } from "../../chat/CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, canUseGoalCommand } from "../../../lib/composer-commands";
 import { goalCommand } from "../../../lib/goal-command";
 import { compactResendKind } from "../../../lib/api-errors";
@@ -168,7 +167,7 @@ import { showsFailureNote } from "../../chat/failure-note-state";
 import { LazyCloseoutCard } from "../../chat/closeout-chunks";
 import { shownCloseout } from "../../../lib/closeout";
 import { AWAIT_MS, awaitingTurn, cardLine, dockMaxHeight, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "../../chat/dock";
-const ChatEmptyState = lazyPage(() => import("../../chat/ChatEmptyState").then((m) => m.ChatEmptyState));
+const ChatEmptyState = lazyPart(() => import("../../chat/ChatEmptyState").then((m) => m.ChatEmptyState));
 import { messageStream, preloadInteractiveCards } from "./MessageStream";
 import { FoldRow } from "../../chat/FoldRow";
 import { ChatHeaderActions, ChatHeaderContribution, type HeaderContribution } from "./ChatHeaderActions";
@@ -219,7 +218,7 @@ import { ComposerBottomActionSlot, ComposerLayout, ComposerStatus } from "./comp
 import { resolveComposerLayout } from "../../chat/composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "../../chat/header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "../../chat/ModelPill";
-import { mainDefault, subscribeModelLists, switchRefused } from "../../../lib/session-models";
+import { mainDefault, modelList, replyAliases, sessionModelHost, subscribeModelLists, switchRefused } from "../../../lib/session-models";
 import { NARROW, PHONE, SHORT, useFinePointer, useMedia } from "../../../lib/viewport";
 import { Answer, UserBubble } from "../../chat/SegmentView";
 import { SessionAwaitingProvider } from "../../chat/WorkGroup";
@@ -246,7 +245,7 @@ import { containsInput } from "../../../lib/user-input-entry";
 import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
 import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine, RefusalUpdatesPausedLine } from "../../chat/Lines";
-import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../after-paint";
+import { CollapsedComposerModel, ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../after-paint";
 import { DeliveryStatusRow } from "../../chat/DeliveryStatusRow";
 import { useTranscript } from "../../chat/useTranscript";
 import type { FindCarried } from "../../chat/carry-over";
@@ -260,7 +259,7 @@ import type { AutoFreshSection } from "../../chat/AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "../../chat/mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, useTitleEditor } from "../../chat/SessionDialogs";
 import { PermissionPicker, usePlanMode } from "../../chat/PermissionPicker";
-import { stoppedClaudeModes } from "../../../lib/model-switch";
+import { sessionLauncher, stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial as launchAgentSpatial } from "../../AgentMenus";
 import { ChatSidebarButton } from "../../ShellSwitch";
@@ -291,7 +290,7 @@ import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
 import { useRowSwap, type RowSwap } from "../../chat/virtual/row-swap";
 import { rowLoading } from "../../../ui/row-loading";
 import { anchorContentTop, chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
-import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
+import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward-state";
 import { pickParts } from "../../chat/picking-parts";
 import type { MessagePick } from "../../../lib/message-pick";
 import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSearchHit } from "../../../lib/chat-search";
@@ -342,11 +341,11 @@ import type { ReviewDraftInput } from "../../../sharing/ReviewShareDialog";
 import { AssistantUpdateSlot } from "../../chat/AssistantUpdateSlot";
 import { SwarmBoardSlot, SwarmHeaderOwnerContext } from "../../chat/SwarmBoardSlot";
 import { ConversationFrame } from "./ConversationFrame";
-const BackgroundFoldGroup = lazy(() => import("../../chat/BackgroundFoldGroup").then((m) => ({ default: m.BackgroundFoldGroup })));
+const BackgroundFoldGroup = lazy(() => import("../../chat/BackgroundFoldGroup").then((m) => m.BackgroundFoldGroup));
 import { PinnedAnchorSlot } from "../../chat/PinnedAnchorSlot";
 import type { ReturnPosition } from "../../chat/PinnedAnchorBar";
 import { registerPinJumper, savedInputTarget, useMessagePins, type MessagePin, type PinJumpTarget } from "../../../lib/message-pin-store";
-const PinnedSidePanelAction = lazy(() => import("../../chat/PinnedAnchorBar").then((m) => ({ default: m.PinnedSidePanelAction })));
+const PinnedSidePanelAction = lazy(() => import("../../chat/PinnedAnchorBar").then((m) => m.PinnedSidePanelAction));
 import { askChoice } from "../../../lib/node-ask";
 import type { RewindEditIntent, RewindEditSnapshot } from "../../chat/RewindEditController";
 
@@ -364,61 +363,61 @@ const BotChatsDialog = lazyDialog(() => import("../../../pages/bots/BotDialog").
 const DirectionHandoffDialog = lazyDialog(() => import("../../assistant/DirectionHandoffDialog").then((m) => m.DirectionHandoffDialog));
 const SharingDialog = lazyOverlay(() => import("../../../sharing/SharingDialog").then((m) => m.default));
 const ReviewShareDialog = lazyOverlay(() => import("../../../sharing/ReviewShareDialog").then((m) => m.default));
-const TerminalPanel = lazy(() => loadTerminal().then((m) => ({ default: m.TerminalPanel })));
-const GoalBar = lazy(() => import("../../chat/GoalBar").then((m) => ({ default: m.GoalBar })));
-const SessionOverview = lazy(() => import("../../chat/SessionOverview").then((m) => ({ default: m.SessionOverview })));
+const TerminalPanel = reactLazy(() => loadTerminal().then((m) => ({ default: m.TerminalPanel })));
+const GoalBar = lazy(() => import("../../chat/GoalBar").then((m) => m.GoalBar));
+const SessionOverview = reactLazy(() => import("../../chat/SessionOverview").then((m) => ({ default: m.SessionOverview })));
 // Full pages opened from a conversation's hand-off card or belonging to an Inbox item load their way-back strip on demand.
-const AgentStatusLine = lazy(() => import("./AgentStatusLine").then((m) => ({ default: m.AgentStatusLine })));
-const HandoffBack = lazy(() => import("../../chat/HandoffBack").then((m) => ({ default: m.HandoffBack })));
+const AgentStatusLine = lazy(() => import("./AgentStatusLine").then((m) => m.AgentStatusLine));
+const HandoffBack = lazy(() => import("../../chat/HandoffBack").then((m) => m.HandoffBack));
 const botHeader = onDemand(() => import("../../chat/BotHeader"));
-const InboxBack = lazy(() => import("../../chat/InboxBack").then((m) => ({ default: m.InboxBack })));
+const InboxBack = lazy(() => import("../../chat/InboxBack").then((m) => m.InboxBack));
 // the plan's pill and its flyout load once a plan wants it shown, off the first screen
-const PlanPill = lazy(() => import("../../chat/PlanCard").then((m) => ({ default: m.PlanPill })));
+const PlanPill = lazy(() => import("../../chat/PlanCard").then((m) => m.PlanPill));
 // "Wrap up: <item>" over the main conversation's composer (#5932): with the hand-off card's chunk, not the first screen's
 const TaskDecision = lazy(() => import("../../assistant/TaskDecision"));
 // a chat that is nowhere (a stale or mistyped link): rare, so its notice and words are a chunk of their own
-const LazyNotFoundNotice = lazy(() => import("../../chat/NotFoundNotice").then((m) => ({ default: m.NotFoundNotice })));
-const SessionChangeStatus = lazy(() => import("../../chat/SessionChangeStatus").then((m) => ({ default: m.SessionChangeStatus })));
+const LazyNotFoundNotice = lazy(() => import("../../chat/NotFoundNotice").then((m) => m.NotFoundNotice));
+const SessionChangeStatus = lazy(() => import("../../chat/SessionChangeStatus").then((m) => m.SessionChangeStatus));
 // The direction question outline (#38708): placed in Interface layout (core/conversation.question-outline, hidden by
 // default) and with its Labs switch on, pinned above a direction's (or the main) conversation; closed, or empty until
 // the owner opens it, a slim bar reopens it. Otherwise this chunk is never loaded.
 const PinnedOutline = lazy(() => import("../../../pages/direction-outline/PinnedOutline"));
-const QueueAcceptance = lazyPage(() => import("../../chat/queue-entries").then((m) => m.QueueAcceptance));
-const ContextRestartNotice = lazyPage(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
-const AutoFreshSegmentNotice = lazyPage(() => import("../../chat/AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
-const CommandWaitingNotice = lazyPage(() => import("../../chat/CommandWaitingNotice").then((m) => m.CommandWaitingNotice));
+const QueueAcceptance = lazyPart(() => import("../../chat/queue-entries").then((m) => m.QueueAcceptance));
+const ContextRestartNotice = lazyPart(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
+const AutoFreshSegmentNotice = lazyPart(() => import("../../chat/AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
+const CommandWaitingNotice = lazyPart(() => import("../../chat/CommandWaitingNotice").then((m) => m.CommandWaitingNotice));
 // a start stopped on its tab's shell question, answered from here (#10365): only then
 const ShellQuestion = lazy(() => import("../../ShellQuestionCard"));
 // only in a conversation that moved between Claude Code and Codex (#5054): its earlier sessions, read above the live one
 const EarlierStretches = lazy(() => import("../../chat/EarlierStretches"));
-const BotmuxComposerNotes = lazy(() => import("../../chat/BotmuxMessages").then((m) => ({ default: m.BotmuxComposerNotes })));
-const CodexReadOnlyLine = lazy(() => import("../../chat/CodexReadOnlyLine").then((m) => ({ default: m.CodexReadOnlyLine })));
+const BotmuxComposerNotes = lazy(() => import("../../chat/BotmuxMessages").then((m) => m.BotmuxComposerNotes));
+const CodexReadOnlyLine = lazy(() => import("../../chat/CodexReadOnlyLine").then((m) => m.CodexReadOnlyLine));
 const ReadOnlyAgentLine = lazy(() => import("./ReadOnlyAgentLine"));
-const RunningStatusBar = lazy(() => import("./RunningStatusBar").then((m) => ({ default: m.RunningStatusBar })));
-const UltracodeLostNote = lazy(() => import("../../chat/UltracodeLostNote").then((m) => ({ default: m.UltracodeLostNote })));
-const ChatNavRail = lazy(() => import("../../chat/ChatNavRail").then((m) => ({ default: m.ChatNavRail })));
-const CommentMarks = lazy(() => import("../../chat/CommentMarks").then((m) => ({ default: m.CommentMarks })));
+const RunningStatusBar = lazy(() => import("./RunningStatusBar").then((m) => m.RunningStatusBar));
+const UltracodeLostNote = lazy(() => import("../../chat/UltracodeLostNote").then((m) => m.UltracodeLostNote));
+const ChatNavRail = lazy(() => import("../../chat/ChatNavRail").then((m) => m.ChatNavRail));
+const CommentMarks = reactLazy(() => import("../../chat/CommentMarks").then((m) => ({ default: m.CommentMarks })));
 const TranscriptWindowPager = lazy(() => import("../../chat/TranscriptWindowPager"));
 // Recovery cards are rare: their rendering and words load only when the session actually carries a fallback record.
-const ModelFallbackCard = lazy(() => import("../../chat/ModelFallbackCard").then((m) => ({ default: m.ModelFallbackCard })));
-const AgyQuotaNotice = lazy(() => import("../../chat/AgyQuotaNotice").then((m) => ({ default: m.AgyQuotaNotice })));
+const ModelFallbackCard = lazy(() => import("../../chat/ModelFallbackCard").then((m) => m.ModelFallbackCard));
+const AgyQuotaNotice = lazy(() => import("../../chat/AgyQuotaNotice").then((m) => m.AgyQuotaNotice));
 // A message the assistant keeps after it could not go in (#10194) is rare: its status line, Retry and Delete load only in
 // a conversation that holds one (#10357). Until they are in it shows as the owner's bubble alone, so it never blinks out.
-const SessionReviewMenuItem = lazyPage(() => import("../../chat/SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
-const TimelineHighlightsMenuItem = lazyPage(() => import("../../chat/TimelineHighlightsMenuItem").then((m) => m.default));
-const FormerMainMenuLoader = lazyPage(() => import("../../chat/FormerMainMenuLoader").then((m) => m.FormerMainMenuLoader));
-const UndeliveredBubble = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.UndeliveredBubble));
-const DeliveryBanner = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.DeliveryBanner));
-const AutoClassifierBanner = lazyPage(() => import("../../chat/AutoClassifierBanner").then((m) => m.AutoClassifierBanner));
+const SessionReviewMenuItem = lazyPart(() => import("../../chat/SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
+const TimelineHighlightsMenuItem = lazyPart(() => import("../../chat/TimelineHighlightsMenuItem").then((m) => m.default));
+const FormerMainMenuLoader = lazyPart(() => import("../../chat/FormerMainMenuLoader").then((m) => m.FormerMainMenuLoader));
+const UndeliveredBubble = lazyPart(() => import("../../chat/UndeliveredBubbles").then((m) => m.UndeliveredBubble));
+const DeliveryBanner = lazyPart(() => import("../../chat/UndeliveredBubbles").then((m) => m.DeliveryBanner));
+const AutoClassifierBanner = lazyPart(() => import("../../chat/AutoClassifierBanner").then((m) => m.AutoClassifierBanner));
 const BackgroundActivity = lazyDialog(() => import("../../chat/BackgroundActivity").then((m) => m.default));
 // In-place editing and read-only history branch viewer load lazily off the first screen (#18238).
-const RewindEditController = lazy(() => import("../../chat/RewindEditController"));
+const RewindEditController = lazy(() => import("../../chat/RewindEditController"), true);
 // Candidate checkpoint fork bar loads lazily only while the workspace_checkpoint_rewind Labs switch is on.
-const CheckpointForkBar = lazy(() => import("../../chat/CheckpointForkBar").then((m) => ({ default: m.CheckpointForkBar })));
+const CheckpointForkBar = lazy(() => import("../../chat/CheckpointForkBar").then((m) => m.CheckpointForkBar));
 
 // The bidirectional transcript virtualizer (and @tanstack/react-virtual) loads on demand once a conversation is long
 // enough to window, so short chats and the first screen never fetch or parse it.
-const VirtualTranscriptRows = lazy(() => import("../../chat/virtual/VirtualTranscriptRows").then((m) => ({ default: m.VirtualTranscriptRows })));
+const VirtualTranscriptRows = lazy(() => import("../../chat/virtual/VirtualTranscriptRows").then((m) => m.VirtualTranscriptRows));
 // Below this many transcript rows every row is drawn in flow; from here on the virtualizer mounts and unmounts rows
 // by viewport (desktop and touch alike). The chunk is fetched the first time a transcript crosses this.
 export const VIRTUAL_TRANSCRIPT_MIN_ROWS = 24;
@@ -648,6 +647,8 @@ function panelBelongsToAgent(panel: Panel | null, mid: string, sid: string): boo
   if (panel?.kind === "subagent") {
     return (panel.parentMid ?? panel.mid) === mid && (panel.parentSid ?? splitSubagentLink(panel.sid)?.parent) === sid;
   }
+  const owner = panelOwner(panel);
+  if (owner) return owner.mid === mid && owner.sid === sid;
   return Boolean(panel && panel.kind !== "agent" && "sid" in panel && panel.mid === mid && panel.sid === sid);
 }
 
@@ -673,7 +674,7 @@ export type PanelChrome = {
   | { kind: "task"; items?: MenuItem[] }
 );
 
-const DeletedConversation = lazy(() => import("../../DeletedConversation").then((m) => ({ default: m.DeletedConversation })));
+const DeletedConversation = lazy(() => import("../../DeletedConversation").then((m) => m.DeletedConversation));
 
 /** The scroll view has no overflow range: a short page (for example one whose rows all sit in Background activity)
  *  never produces a scroll event, so paging cannot rely on the scroll handler alone. */
@@ -1082,6 +1083,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   });
   const { transcript: tr, key: windowKey, open: openWindow, close: closeWindow, hasLater, loadingLater, loadLater } = useTranscriptWindow(mid, sid, live, navTargetFailed);
   const detached = windowKey !== undefined;
+  // The part before a clear is open: in the live transcript, or in a window a jump opened onto it (#42548). A window
+  // onto the part after the clear keeps that part out, also when the live transcript has it open.
+  const beforeClearOpen = Boolean(detached ? tr.beforeClear : live.beforeClear);
   const transcriptOwner = useRef<object>({});
   useEffect(() => {
     if (!embedded) publishTranscript(transcriptOwner.current, mid, sid, live);
@@ -3576,15 +3580,16 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     return send({ text, images: [] });
   }, [send, sid]);
   // The assistant's tasks (docs/assistant/unified-entry.md): the conversation's feed, and the main one's "Today" card.
-  const earlierFeed = useFeed((s) => live.beforeClear ? s.beforeClearFeeds[sid] ?? NO_FEED : NO_FEED);
+  // The cards from before a clear come with that part, in the live transcript or in a window onto it.
+  const earlierFeed = useFeed((s) => beforeClearOpen ? s.beforeClearFeeds[sid] ?? NO_FEED : NO_FEED);
   useEffect(() => {
-    if (!assistant || !live.beforeClear) return;
+    if (!assistant || !beforeClearOpen) return;
     const ctl = new AbortController();
     void loadBeforeClearFeed(sid, ctl.signal).catch((e: unknown) => {
       if (!ctl.signal.aborted) toast(errorText(e), "error");
     });
     return () => ctl.abort();
-  }, [assistant, sid, live.beforeClear, live.history]);
+  }, [assistant, sid, beforeClearOpen, live.history]);
   useEffect(() => onFeedClearFloor((conversation, floorAt) => {
     if (conversation === sid) pruneOutboxBefore(mid, sid, floorAt);
   }), [mid, sid]);
@@ -3912,14 +3917,14 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     const feedBoundaryMoved = Boolean(sameScope && previous && feedFloorSeq !== previous.feedFloor);
     const feedFloorAtMoved = Boolean(sameScope && previous && (feedFloorAtNs ?? null) !== (previous.feedFloorAt ?? null));
     const boundaryChanged = transcriptBoundaryMoved || feedBoundaryMoved || feedFloorAtMoved;
-    const beforeClearChanged = Boolean(sameScope && previous && Boolean(live.beforeClear) !== Boolean(previous.beforeClear));
+    const beforeClearChanged = Boolean(sameScope && previous && beforeClearOpen !== Boolean(previous.beforeClear));
     const stableBoundaries = Boolean(sameScope && previous
       && (live.replaceEpoch ?? 0) === previous.epoch
       && (live.history ?? "") === previous.history
       && live.clearFloorSeq === previous.transcriptFloor
       && feedFloorSeq === previous.feedFloor
       && (feedFloorAtNs ?? null) === (previous.feedFloorAt ?? null)
-      && Boolean(live.beforeClear) === Boolean(previous.beforeClear));
+      && beforeClearOpen === Boolean(previous.beforeClear));
     let anchors = new Map<string, number>();
     let order: string[] = [];
     let turnIds = new Map<string, string>();
@@ -4003,14 +4008,14 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       transcriptFloor: live.clearFloorSeq,
       feedFloor: feedFloorSeq,
       feedFloorAt: feedFloorAtNs ?? null,
-      beforeClear: Boolean(live.beforeClear),
+      beforeClear: beforeClearOpen,
     };
     feedRewindTrack.current = nextTrack;
     // One idempotent reconciliation path for deferred branch-rewind cards. It is a no-op while the pre-clear history
     // view is active, when no rewind context exists, or when the stored context already matches this snapshot, so it
     // can run on every transcript scope and trim transition without copying or causing a render loop.
     const reconcileDeferredRewind = () => {
-      if (live.beforeClear) return;
+      if (beforeClearOpen) return;
       const extended = reconcileFeedBranchRewind(sid, authoritativeItems, earlierHistoryPending);
       if (!extended) return;
       setFeedRewindState((current) => (
@@ -4045,8 +4050,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       return;
     }
     if (beforeClearChanged) {
-      // Switching the before-clear history view is not a clear boundary: reset only the display rewind state and keep
-      // the store rewind filter for late stale pages. Leaving before-clear reconciles deferred cards against the
+      // Switching the before-clear history view, in place or by a window a jump opens onto it (#42548), is not a clear
+      // boundary or a branch rewrite: reset only the display rewind state and keep the store rewind filter for late stale
+      // pages. Leaving before-clear reconciles deferred cards against the
       // already-loaded live transcript snapshot.
       resetFeedRewindState();
       reconcileDeferredRewind();
@@ -4123,13 +4129,19 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     setFeedRewindState({ scope: feedRewindScope, rewind: appliedRewind });
     reconcileDeferredRewind();
     void loadFeed(sid, { main: isMain });
-  }, [assistant, authoritativeItems, earlier.liveHasMore, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, live.beforeClear, live.clearFloorSeq,
+  }, [assistant, authoritativeItems, earlier.liveHasMore, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, beforeClearOpen, live.clearFloorSeq,
     live.history, live.replaceEpoch, resetFeedRewindState, sid, tr.hasMore]);
   const activeFeedRewind = feedRewindState?.scope === feedRewindScope ? feedRewindState.rewind : undefined;
   const compactingTail = compactingOnly && !detached && !viewingHistory;
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
   const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
+  // Reuse the pill's catalog without starting a read or following a pending switch. An embedded or direction-leader
+  // assistant chat shows the assistant pill without the `assistant` prop, so follow the same classification.
+  const replyCatalog = useSyncExternalStore(subscribeModelLists, () => session && askedModel
+    ? modelList(isAssistantChat ? displayMachineId : mid, sessionLauncher(session), isAssistantChat ? "assistant" : undefined, sessionModelHost(session)).list
+    : undefined, () => undefined);
+  const askedAliases = useMemo(() => replyAliases(replyCatalog?.models, askedModel), [askedModel, replyCatalog]);
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const reportedModels = liveModelState ? session?.reported_models : undefined;
@@ -4139,7 +4151,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       live: !viewingHistory && lastLive && (!outgoing || liveStreamingOwner), background: foldBackground, main: isMain, fullLog,
       collaborationRoles, detachBackground, pushGrading, latestReplyNeedsAttention, stale,
       needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail,
-      activePending, roundLocks: viewingHistory ? undefined : live.roundLocks, roundClasses: viewingHistory ? undefined : live.roundClasses, foldClasses: adoptedFoldClasses, asked: askedModel, replyModelAgent, activeModelFallback, reportedModels,
+      activePending, roundLocks: viewingHistory ? undefined : live.roundLocks, roundClasses: viewingHistory ? undefined : live.roundClasses, foldClasses: adoptedFoldClasses, asked: askedModel, askedAliases, replyModelAgent, activeModelFallback, reportedModels,
     });
     const stabilized = stabilizeLines(lastLines.current, lines);
     return {
@@ -4148,14 +4160,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     };
   }, [displayItems, viewingHistory, lastLive, outgoing, liveStreamingOwner, foldBackground, isMain, fullLog, collaborationRoles,
     detachBackground, pushGrading, adoptedPolicy, adoptedFoldClasses, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
-    compactingTail, activePending, live.roundLocks, live.roundClasses, askedModel, replyModelAgent, activeModelFallback, reportedModels]);
+    compactingTail, activePending, live.roundLocks, live.roundClasses, askedModel, askedAliases, replyModelAgent, activeModelFallback, reportedModels]);
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
   const historyFrom = tr.hasMore ? oldestLoadedTime : undefined;
   // Background coverage waits during startup. A reader scrolling back or navigating needs the cards immediately.
   const openingFeed = isMain && !away && feedNavigation !== sessionKey;
-  useEarlierFeed(assistant && live.firstRead && !live.beforeClear ? sid : undefined, oldestLoadedTime, openingFeed);
+  // The part before a clear reads its own cards (earlierFeed above), so the live feed does not page back into it.
+  useEarlierFeed(assistant && live.firstRead && !beforeClearOpen ? sid : undefined, oldestLoadedTime, openingFeed);
   // While a transcript is still loading its first page, tr.items is empty and historyFrom is undefined: hold
   // unanchored timelineFeed cards for Assistant chats, and keep the same unanchored state for outbox placement in both
   // chat modes (a send's feedback must not make restored failures look anchored).
@@ -4536,9 +4549,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
     if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
-    // include_before_clear=1 reads the historical segment above the clear boundary: project its items and anchored
-    // cards without clipping them against the active default clear_floor_seq or after-clear feed fence.
-    const beforeClearHistory = Boolean(live.beforeClear);
+    // include_before_clear=1 reads the historical segment above the clear boundary, and a jump to an older message can
+    // open a window onto it (#42548): project its items and anchored cards without clipping them against the active
+    // default clear_floor_seq or after-clear feed fence. A window onto the part after the clear stays clipped.
+    const beforeClearHistory = beforeClearOpen;
     const u7ClearFloor = beforeClearHistory ? 0 : u7ClearFloorInclusive(live.clearFloorSeq ?? feedFloorSeq);
     const rows = displayLines(lines, plain ? plainFeed(quiet.timelineFeed) : quiet.timelineFeed, feedFrom, {
       items: displayItems,
@@ -4555,7 +4569,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
   }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
-    sid, live.clearFloorSeq, live.beforeClear, feedFloorSeq, feedFence, feedFloorAtNs, displayItems, settledTranscript, viewingHistory,
+    sid, live.clearFloorSeq, beforeClearOpen, feedFloorSeq, feedFence, feedFloorAtNs, displayItems, settledTranscript, viewingHistory,
     turnFailureActive, tr.hasMore, activeFeedRewind, reCtl?.items]);
   // Place failures against the rendered timeline lines so a collapsed manual fresh-session section cannot hide a
   // selected anchor and orphan its failed bubble (docs/SUPER_RULES.md Rule 5).
@@ -5752,7 +5766,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
+      <RunningStatusBar mid={mid} sid={sid} session={session} manager={skillManager} working={runningWorking} done={done} withdrawn={withdrawnTail}
         startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
         showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
         items={assistantSpeedShown ? tr.items : undefined}
