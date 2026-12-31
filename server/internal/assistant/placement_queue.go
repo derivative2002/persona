@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -600,6 +601,27 @@ func (s *Service) fallbackTaskLauncher(ctx context.Context, pt PlanTask, machine
 	return s.models().TaskStartCompatibility(ctx, s.planTaskLaunchReq(ctx, &pt), machine)
 }
 
+const placementHerdrUnavailable = "assistant-tasks.placement_hit_herdr_unavailable"
+
+// placementHerdrBlocked asks a shortlisted terminal host whether the fitted launcher can start. The connection-time
+// engine list can be stale, and a stopped server may be startable. Older nodes, timeouts and inconclusive probes
+// leave the decision to the normal start path.
+func (s *Service) placementHerdrBlocked(ctx context.Context, m Device, task PlanTask, resolved assistantwire.ResolvedLaunchWire, fit models.StartAgent) bool {
+	host := cmp.Or(resolved.Host, task.Host, task.backendHost(), s.taskWorktreeKind(ctx, &task), m.Engine)
+	if host != proto.EngineHerdr && host != proto.EngineHerdrBoth {
+		return false
+	}
+	if !models.IsTerminalLauncherSource(fit.Source, fit.Agent) || !s.nodeAnnounced(m.ID, nodeproto.HerdrServer) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var status struct {
+		StartBlocked bool `json:"start_blocked"`
+	}
+	return s.call(ctx, m.ID, "herdr.server.status", map[string]bool{"check_start": true}, &status) == nil && status.StartBlocked
+}
+
 // recommendPlanMachine is the read-only portion of placement. An owner
 // reviewing permissions and a queued task use the same constraints and ranking.
 func (s *Service) recommendPlanMachine(ctx context.Context, pt PlanTask, pl *placement) (Device, bool) {
@@ -944,6 +966,12 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 		return stage1Fail(placementrank.NewHTTPError(http.StatusUnprocessableEntity, "launcher_unavailable", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 			"machine": m.ID, "launcher": checkedLauncher, "reason": r.Error,
 		}), nil))
+	}
+	if s.placementHerdrBlocked(stage1Ctx, m, candidate, resolved, fit) {
+		if audit != nil {
+			audit.hit(m.ID, placementHerdrUnavailable, nil)
+		}
+		return stage1Fail(placementrank.NewHTTPError(http.StatusUnprocessableEntity, "engine_missing", i18n.Err(placementHerdrUnavailable), nil))
 	}
 	cancelStage1()
 	// Stage 2: workspace preparation and admission claim. Once resolveTaskWorkspace runs, automatic failover stops.
