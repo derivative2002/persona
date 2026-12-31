@@ -63,6 +63,28 @@ describe("the reply's model label", () => {
       .toEqual([{ picked, answered, off: true }]);
   });
 
+  it.each(["vendor/sample-2-high", "sample-2-high[1m]", "Vendor/Sample-2-High[1m]"])("keeps an effort downgrade visible when the request is the routed or windowed effort ID %s", (picked) => {
+    const answered = "sample-2";
+    const row = { id: answered, name: "Example", aliases: ["sample-2-high", "sample-2-low"], effort_models: { low: "sample-2-low", high: "sample-2-high" } };
+    expect(replyModels(exchange(1, answered), { asked: picked, askedAliases: replyAliases([row], picked) }))
+      .toEqual([{ picked, answered, off: true }]);
+    expect(replyAliases([row], picked)).toBeUndefined();
+  });
+
+  it.each([
+    [{ effort_models: { high: "sample-2-high" } }],
+    [{ effort_options: [{ id: "high", model: "sample-2-high" }] }],
+  ])("drops a routed spelling of an effort variant from the base row's aliases", (efforts) => {
+    const picked = "sample-2";
+    const answered = "vendor/sample-2-high";
+    const row = { id: picked, name: "Example", aliases: ["second-name", answered, "sample-2-high[1m]"], ...efforts };
+    expect(replyModels(exchange(1, answered), { asked: picked, askedAliases: replyAliases([row], picked) }))
+      .toEqual([{ picked, answered, off: true }]);
+    expect(replyModels(exchange(1, "second-name"), { asked: picked, askedAliases: replyAliases([row], picked) }))
+      .toEqual([{ picked, answered: "second-name" }]);
+    expect(replyAliases([row], picked)).toEqual([picked, "second-name"]);
+  });
+
   it.each([
     ["sample-2-mini", "sample-2"], ["sample-2-pro-max", "sample-2"],
     ["claude-opus-5-5-high", "claude-opus-5-5"], ["claude-opus-5-5", "claude-opus-5"],
