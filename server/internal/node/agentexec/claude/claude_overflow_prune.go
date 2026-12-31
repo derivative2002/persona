@@ -163,11 +163,16 @@ func HasTrailingClaudeContextOverflowFile(path string) bool {
 // recoverable. A clean transcript or one ending on another synthetic error (500/429/auth/non-overflow text) is
 // untouched and creates no backup.
 func PruneClaudeContextOverflowFile(path string) (pruned bool, hasCleanTurns bool, err error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, false, err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	turns, sawBarrier, err := overflowTurns(f)
 	if err != nil {
@@ -184,16 +189,15 @@ func PruneClaudeContextOverflowFile(path string) (pruned bool, hasCleanTurns boo
 		return false, true, err
 	}
 	if firstOverflow > 0 || turns[firstOverflow].afterBarrier {
-		if err := f.Truncate(turns[firstOverflow].startOffset); err != nil {
-			return false, true, err
-		}
-		if err := f.Sync(); err != nil {
+		closed, err = replaceTranscriptPrefix(f, path, turns[firstOverflow].startOffset)
+		if err != nil {
 			return false, true, err
 		}
 		return true, true, nil
 	}
 	// The very first prompt turn overflowed: no clean turn remains to compact or resume. The backup is the
 	// session's only copy of the file; remove the poisoned transcript as the refusal prune does.
+	closed = true
 	if err := f.Close(); err != nil {
 		return false, false, err
 	}

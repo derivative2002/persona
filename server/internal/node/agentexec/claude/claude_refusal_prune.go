@@ -210,11 +210,16 @@ func HasTrailingClaudeRefusalFile(path string) bool {
 // when the very first turn was refused and the file was removed. The full original is copied to path+".refusal.bak"
 // before anything is changed, so a removal is always recoverable.
 func PruneClaudeRefusalFile(path string) (pruned bool, hasCleanTurns bool, err error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, false, err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	may, err := fileMayEndInSyntheticRefusal(f)
 	if err != nil {
@@ -239,16 +244,15 @@ func PruneClaudeRefusalFile(path string) (pruned bool, hasCleanTurns bool, err e
 		return false, true, err
 	}
 	if firstRefused > 0 || turns[firstRefused].afterBarrier {
-		if err := f.Truncate(turns[firstRefused].startOffset); err != nil {
-			return false, true, err
-		}
-		if err := f.Sync(); err != nil {
+		closed, err = replaceTranscriptPrefix(f, path, turns[firstRefused].startOffset)
+		if err != nil {
 			return false, true, err
 		}
 		return true, true, nil
 	}
 	// The very first turn was refused: no clean turn follows it, so there is nothing to resume. The backup is the
 	// session's only copy of the file.
+	closed = true
 	if err := f.Close(); err != nil {
 		return false, false, err
 	}
@@ -438,4 +442,69 @@ func BackupRefusalFile(f *os.File, path string) error {
 	}
 	renamed = true
 	return nil
+}
+
+// replaceTranscriptPrefix atomically replaces path (or its symlink target) with the first cutOffset bytes of f
+// via a same-directory temp file created while f is still open. Replacing instead of truncating in place guarantees
+// a fresh inode / NTFS file index so transcript.File produces a new Span.History even after cache eviction or node
+// restart, letting the hub invalidate stale cached conversation_items.
+func replaceTranscriptPrefix(f *os.File, path string, cutOffset int64) (closed bool, err error) {
+	if cutOffset < 0 {
+		return false, errors.New("negative prune offset")
+	}
+	targetPath := path
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			targetPath = resolved
+		}
+	}
+	perm := os.FileMode(0o600)
+	if st, err := f.Stat(); err == nil && st.Mode().Perm() != 0 {
+		perm = st.Mode().Perm()
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	// Create the temp file while f is still open and linked at targetPath so the filesystem allocates a distinct
+	// inode / file index. Its name starts with "." and does not end in ".jsonl", so project scans ignore it.
+	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".prune-*")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	written, err := io.Copy(tmp, io.LimitReader(f, cutOffset))
+	if err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if written != cutOffset {
+		_ = tmp.Close()
+		return false, io.ErrUnexpectedEOF
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	// Close f before renaming over targetPath so Windows does not block replacement on an open handle.
+	if err := f.Close(); err != nil {
+		return true, err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return true, err
+	}
+	renamed = true
+	return true, nil
 }

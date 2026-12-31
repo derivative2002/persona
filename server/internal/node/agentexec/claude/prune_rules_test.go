@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const pruneRuleID = "11111111-2222-3333-4444-555555555555"
@@ -1024,5 +1026,141 @@ func TestOverflowBackupFailureKeepsOldBackup(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".overflow-bak-") {
 			t.Fatalf("a temp file was left after the failed backup: %s", e.Name())
 		}
+	}
+}
+
+func TestPruneRefusalChangesTranscriptHistoryIdentity(t *testing.T) {
+	lines := append(cleanTurn("kept"), refusalTurnLines("refused")...)
+	path := writePruneFile(t, lines)
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := transcript.NewFile(path).RefreshSpan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.History == "" {
+		t.Fatal("expected non-empty pre-prune history identity")
+	}
+
+	pruned, hasClean, err := PruneClaudeRefusalFile(path)
+	if err != nil || !pruned || !hasClean {
+		t.Fatalf("PruneClaudeRefusalFile = (%v, %v, %v), want (true, true, nil)", pruned, hasClean, err)
+	}
+	if got, want := readPruneFile(t, path), strings.Join(cleanTurn("kept"), "\n")+"\n"; got != want {
+		t.Fatalf("pruned content mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prunePermIs(st, 0o640) {
+		t.Fatalf("pruned transcript mode = %o, want 0640", st.Mode().Perm())
+	}
+
+	// Simulate localTranscripts.Files().Delete(id) or a node restart: a fresh File opens
+	// the pruned transcript with gen=0 and must still observe a new Span.History so the hub
+	// invalidates cached conversation_items instead of merging new turns over pruned rows.
+	_, after, err := transcript.NewFile(path).RefreshSpan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.History == "" || after.History == before.History {
+		t.Fatalf("history identity did not change after refusal prune: before=%q after=%q", before.History, after.History)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".prune-") {
+			t.Fatalf("a temp prune file was left behind: %s", e.Name())
+		}
+	}
+}
+
+func TestPruneOverflowChangesTranscriptHistoryIdentity(t *testing.T) {
+	lines := append(cleanTurn("kept"), overflowTurnLines("x", "too-long", overflowFixtureText, false)...)
+	path := writePruneFile(t, lines)
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := transcript.NewFile(path).RefreshSpan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.History == "" {
+		t.Fatal("expected non-empty pre-prune history identity")
+	}
+
+	pruned, hasClean, err := PruneClaudeContextOverflowFile(path)
+	if err != nil || !pruned || !hasClean {
+		t.Fatalf("PruneClaudeContextOverflowFile = (%v, %v, %v), want (true, true, nil)", pruned, hasClean, err)
+	}
+	if got, want := readPruneFile(t, path), strings.Join(cleanTurn("kept"), "\n")+"\n"; got != want {
+		t.Fatalf("pruned content mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prunePermIs(st, 0o640) {
+		t.Fatalf("pruned transcript mode = %o, want 0640", st.Mode().Perm())
+	}
+
+	_, after, err := transcript.NewFile(path).RefreshSpan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.History == "" || after.History == before.History {
+		t.Fatalf("history identity did not change after overflow prune: before=%q after=%q", before.History, after.History)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".prune-") {
+			t.Fatalf("a temp prune file was left behind: %s", e.Name())
+		}
+	}
+}
+
+func TestPruneRefusalPreservesSymlinkAndChangesTargetHistory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	targetDir := t.TempDir()
+	linkDir := t.TempDir()
+	target := filepath.Join(targetDir, pruneRuleID+".jsonl")
+	link := filepath.Join(linkDir, pruneRuleID+".jsonl")
+	lines := append(cleanTurn("kept"), refusalTurnLines("refused")...)
+	if err := os.WriteFile(target, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := transcript.NewFile(link).RefreshSpan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruned, hasClean, err := PruneClaudeRefusalFile(link)
+	if err != nil || !pruned || !hasClean {
+		t.Fatalf("PruneClaudeRefusalFile(symlink) = (%v, %v, %v), want (true, true, nil)", pruned, hasClean, err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("pruning replaced symlink %s with a regular file", link)
+	}
+	_, after, err := transcript.NewFile(link).RefreshSpan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.History == "" || after.History == before.History {
+		t.Fatalf("symlink target history identity did not change after prune: before=%q after=%q", before.History, after.History)
 	}
 }
