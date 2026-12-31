@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"slices"
 	"strings"
 
@@ -11,9 +12,13 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -78,9 +83,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		cancel()
 	}()
 
-	if req.Kind == terminalOutputOpen {
+	if req.Kind == termhost.OutputOpenKind {
 		if !terminalOutputSocketPrivate(c, binding) {
-			refuseTerminalOutput(c)
+			termhost.RefuseOutput(c)
 			return
 		}
 		n.serveTerminalOutput(ctx, c, req.Input)
@@ -95,7 +100,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	var postWrite func()
 	var recoveryDelivered *compactRecoveryHookOutput
 	var waitID string
-	var wait *pendingMCPWait
+	var wait *resident.MCPWait
 	// Only a live socket can prove the caller and acknowledge a complete write.
 	live := func(ctx context.Context, req sockRequest) (any, error) {
 		owns := func(session string) bool {
@@ -113,7 +118,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			p := n.processes.Session(id)
-			return p != nil && p.agent == "claude" && !p.guest && p.origin != originInbox && p.attributable()
+			return p.ProvesHooks()
 		}
 		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
 			out, postWrite = n.receipts.Attach(ctx, id, tool, out, owns, n.peer.Call)
@@ -143,7 +148,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			machine := n.machineID
 			n.mu.Unlock()
-			pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": pidPayload()}
+			pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": os.Getpid()}
 			if n.bin != "" {
 				pong["bin"] = n.bin
 			}
@@ -155,7 +160,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			var target nodeclient.UpdateInventoryTarget
 			if err := json.Unmarshal(req.Input, &target); err != nil {
 				resp = map[string]any{"error": "invalid explicit update inventory target"}
-			} else if inventory, err := n.updateInventory(ctx, target); err != nil {
+			} else if inventory, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, doctor.UpdateProcessCensus); err != nil {
 				resp = map[string]any{"error": err.Error()}
 			} else {
 				resp = inventory
@@ -230,7 +235,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					resp = refused
 					break
 				}
-				if !p.guestLaunchDone.CompareAndSwap(false, true) {
+				if !p.TakeGuestLaunch() {
 					resp = map[string]any{"error": asideScriptRefusal}
 					break
 				}
@@ -238,6 +243,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			resp = n.launcherEnvFor(req)
+		case readonlyreport.ReissueKind:
+			resp = n.reissueReadonlyReportsFor(ctx, c, req)
 		case "launcher.pi": // pi's Persona extension: the providers pi can use here (pi_providers.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				resp = map[string]any{"error": asideScriptRefusal}
@@ -319,14 +326,19 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			if session == "" && !assistant {
-				if req.CodexThreadID != "" {
-					session = n.taskCodexCaller(req.CodexThreadID)
-				} else {
-					session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
+				line := n.peerLineage(c)
+				var inT3 bool
+				if len(line) > 0 {
+					session, inT3 = n.t3codeCodexCaller(line, parentPID, req)
 				}
-				if session == "" {
-					if pid, err := peerPID(c); err == nil {
-						session = n.a2aAgentCallerCtx(ctx, pid, parentPID, req, "")
+				if !inT3 {
+					if req.CodexThreadID != "" {
+						session = n.taskCodexCaller(req.CodexThreadID)
+					} else {
+						session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
+					}
+					if session == "" && len(line) > 0 {
+						session = n.a2aAgentCallerCtx(ctx, line[0], parentPID, req, "")
 					}
 				}
 			}
@@ -334,7 +346,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			callerCwd := n.mcpCallerCwd(c, session)
 			detectedGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, callerCwd)
 			guest := req.Guest || detectedGuest
-			if detectedGuest && (!assistant || checkGuestToolsForKind(guestKind, guestTools) != nil || (rt != nil && (!runtimeSessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, session)))) {
+			if detectedGuest && (!assistant || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || (rt != nil && (!runtimeSessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, session)))) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
@@ -368,7 +380,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 				}
 				if res.Tools != nil && detectedGuest {
-					if checkGuestToolsForKind(guestKind, guestTools) != nil {
+					if sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil {
 						res.Tools = []proto.Tool{}
 					} else {
 						res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
@@ -377,10 +389,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					}
 				}
 				res.ToolVisibility = nil // decision metadata stays between the manager and node
-				resp = assistantwire.MCPLocalToolsReply{
+				reply := assistantwire.MCPLocalToolsReply{
 					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && !visitor && assistantSpace(callerCwd) != spaceMain,
 				}
+				if assistant && !guest && !visitor && req.ToolSet == "" {
+					reply.OpeningList, _ = n.openingTools(session, rt, "")
+				}
+				resp = reply
 			}
+		case "mcp.opening_list":
+			resp = n.offerOpeningTools(ctx, c, req)
 		case nodeclient.ReportSubmit:
 			resp = n.submitWorkerReport(ctx, c, req)
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
@@ -451,10 +469,14 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				if session == "" && !assistant && req.CodexThreadID != "" && slices.Contains(callerTools, req.Name) {
 					sid = n.taskCodexCaller(req.CodexThreadID)
 				}
-				if sid == "" && !assistant && slices.Contains(callerTools, req.Name) && c != nil {
-					if pid, err := peerPID(c); err == nil {
-						if rtSID, inRuntime := n.runtimeAgentCaller(lineage(pid, parentPID), req, session); inRuntime {
-							sid = rtSID
+				if !assistant && slices.Contains(callerTools, req.Name) {
+					if line := n.peerLineage(c); len(line) > 0 {
+						if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+							sid = t3
+						} else if sid == "" {
+							if rtSID, inRuntime := n.runtimeAgentCaller(line, req, session); inRuntime {
+								sid = rtSID
+							}
 						}
 					}
 				}
@@ -509,7 +531,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			guest := req.Guest || detectedGuest
 			paneGuestAgent := !assistant && req.SessionID == "" && req.Pane != "" && sid != "" &&
 				sid == n.paneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
-			if detectedGuest && ((!assistant && !paneGuestAgent) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
+			if detectedGuest && ((!assistant && !paneGuestAgent) || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
 				resp = toolVisibilityDenied()
 				break
 			}
@@ -562,7 +584,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			n.routerMCPAttestation(sid).ApplyCallParams(params, !guest && sid != "")
 			if req.WaitUpdates {
-				waitID, wait = n.beginMCPWait(c)
+				waitID, wait = n.mcpWaits.Begin(c)
 				if wait != nil {
 					params["wait_updates"], params["call_id"] = true, waitID
 				}
@@ -581,7 +603,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"ok": false, "error": asideScriptRefusal}
 				break
 			}
-			if bundleResp, bundlePostWrite, handled := handleBundleSockRequest(ctx, n.reload, req); handled {
+			if bundleResp, bundlePostWrite, handled := n.reload.bundleUpdate().HandleSock(ctx, req.Kind, req.Input); handled {
 				resp = bundleResp
 				postWrite = bundlePostWrite
 			} else {
@@ -590,13 +612,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 	}
 	if wait != nil {
-		n.finishMCPWait(waitID, wait, resp)
+		n.mcpWaits.Finish(waitID, wait, resp)
 		return
 	}
 	b, _ := json.Marshal(resp)
 	if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 {
 		if recoveryDelivered != nil {
-			n.compactRecoveryHookDelivered(recoveryDelivered)
+			n.state.HookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
 		}
 		if postWrite != nil {
 			postWrite()

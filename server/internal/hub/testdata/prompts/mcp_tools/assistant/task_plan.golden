@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply",
+  "description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work. task-plan.md Speed:standard/fast/ultrafast.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply",
   "input_schema": {
     "type": "object",
     "required": [
@@ -21,6 +21,7 @@
         "type": "array",
         "minItems": 1,
         "maxItems": 8,
+        "description": "zh title≤19,why(dir/model),goal(readonly)",
         "items": {
           "type": "object",
           "required": [
@@ -49,7 +50,7 @@
             },
             "read_scopes": {
               "type": "object",
-              "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+              "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
               "properties": {
                 "sources": {
                   "type": "array",
@@ -77,8 +78,7 @@
               }
             },
             "title": {
-              "type": "string",
-              "description": "Chinese ≤19 chars"
+              "type": "string"
             },
             "context": {
               "type": "string"
@@ -91,15 +91,14 @@
               "items": {
                 "type": "string"
               },
-              "description": "Rule slugs to include in full"
+              "description": "Full-text rule slugs"
             },
             "skip_project_memory": {
               "type": "boolean",
               "description": "default false; no project/direction memory in prompt"
             },
             "machine": {
-              "type": "string",
-              "description": "omit=auto"
+              "type": "string"
             },
             "machine_policy": {
               "type": "string",
@@ -160,12 +159,21 @@
                 },
                 "required_skill_fingerprint": {
                   "type": "string"
+                },
+                "resource_lock": {
+                  "type": "string"
                 }
+              }
+            },
+            "tool_env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
               }
             },
             "cwd": {
               "type": "string",
-              "description": "abs/~/; Space opt"
+              "description": "abs/~/ req unless scratch/backend/container/Space"
             },
             "workspace": {
               "type": [
@@ -311,7 +319,8 @@
                 "plan",
                 "workspace",
                 "full"
-              ]
+              ],
+              "description": "Omit to inherit;narrow:permission=acceptEdits"
             },
             "launcher": {
               "type": "string"
@@ -392,8 +401,7 @@
               ]
             },
             "why": {
-              "type": "string",
-              "description": "Chinese dir/model"
+              "type": "string"
             },
             "done_when": {
               "type": "array",
@@ -401,11 +409,10 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable Chinese"
+              "description": "string[] Checkable zh"
             },
             "goal": {
-              "type": "string",
-              "description": "Chinese outcome; readonly"
+              "type": "string"
             },
             "out_of_bounds": {
               "type": "array",
@@ -413,12 +420,11 @@
               "items": {
                 "type": "string"
               },
-              "description": "Advisory prompt-only Chinese; enforce via boundary_constraints"
+              "description": "Advice. See boundary_constraints"
             },
             "boundary_constraints": {
               "type": "object",
               "additionalProperties": false,
-              "description": "Enforced runtime bounds",
               "properties": {
                 "no_file_writes": {
                   "type": "boolean"
@@ -521,7 +527,7 @@
             },
             "tier": {
               "type": "string",
-              "description": "preset"
+              "description": "preset;speed wins"
             },
             "speed": {
               "type": "string",

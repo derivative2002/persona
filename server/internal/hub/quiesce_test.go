@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/webpush"
 )
 
@@ -59,55 +58,6 @@ func TestWriteQuiescerPauseCanBeCancelled(t *testing.T) {
 	}
 	q.end()
 	q.resume()
-}
-
-func TestAssistantGatePausesAndResumes(t *testing.T) {
-	var g assistantGate
-	ctx := context.Background()
-	if err := g.pause(ctx); err != nil {
-		t.Fatal(err)
-	}
-	resumed := make(chan bool, 1)
-	go func() { resumed <- g.waitResumed(ctx) }()
-	select {
-	case <-resumed:
-		t.Fatal("the supervisor resumed while paused")
-	case <-time.After(30 * time.Millisecond):
-	}
-	if g.register(make(chan struct{}), func() {}) {
-		t.Fatal("a child was registered while paused")
-	}
-	g.start()
-	select {
-	case ok := <-resumed:
-		if !ok {
-			t.Fatal("the supervisor did not resume")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("resume did not wake the supervisor")
-	}
-
-	// A running child is stopped and pause waits for its exit.
-	exit := make(chan struct{})
-	cancelled := make(chan struct{})
-	if !g.register(exit, func() { close(cancelled) }) {
-		t.Fatal("a child was not registered")
-	}
-	done := make(chan error, 1)
-	go func() { done <- g.pause(ctx) }()
-	awaitDone(t, cancelled, time.Second, "pause did not cancel the child")
-	select {
-	case err := <-done:
-		t.Fatalf("pause returned before the child exited: %v", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	if paused := g.unregister(); !paused {
-		t.Fatal("the supervisor lost the pause")
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	g.start()
 }
 
 // A report that arrived while a snapshot paused writes is written by the
@@ -622,7 +572,7 @@ func (s *bgWriteStore) ReconcilePushDevices(context.Context, time.Time, time.Dur
 
 // Finding #4: both failure branches of pauseDevelopmentWriters wake all
 // deferred workers (ext reports, hello writers, device session finishes, and
-// assistantGate) instead of only calling quiesce.resume().
+// AssistantGate) instead of only calling quiesce.resume().
 func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 	for _, branch := range []string{"quiesce-wait-failure", "assistant-stop-failure"} {
 		t.Run(branch, func(t *testing.T) {
@@ -654,7 +604,7 @@ func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 			} else {
 				// Register a stubborn child that never exits when cancelled.
 				childCancelled := make(chan struct{})
-				if !h.assistantProc.register(make(chan struct{}), func() { close(childCancelled) }) {
+				if !h.assistantProc.Register(make(chan struct{}), func() { close(childCancelled) }) {
 					t.Fatal("failed to register assistant child")
 				}
 				done = make(chan error, 1)
@@ -695,7 +645,7 @@ func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 
 			// Assistant gate must be open again on both branches.
 			resumed := make(chan bool, 1)
-			go func() { resumed <- h.assistantProc.waitResumed(context.Background()) }()
+			go func() { resumed <- h.assistantProc.WaitResumed(context.Background()) }()
 			select {
 			case ok := <-resumed:
 				if !ok {
@@ -1159,106 +1109,6 @@ func (s *hookedSettingsStore) SaveLiveActivity(_ context.Context, v db.LiveActiv
 	s.laSeq = append(s.laSeq, v.PushToken)
 	s.hookMu.Unlock()
 	return nil
-}
-
-// Deferred Codex inventory writes cannot overwrite a newer post-resume report.
-func TestResumedCodexInventoryCannotOverwriteNewerReport(t *testing.T) {
-	t.Run("newer report arrives while resumed write is in flight", func(t *testing.T) {
-		h := newTestHub(t)
-		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store = store
-		m := newMachine(h, MachineConfig{ID: "box"})
-		oldRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/old-home"})
-		newRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/new-home"})
-
-		ctx := context.Background()
-		if err := h.quiesce.pause(ctx); err != nil {
-			t.Fatal(err)
-		}
-		m.rememberCodexInventory(oldRaw)
-
-		inOldPut := make(chan struct{})
-		releaseOld := make(chan struct{})
-		var once sync.Once
-		store.onPut = func(key string, v any) {
-			if cfg, ok := v.(proto.CodexConfig); ok && cfg.LegacyHome == "/old-home" {
-				once.Do(func() {
-					close(inOldPut)
-					<-releaseOld
-				})
-			}
-		}
-
-		h.resumeDevelopmentWriters()
-		select {
-		case <-inOldPut:
-		case <-time.After(2 * time.Second):
-			t.Fatal("resumed Codex inventory write did not start")
-		}
-		newerDone := make(chan struct{})
-		go func() {
-			m.rememberCodexInventory(newRaw)
-			close(newerDone)
-		}()
-		waitFor(t, "newer Codex inventory queued", func() bool {
-			h.codexPendingMu.Lock()
-			defer h.codexPendingMu.Unlock()
-			return h.codexPending["box"].gen >= 2
-		})
-		close(releaseOld)
-		select {
-		case <-newerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("newer Codex inventory did not finish")
-		}
-		h.nodeWorkers.Wait()
-		var got proto.CodexConfig
-		if ok, err := store.Setting(ctx, codexInventoryKey("box"), &got); err != nil || !ok || got.LegacyHome != "/new-home" {
-			t.Fatalf("stored Codex inventory = %+v (ok=%v err=%v), want /new-home", got, ok, err)
-		}
-	})
-
-	t.Run("newer report arrives before resumed worker acquires write lock", func(t *testing.T) {
-		h := newTestHub(t)
-		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store = store
-		m := newMachine(h, MachineConfig{ID: "box"})
-		oldRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/old-home"})
-		newRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/new-home"})
-
-		ctx := context.Background()
-		if err := h.quiesce.pause(ctx); err != nil {
-			t.Fatal(err)
-		}
-		m.rememberCodexInventory(oldRaw)
-		h.codexPendingMu.Lock()
-		entry := h.codexPending["box"]
-		h.codexPendingMu.Unlock()
-
-		entry.mu.Lock()
-		h.resumeDevelopmentWriters()
-		newerDone := make(chan struct{})
-		go func() {
-			m.rememberCodexInventory(newRaw)
-			close(newerDone)
-		}()
-		waitFor(t, "newer Codex inventory queued", func() bool {
-			h.codexPendingMu.Lock()
-			defer h.codexPendingMu.Unlock()
-			return entry.gen >= 2
-		})
-		entry.mu.Unlock()
-		select {
-		case <-newerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("newer Codex inventory did not finish")
-		}
-		h.nodeWorkers.Wait()
-		var got proto.CodexConfig
-		if ok, err := store.Setting(ctx, codexInventoryKey("box"), &got); err != nil || !ok || got.LegacyHome != "/new-home" {
-			t.Fatalf("stored Codex inventory = %+v (ok=%v err=%v), want /new-home", got, ok, err)
-		}
-	})
 }
 
 // Deferred assistant profile saves cannot overwrite a newer post-resume profile.
@@ -2299,12 +2149,7 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		}
 	}
 	markRevoked := func(h *Hub, cred string) {
-		h.devtok.mu.Lock()
-		if h.devtok.revokedIDs == nil {
-			h.devtok.revokedIDs = map[string]time.Time{}
-		}
-		h.devtok.revokedIDs[cred] = time.Now()
-		h.devtok.mu.Unlock()
+		h.devtok.devices.Revoke(cred)
 	}
 
 	t.Run("paused save and hold dropped on revoke", func(t *testing.T) {

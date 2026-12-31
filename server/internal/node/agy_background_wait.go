@@ -75,8 +75,7 @@ func agyCommandProcesses(worker int, rows map[int]psRow) map[int]psRow {
 }
 
 func (n *Node) setAgyBackgroundWait(s *proto.Session, conversation string, tasks agy.BackgroundTasks, at time.Time) {
-	if s.Starting || (s.Status != proto.StatusDone && s.Status != proto.StatusIdle) ||
-		len(s.Background) >= maxRuntimeBackground {
+	if !agy.CanClassifyBackgroundWait(s) {
 		return
 	}
 	hasShell, intentionalWait := false, false
@@ -126,4 +125,11 @@ func (n *Node) setAgyBackgroundWait(s *proto.Session, conversation string, tasks
 		s.BackgroundWaiting = false
 		s.BackgroundStalledSince = proto.UnixTime32Of(quiet)
 	}
+}
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }

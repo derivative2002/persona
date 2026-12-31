@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,23 +31,23 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	}
 	if proto.IsExternalLauncher(name) {
 		if n.external != nil {
-			if target, ok := n.external.lookup(name); ok {
+			if target, ok := n.external.Lookup(name); ok {
 				for _, candidate := range target.Models {
 					if candidate.ID == model {
 						return "claude", nil
 					}
 				}
-				return "", externalRefusal(ctx, "adapter_model_not_found")
+				return "", nodeassistant.ExternalRefusal(ctx, "adapter_model_not_found")
 			}
 		}
-		return "", externalRefusal(ctx, "adapter_target_not_found")
+		return "", nodeassistant.ExternalRefusal(ctx, "adapter_target_not_found")
 	}
 	// A runtime's launcher first: where ctx's start host is an engine that runs only its own launchers, its provider
 	// of the name runs whatever else has it (#8140); elsewhere a runtime never has a managed or a shell launcher's name.
 	if res, ok := n.runtimeLauncherModelsIn(ctx, name); ok {
 		return res.Agent, nil
 	}
-	if m, managed := n.managedLauncher(name); managed {
+	if m, managed := n.managed.Launcher(name); managed {
 		return m.AgentType(), nil
 	}
 	if _, ok := n.codexLauncher(ctx, name); ok {
@@ -97,8 +98,4 @@ func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessi
 		return false, nil
 	}
 	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
-}
-
-func forwardedModel(probe Probe, model string) error {
-	return modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
 }

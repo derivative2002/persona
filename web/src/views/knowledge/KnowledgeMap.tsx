@@ -6,8 +6,8 @@
 // the nodes are kept until the map or its folding changes.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, enc, errorText, isAbort } from "../../lib/api";
-import { BASE } from "../../lib/base";
+import { api, enc, isAbort } from "../../lib/api";
+import { plainErrorText } from "./plain-error";
 import { type KBDetail, type KBDetailResponse, type KBEntry, type KBList } from "../../lib/kb";
 import { pointDay, pointSources, pointWarns, POINT_KINDS, pointKindLabel } from "../../lib/kb-points";
 import { applyFolds, pickAgain, readPlace, wayTo, withFold, withPick, writePlace, type Place } from "../../lib/kb-map-place";
@@ -24,12 +24,20 @@ import { type MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { onSegmentKey } from "../../ui/Segmented";
 import { scrollBehavior } from "../../ui/stream/motion";
-import { settingsHref } from "../../lib/settings-href";
 import { currentKBScope } from "./cache";
 import { giveContext } from "../link/handoff";
 import { ErrorBox } from "./KBList";
 import { Card, SectionTitle, TonePill } from "./KBParts";
-import { moveProject, nodeMenu, ProjectHome, TreeRootPanel, useTreeData } from "./ProjectTree";
+import { captureProjectScope, isSameProjectScope, moveProject, nodeMenu, ProjectHome, TreeRootPanel, useMilestoneControl, useTreeData, type ProjectScope } from "./ProjectTree";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+/** The page's text size (--text-scale) as a number, for text measured in script; 1 at "Standard". */
+function textScaleNow(): number {
+  if (typeof window === "undefined") return 1;
+  const n = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--text-scale"));
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
 
 const TONE = { accent: "var(--accent)", green: "var(--green)", orange: "var(--orange)" } as const;
 const tint = (c: string, p: number) => `color-mix(in srgb, ${c} ${p}%, var(--surface))`;
@@ -38,16 +46,20 @@ const EASE = "cubic-bezier(.2,.7,.2,1)";
 const MOVE: CSSProperties = { transition: `transform .32s ${EASE}` };
 
 // ── text measuring ──────────────────────────────────────
+/** An SVG label's size in the page's text size; the fontSize attribute takes no calc(), so it goes in style. */
+const fs = (px: number): CSSProperties => ({ fontSize: scaledPx(px) });
 const ctx = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
 const widths = new Map<string, number>();
 let family = "";
 function tw(s: string, px: number, weight = 400): number {
   if (!family && typeof document !== "undefined") family = getComputedStyle(document.body).fontFamily || "sans-serif";
-  const k = `${px}|${weight}|${s}`;
+  // Measured at the size it is drawn: the text follows the page's text size (scaledPx below), so the boxes do too.
+  const size = px * textScaleNow();
+  const k = `${size}|${weight}|${s}`;
   let w = widths.get(k);
   if (w === undefined) {
-    if (ctx) ctx.font = `${weight} ${px}px ${family}`;
-    w = ctx ? ctx.measureText(s).width : s.length * px;
+    if (ctx) ctx.font = `${weight} ${size}px ${family}`;
+    w = ctx ? ctx.measureText(s).width : s.length * size;
     widths.set(k, w);
   }
   return w;
@@ -122,7 +134,7 @@ function measure(n: MapNode): Box {
 
 // ── data ────────────────────────────────────────────────
 type View = "topics" | "projects" | "tree";
-type Load = { root: MapNode; failed: number; empty: boolean; off: boolean } | { error: string } | null;
+type Load = { root: MapNode; failed: number; empty: boolean } | { error: string } | null;
 
 /** Every entry of a kind with its detail (a failed detail still gives the entry; `failed` counts them). */
 async function entries(kind: string, signal: AbortSignal, query = ""): Promise<{ list: KBEntry[]; details: Map<string, KBDetail>; failed: number }> {
@@ -152,23 +164,16 @@ function useMapData(view: View, reload: number): [Load, () => void] {
     (async () => {
       try {
         if (view === "topics") {
-          const [{ list, details, failed }, setting] = await Promise.all([
-            entries("topics", ac.signal, tree ? "?groups=1" : ""),
-            // Only to say why the map is empty: a failed read is not the map's error.
-            api<{ kb_topics?: boolean }>("/assistant", { signal: ac.signal }).catch((e): { kb_topics?: boolean } => {
-              if (isAbort(e)) throw e;
-              return {};
-            }),
-          ]);
+          const { list, details, failed } = await entries("topics", ac.signal, tree ? "?groups=1" : "");
           const data: TopicData[] = list.map((entry) => ({ entry, detail: details.get(entry.id) }));
-          setState((s) => ({ ...s, topics: { root: tree ? buildTopicTreeMap(data) : buildTopicMap(data), failed, empty: list.length === 0, off: setting.kb_topics === false } }));
+          setState((s) => ({ ...s, topics: { root: tree ? buildTopicTreeMap(data) : buildTopicMap(data), failed, empty: list.length === 0 } }));
         } else {
           const { list, details, failed } = await entries("projects", ac.signal);
-          setState((s) => ({ ...s, projects: { root: buildProjectMap(list, details), failed, empty: list.length === 0, off: false } }));
+          setState((s) => ({ ...s, projects: { root: buildProjectMap(list, details), failed, empty: list.length === 0 } }));
         }
       } catch (e) {
         if (isAbort(e)) return;
-        const error = errorText(e);
+        const error = plainErrorText(e);
         setState((s) => (quiet && s[view] && "root" in s[view] ? s : { ...s, [view]: { error } }));
       }
     })();
@@ -337,18 +342,25 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   const [mapLoad, refresh] = useMapData(view, reload);
   // The project tree: its own list, drawn by hierarchy or by tag; what the user opened or closed survives a redraw.
   const tree = useTreeData(view === "tree", reload);
+  const milestoneControl = useMilestoneControl();
   const [mode, setMode] = useState<"tree" | "tag">("tree");
   const closed = useRef(new Map<string, boolean>());
   const treeRoot = useMemo(() => (view === "tree" && tree.list ? buildTreeMap(tree.list, tree.parents, mode, closed.current) : null), [view, tree.list, tree.parents, mode]);
-  const load: Load = view === "tree" ? (tree.error && !tree.list ? { error: tree.error } : treeRoot ? { root: treeRoot, failed: 0, empty: !tree.list?.length, off: false } : null) : mapLoad;
-  const [menu, setMenu] = useState<{ node: MapNode; at: MenuAt } | null>(null);
+  const load: Load = view === "tree" ? (tree.error && !tree.list ? { error: tree.error } : treeRoot ? { root: treeRoot, failed: 0, empty: !tree.list?.length } : null) : mapLoad;
+  const [menu, setMenu] = useState<{ node: MapNode; at: MenuAt; scope: ProjectScope } | null>(null);
+  const activeMenu = view === "tree" && menu && menu.node.project && isSameProjectScope(menu.scope) ? menu : null;
+  useEffect(() => {
+    if (menu && !activeMenu) setMenu(null);
+  }, [menu, activeMenu]);
   const [milestoneAsk, setMilestoneAsk] = useState(0);
   const [sheet, setSheet] = useState(false);
   // A map that could not be read while the hub was away, or only in part (some entries' details failed), is read again
   // once it is back (its hello), quietly: what is drawn stays until the new read lands. A map read whole is not, since
   // reading it again means every entry's detail.
   const failed = Boolean(load && ("error" in load || load.failed > 0));
-  useEffect(() => (failed ? onHubEvent("hello", () => refresh()) : undefined), [failed, refresh]);
+  const reconnectRefresh = useRef<() => void>(refresh);
+  reconnectRefresh.current = view === "tree" ? tree.refresh : refresh;
+  useEffect(() => (failed ? onHubEvent("hello", () => reconnectRefresh.current()) : undefined), [failed]);
   const [sel, setSel] = useState("");
   // The folding lives on the nodes (MapNode.collapsed); `folds` counts its changes, so the layout is redone only then.
   const [folds, bump] = useState(0);
@@ -479,7 +491,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   const drop = useCallback((a: MapNode, b: MapNode) => void moveProject(treeLive.current, a.project!.id, b.kind === "root" ? null : b.project!.id), []);
   const drag = useMemo<DragApi>(() => ({ canDrop, onDrop: drop }), [canDrop, drop]);
   const dragEnabled = view === "tree" && mode === "tree" && tree.list ? drag : undefined;
-  const onMenu = view === "tree" && tree.list ? (n: MapNode, at: MenuAt) => { if (n.project) setMenu({ node: n, at }); } : undefined;
+  const onMenu = view === "tree" && tree.list ? (n: MapNode, at: MenuAt) => { if (n.project) setMenu({ node: n, at, scope: captureProjectScope() }); } : undefined;
   // The topic tree (root.tree) opens its panel as a sheet on a narrow screen too, where the side panel is not shown.
   const topicSheet = view === "topics" && root?.tree === true;
   const choose = (n: MapNode) => {
@@ -489,7 +501,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   };
   const panel = (n: MapNode) => view === "tree"
     ? n.project
-      ? <ProjectHome node={n} data={tree} onOpen={openProject} milestoneAsk={milestoneAsk} onMenu={(el) => setMenu({ node: n, at: { anchor: el } })} />
+      ? <ProjectHome node={n} data={tree} onOpen={openProject} milestoneAsk={milestoneAsk} milestoneControl={milestoneControl} onMenu={(el) => setMenu({ node: n, at: { anchor: el }, scope: captureProjectScope() })} />
       : <TreeRootPanel data={tree} />
     : <Panel node={n} root={load && "root" in load ? load.root : n} parents={parents} failed={load && "root" in load ? load.failed : 0} onOpen={reveal} />;
 
@@ -512,7 +524,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("knowledge-knowledgemap.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <IconButton icon="chevronLeft" label={t("knowledge-knowledgemap.back")} onClick={() => navigate({ name: "kb", kind: "topics" })} />
-        <h1 className="truncate text-[14px] font-semibold text-ink">{t("knowledge-knowledgemap.title")}</h1>
+        <h1 className="truncate text-card-title font-semibold text-ink">{t("knowledge-knowledgemap.title")}</h1>
         <span className="hidden min-w-0 truncate text-[12px] text-ink-3 md:inline">{t(SUBTITLE[view])}</span>
         <div className="flex-1" />
         {view === "tree" && arrange("hidden md:inline-flex")}
@@ -533,7 +545,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
       ) : "error" in load ? (
         <div className="mx-auto w-full max-w-[560px] p-6"><ErrorBox text={load.error} onRetry={() => setReload((x) => x + 1)} /></div>
       ) : load.empty ? (
-        <Empty view={view} off={load.off} />
+        <Empty view={view} />
       ) : (
         <div className="flex min-h-0 flex-1">
           <div className="relative min-w-0 flex-1">
@@ -561,29 +573,24 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
           )}
         </div>
       )}
-      {menu && menu.node.project && (
-        <Menu items={nodeMenu(tree, menu.node.project, () => { setSel(menu.node.id); setMilestoneAsk((x) => x + 1); setSheet(true); })}
-          anchor={menu.at.anchor ?? null} point={menu.at.point} header={menu.node.title} headerAsWritten width={260} onClose={() => setMenu(null)} />
+      {activeMenu && activeMenu.node.project && (
+        <Menu items={nodeMenu(tree, activeMenu.node.project, () => { setSel(activeMenu.node.id); setMilestoneAsk((x) => x + 1); setSheet(true); }, activeMenu.scope)}
+          anchor={activeMenu.at.anchor ?? null} point={activeMenu.at.point} header={activeMenu.node.title} headerAsWritten width={260} onClose={() => setMenu(null)} />
       )}
     </div>
   );
 }
 
-function Empty({ view, off }: { view: View; off: boolean }) {
+function Empty({ view }: { view: View }) {
   return (
     <div className="flex flex-col items-center px-6 py-16 text-center">
       <span className="mb-3 flex size-10 items-center justify-center rounded-[11px] bg-field text-ink-3">
         <Icon name={view === "topics" ? "light" : "layers"} size={18} />
       </span>
-      <p className="text-[13.5px] font-medium text-ink">{t(view !== "topics" ? "knowledge-knowledgemap.empty_projects" : off ? "knowledge-knowledgemap.empty_off" : "knowledge-knowledgemap.empty_topics")}</p>
+      <p className="text-[13.5px] font-medium text-ink">{t(view !== "topics" ? "knowledge-knowledgemap.empty_projects" : "knowledge-knowledgemap.empty_topics")}</p>
       <p className="mt-1 max-w-[380px] text-[12.5px] leading-relaxed text-ink-3">
-        {t(view !== "topics" ? "knowledge-knowledgemap.empty_projects_body" : off ? "knowledge-knowledgemap.empty_off_body" : "knowledge-knowledgemap.empty_topics_body")}
+        {t(view !== "topics" ? "knowledge-knowledgemap.empty_projects_body" : "knowledge-knowledgemap.empty_topics_body")}
       </p>
-      {view === "topics" && off && (
-        <div className="mt-4">
-          <Button tone="secondary" icon="gear" onClick={() => { location.href = BASE + settingsHref("knowledge", null, false); }}>{t("knowledge-knowledgemap.open_settings")}</Button>
-        </div>
-      )}
     </div>
   );
 }
@@ -724,11 +731,11 @@ function MapCanvas({ L, shift, title, sel, zoom, start, onFit, onSelect, onToggl
         {dragging && (
           <g style={{ pointerEvents: "none" }} transform={`translate(${dragging.x + 12},${dragging.y - 14})`} data-drag-ghost="">
             <rect width={tw(dragging.src.title, 12.5, 600) + 24} height={28} rx={14} fill="var(--surface)" stroke="var(--accent)" strokeWidth={1.5} style={{ filter: "drop-shadow(0 4px 10px rgb(0 0 0 / 30%))" }} />
-            <text x={12} y={18.5} fontSize={12.5} fontWeight={600} fill="var(--ink)">{dragging.src.title}</text>
+            <text x={12} y={18.5} style={fs(12.5)} fontWeight={600} fill="var(--ink)">{dragging.src.title}</text>
           </g>
         )}
         {dragging && (
-          <text x={drawn.cx} y={drawn.cy + 82} textAnchor="middle" fontSize={11.5} fontWeight={600} fill="var(--accent)" paintOrder="stroke" stroke="var(--canvas)" strokeWidth={3} style={{ pointerEvents: "none" }}>
+          <text x={drawn.cx} y={drawn.cy + 82} textAnchor="middle" fontWeight={600} fill="var(--accent)" paintOrder="stroke" stroke="var(--canvas)" strokeWidth={3} style={{ ...fs(11.5), pointerEvents: "none" }}>
             {t("knowledge-knowledgemap.drop_top")}
           </text>
         )}
@@ -784,7 +791,7 @@ function draw(L: Layout, sel: string, onSelect: (n: MapNode) => void, onToggle: 
         {over && <rect x={-5} y={-5} width={p.box.w + 10} height={p.box.h + 10} rx={p.box.h / 2 + 5} fill="none" stroke="var(--accent)" strokeWidth={2.5} />}
         <g style={{ opacity: isSrc ? 0.35 : v && !v.ok ? 0.3 : 1, transition: "opacity .15s" }}><NodeShape n={n} p={p} selected={n.id === sel} /></g>
         {v && (!v.ok ? v.why : v.warn) && (over || !v.ok) && (
-          <text x={L2 ? -8 : p.box.w + 26} y={p.box.h / 2 + 4} textAnchor={L2 ? "end" : "start"} fontSize={11} fontWeight={600}
+          <text x={L2 ? -8 : p.box.w + 26} y={p.box.h / 2 + 4} textAnchor={L2 ? "end" : "start"} style={fs(11)} fontWeight={600}
             fill={v.ok ? "var(--attention)" : "var(--ink-3)"} paintOrder="stroke" stroke="var(--canvas)" strokeWidth={3}>{v.ok ? v.warn : v.why}</text>
         )}
       </g>,
@@ -798,7 +805,7 @@ function draw(L: Layout, sel: string, onSelect: (n: MapNode) => void, onToggle: 
           style={{ ...MOVE, transform: `translate(${tx}px,${p.y}px)`, cursor: "pointer" }} onClick={() => onToggle(n)}>
           <rect x={-r - 6} y={-15} width={2 * r + 12} height={30} fill="transparent" />
           <rect x={-r} y={-9} width={2 * r} height={18} rx={9} fill={n.collapsed ? TONE[n.tone] : "var(--surface)"} stroke={TONE[n.tone]} strokeWidth={1.3} />
-          <text y={3.6} textAnchor="middle" fontSize={10} fontWeight={650} fill={n.collapsed ? "var(--surface)" : TONE[n.tone]}>{lab}</text>
+          <text y={3.6} textAnchor="middle" style={fs(10)} fontWeight={650} fill={n.collapsed ? "var(--surface)" : TONE[n.tone]}>{lab}</text>
         </g>,
       );
     }
@@ -821,8 +828,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
           <circle cx={w / 2} cy={h / 2} r={62} fill="none" stroke="var(--ink)" strokeOpacity={0.1} strokeWidth={8} />
           <circle cx={w / 2} cy={h / 2} r={54} fill="var(--ink)" />
           <g transform={`translate(${w / 2 - 11},${h / 2 - 36})`} color="var(--surface)"><Icon name={n.view === "topics" ? "light" : n.view === "tree" ? "branch" : "layers"} size={22} stroke={2} /></g>
-          <text x={w / 2} y={h / 2 + 7} textAnchor="middle" fontSize={17} fontWeight={650} fill="var(--surface)">{clip(n.title, 17, 650, 96)}</text>
-          <text x={w / 2} y={h / 2 + 25} textAnchor="middle" fontSize={11} fill="var(--surface)" fillOpacity={0.7}>{n.meta}</text>
+          <text x={w / 2} y={h / 2 + 7} textAnchor="middle" style={fs(17)} fontWeight={650} fill="var(--surface)">{clip(n.title, 17, 650, 96)}</text>
+          <text x={w / 2} y={h / 2 + 25} textAnchor="middle" style={fs(11)} fill="var(--surface)" fillOpacity={0.7}>{n.meta}</text>
           {selected && <circle cx={w / 2} cy={h / 2} r={58} fill="none" stroke="var(--accent)" strokeWidth={2.2} />}
         </g>
       );
@@ -832,8 +839,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
           <rect width={w} height={h} rx={22} fill={c} />
           <circle cx={22} cy={h / 2} r={14} fill="var(--surface)" fillOpacity={0.22} />
           <g transform={`translate(13,${h / 2 - 9})`} color="var(--surface)"><Icon name={n.view === "tree" ? "tag" : n.isTopic ? "light" : n.tone === "green" ? "check" : n.tone === "orange" ? "pause" : "folder"} size={18} stroke={2.2} /></g>
-          <text x={44} y={h / 2 + 5.5} fontSize={15} fontWeight={650} fill="var(--surface)">{p.box.lines[0]}</text>
-          <text x={w - 16} y={h / 2 + 4.5} textAnchor="end" fontSize={12} fontWeight={600} fill="var(--surface)" fillOpacity={0.85}>{n.meta}</text>
+          <text x={44} y={h / 2 + 5.5} style={fs(15)} fontWeight={650} fill="var(--surface)">{p.box.lines[0]}</text>
+          <text x={w - 16} y={h / 2 + 4.5} textAnchor="end" style={fs(12)} fontWeight={600} fill="var(--surface)" fillOpacity={0.85}>{n.meta}</text>
           {ring}
         </g>
       );
@@ -842,8 +849,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={15} fill={tint(c, 14)} />
           <rect x={8} y={8} width={14} height={14} rx={4} fill={tint(c, IMP_SHADE[n.title] ?? 18)} />
-          <text x={30} y={h / 2 + 4.5} fontSize={13} fontWeight={650} fill="var(--ink)">{n.title}</text>
-          <text x={w - 10} y={h / 2 + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">{n.meta}</text>
+          <text x={30} y={h / 2 + 4.5} style={fs(13)} fontWeight={650} fill="var(--ink)">{n.title}</text>
+          <text x={w - 10} y={h / 2 + 4} textAnchor="end" style={fs(11)} fill="var(--ink-3)">{n.meta}</text>
           {ring}
         </g>
       );
@@ -858,8 +865,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={12} fill="var(--surface)" style={{ filter: "drop-shadow(0 1px 2px rgb(16 24 40 / 6%)) drop-shadow(0 3px 8px rgb(16 24 40 / 7%))" }} />
           <rect x={0} y={10} width={4} height={h - 20} rx={2} fill={n.importance && IMP_SHADE[n.importance] ? tint("var(--accent)", IMP_SHADE[n.importance]) : "var(--line-strong)"} />
-          <text x={16} y={h / 2 - 5} fontSize={13.5} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
-          <text x={16} y={h / 2 + 14} fontSize={11} fill="var(--ink-3)">{clip(sub, 11, 400, bx - 24)}</text>
+          <text x={16} y={h / 2 - 5} style={fs(13.5)} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
+          <text x={16} y={h / 2 + 14} style={fs(11)} fill="var(--ink-3)">{clip(sub, 11, 400, bx - 24)}</text>
           {series.map(([d, v], i) => {
             const bh = Math.max(2, (v / mx) * 24);
             return <rect key={d} x={bx + i * (bw + gap)} y={h / 2 + 14 - bh} width={bw} height={bh} rx={1.5} fill={done ? "var(--ink-3)" : TONE[n.tone]} fillOpacity={i === series.length - 1 ? 1 : 0.5} />;
@@ -873,8 +880,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={14} fill={tint(c, 13)} />
           <g transform={`translate(9,${h / 2 - 7})`} color={c}><Icon name={n.icon ?? (n.isTopic ? "book" : "chat")} size={14} stroke={2} /></g>
-          <text x={28} y={h / 2 + 4.3} fontSize={12.5} fontWeight={600} fill="var(--ink)">{p.box.lines[0]}</text>
-          {n.meta && <text x={w - 12} y={h / 2 + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">{n.meta}</text>}
+          <text x={28} y={h / 2 + 4.3} style={fs(12.5)} fontWeight={600} fill="var(--ink)">{p.box.lines[0]}</text>
+          {n.meta && <text x={w - 12} y={h / 2 + 4} textAnchor="end" style={fs(11)} fill="var(--ink-3)">{n.meta}</text>}
           {ring}
         </g>
       );
@@ -884,8 +891,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={8} fill="var(--surface)" stroke="var(--line)" />
           <rect x={8} y={6} width={tag} height={16} rx={8} fill={warn ? "var(--orange-tint)" : tint(c, 14)} />
-          <text x={8 + tag / 2} y={17.6} textAnchor="middle" fontSize={11} fontWeight={600} fill={warn ? "var(--orange)" : "var(--ink-2)"}>{label}</text>
-          {p.box.lines.map((l, i) => <text key={i} x={8 + tag + 8} y={18.5 + i * 17} fontSize={12} fill="var(--ink)">{l}</text>)}
+          <text x={8 + tag / 2} y={17.6} textAnchor="middle" style={fs(11)} fontWeight={600} fill={warn ? "var(--orange)" : "var(--ink-2)"}>{label}</text>
+          {p.box.lines.map((l, i) => <text key={i} x={8 + tag + 8} y={18.5 + i * 17} style={fs(12)} fill="var(--ink)">{l}</text>)}
           {ring}
         </g>
       );
@@ -898,16 +905,16 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={14} fill={tint(c, n.depth === 1 ? 20 : 12)} />
           <g transform={`translate(9,${mh / 2 - 7})`} color={c}><Icon name="folder" size={14} stroke={2} /></g>
-          <text x={28} y={mh / 2 + 4.3} fontSize={12.5} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
+          <text x={28} y={mh / 2 + 4.3} style={fs(12.5)} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
           {f && (
             <g transform={`translate(${tx},${mh / 2 - 9})`} data-flag={f.state}>
               <rect width={tw(f.text, 11, 600) + 26} height={18} rx={9} fill={tint(fc, 20)} />
               <g transform="translate(6,3)" color={fc}><Icon name="flag" size={12} stroke={2.2} /></g>
-              <text x={21} y={12.6} fontSize={11} fontWeight={600} fill={fc}>{f.text}</text>
+              <text x={21} y={12.6} style={fs(11)} fontWeight={600} fill={fc}>{f.text}</text>
             </g>
           )}
-          {n.meta && <text x={w - 12} y={mh / 2 + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">{n.meta}</text>}
-          {n.where && <text x={28} y={36} fontSize={11} fill="var(--ink-3)">{clip(n.where, 11, 400, 260)}</text>}
+          {n.meta && <text x={w - 12} y={mh / 2 + 4} textAnchor="end" style={fs(11)} fill="var(--ink-3)">{n.meta}</text>}
+          {n.where && <text x={28} y={36} style={fs(11)} fill="var(--ink-3)">{clip(n.where, 11, 400, 260)}</text>}
           {ring}
         </g>
       );
@@ -917,7 +924,7 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={8} fill="var(--surface)" stroke="var(--line)" />
           <g transform={`translate(9,${h / 2 - 7.5})`} color={c}><Icon name="link" size={15} stroke={2} /></g>
-          <text x={30} y={h / 2 + 4.3} fontSize={12.5} fill="var(--ink)">{p.box.lines[0]}</text>
+          <text x={30} y={h / 2 + 4.3} style={fs(12.5)} fill="var(--ink)">{p.box.lines[0]}</text>
           {ring}
         </g>
       );
@@ -925,7 +932,7 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
       return (
         <g>
           <rect width={w} height={h} rx={8} fill="var(--surface)" fillOpacity={0.8} />
-          {p.box.lines.map((l, i) => <text key={i} x={10} y={18 + i * 17} fontSize={12} fill="var(--ink-2)">{l}</text>)}
+          {p.box.lines.map((l, i) => <text key={i} x={10} y={18 + i * 17} style={fs(12)} fill="var(--ink-2)">{l}</text>)}
           {ring}
         </g>
       );

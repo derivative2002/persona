@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
@@ -81,11 +82,11 @@ func TestPushRegisterInFlightDuringRevocationDoesNotResurrectDevice(t *testing.T
 	go func() {
 		defer close(revokeDone)
 		_, _ = store.RevokeDeviceToken(context.Background(), credID)
-		h.revoked(credID)
+		h.devtok.devices.RevokeCredential(credID, h.revocationDeps())
 	}()
 
 	waitUntil(t, "revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked(credID)
+		return h.devtok.devices.Revoked(credID)
 	})
 	unblock()
 
@@ -160,11 +161,11 @@ func TestPushPrefsUpdateInFlightDuringRevocationDoesNotResurrectDevice(t *testin
 	go func() {
 		defer close(revokeDone)
 		_, _ = store.RevokeDeviceToken(context.Background(), credID)
-		h.revoked(credID)
+		h.devtok.devices.RevokeCredential(credID, h.revocationDeps())
 	}()
 
 	waitUntil(t, "revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked(credID)
+		return h.devtok.devices.Revoked(credID)
 	})
 	unblock()
 
@@ -207,11 +208,11 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 		revokeOnce1.Do(func() {
 			go func() {
 				defer close(revokeDone1)
-				h.revoked(credID)
+				h.devtok.devices.RevokeCredential(credID, h.revocationDeps())
 			}()
 		})
 		waitUntil(t, "credID marked revoked during UpsertDevice conflict", func() bool {
-			return h.isDeviceRevoked(credID)
+			return h.devtok.devices.Revoked(credID)
 		})
 		return db.ErrPushRegistrationConflict
 	}
@@ -245,11 +246,11 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 		revokeOnce2.Do(func() {
 			go func() {
 				defer close(revokeDone2)
-				h.revoked(credID2)
+				h.devtok.devices.RevokeCredential(credID2, h.revocationDeps())
 			}()
 		})
 		waitUntil(t, "credID2 marked revoked during SetDevicePrefs conflict", func() bool {
-			return h.isDeviceRevoked(credID2)
+			return h.devtok.devices.Revoked(credID2)
 		})
 		return db.ErrPushRegistrationConflict
 	}
@@ -352,7 +353,7 @@ func TestSignedOutDoesNotClobberNewerCredentialForSameDeviceID(t *testing.T) {
 // webPusher.subscribe must refuse a credential that has already been revoked.
 func TestWebPushSubscribeRejectsRevokedCredential(t *testing.T) {
 	h, _ := newPushRevokeTestHub(t)
-	h.revoked("cred_web_revoked")
+	h.devtok.devices.RevokeCredential("cred_web_revoked", h.revocationDeps())
 	err := h.push.web.Subscribe(webSub{
 		Device:     "web-1",
 		Credential: "cred_web_revoked",
@@ -419,10 +420,10 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 	revokeDone := make(chan struct{})
 	go func() {
 		defer close(revokeDone)
-		h.revoked("cred_web_inflight")
+		h.devtok.devices.RevokeCredential("cred_web_inflight", h.revocationDeps())
 	}()
 	waitUntil(t, "web revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked("cred_web_inflight")
+		return h.devtok.devices.Revoked("cred_web_inflight")
 	})
 
 	// Clear hook before releasing so rollback PutSetting proceeds cleanly.

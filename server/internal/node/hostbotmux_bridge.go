@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -100,8 +102,7 @@ func nodeHostsFor(c proto.EngineChoice, botmux bool, logf func(format string, ar
 // setting). Until one of them, botmux is not a host, so a machine turned off never runs botmux at all, not even while
 // the node starts (and no list goes to the hub meanwhile: botmuxPending). Off, botmux is no host: no new `botmux
 // observe`, no `botmux dashboard current` (one observe under way finishes, its answer dropped), and its sessions are
-// out of the next list pushed, within a second; on, they come with the next refresh. A fallback never overrides the
-// hub's word.
+// out of the next list pushed, within a second; on, they come with the next refresh. The hub's word beats a fallback.
 func (n *Node) useBotmux(on, fallback bool) {
 	n.eng.mu.Lock()
 	if n.eng.botmux != nil && (fallback || *n.eng.botmux == on) {
@@ -130,17 +131,9 @@ func (n *Node) useBotmux(on, fallback bool) {
 	}
 	// Its sessions go now, not when the hosts next answer: a refresh nobody answers (herdr not running) keeps the
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
-	n.mu.Lock()
-	n.engEpoch++
-	delete(n.hostAgents, host.Botmux)
-	for id, a := range n.agents {
-		if host.ParsePane(a.PaneID).Kind == host.Botmux {
-			delete(n.agents, id)
-			delete(n.onAgentsList, id)
-		}
-	}
-	n.revokeExitedReadonlyReportsLocked()
-	n.mu.Unlock()
+	resolved := n.resolveCodexRows(nil)
+	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
+	n.inventory.BumpGeneration(&n.outsideListGen)
 }
 
 // botmuxPending: botmux is installed and the hub has not said yet whether its sessions are listed. No list goes to
@@ -200,7 +193,7 @@ func (n *Node) botmuxOwnerSuggestions(context.Context, struct{}) (proto.BotmuxOw
 // the head) the most recently written. A session whose rollout is not found (none yet, or a CODEX_HOME / TRAE_HOME of
 // its own that this node does not know) is not listed.
 func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
-	var out map[string]string
+	out := cursor.BotmuxThreads(agents)
 	for _, kind := range []string{"codex", traexAgent} {
 		cwds := map[string]bool{}
 		var mine []host.Agent
@@ -222,11 +215,11 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			at           time.Time
 		}
 		best := map[string]hit{} // botmux id → its newest rollout
-		var pass *codexListPass
+		var pass *rolloutRound
 		var deadline time.Time
 		if kind == "codex" && n.codices != nil {
-			pass = newCodexListPass()
-			pass.index = &n.codices.index
+			pass = newListRound().rollouts
+			pass.readHomesOf(n)
 			deadline = time.Now().Add(n.codexHomeListBudget())
 		}
 		for _, home := range homes {
@@ -235,7 +228,7 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
-						failure.reason = codexHomeAbsent
+						failure.reason = codexhome.ReasonAbsent
 					}
 					pass.markHomeUnavailable(home, failure)
 					continue
@@ -269,9 +262,6 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			if kind == "codex" {
 				id = n.codexPublicID(h.home, id)
 			}
-			if out == nil {
-				out = map[string]string{}
-			}
 			out[a.PaneID] = id
 		}
 	}
@@ -294,13 +284,12 @@ func (n *Node) botmuxCodexHomes() []string {
 
 // botmuxSessionID identifies a BotMux transcript and reports whether its session can be refreshed.
 func (n *Node) botmuxSessionID(sessionID string) (id string, live bool) {
-	n.mu.Lock()
-	agent, listed := n.agents[sessionID]
+	v := n.panes.View()
+	agent, listed := v.AgentOK(sessionID)
 	pane := agent.PaneID
 	if !listed {
-		pane = n.lastPanes[sessionID]
+		pane = v.LastPane(sessionID)
 	}
-	n.mu.Unlock()
 	if ref := host.ParsePane(pane); ref.Kind == host.Botmux {
 		return ref.ID, listed && agent.AgentStatus != proto.StatusOffline
 	}
@@ -400,7 +389,7 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 		mu.Lock()
 		defer mu.Unlock()
 		n.mu.Lock()
-		watched := n.watches[w.id] == w
+		watched := n.watchBook.ActiveValue(w.id) == w
 		n.mu.Unlock()
 		current, live := n.botmuxSessionID(w.id)
 		if !watched || w.ctx.Err() != nil || !live || current != bmxSID {

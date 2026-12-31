@@ -56,6 +56,7 @@ func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
 	}
 	h := n.runtimes.add(nil)
 	h.ready, h.hello.Runtime, h.pid = true, agyRuntimeID, 100
+	saidHello(h)
 	s := proto.Session{SessionID: agyAgent + "-" + agyTestID, Status: proto.StatusDone,
 		Background: []proto.BackgroundTask{
 			{ID: agyTestID + "/task-1", Kind: "shell", StartedAt: at},
@@ -137,12 +138,12 @@ func TestAgyBackgroundSessionListMerge(t *testing.T) {
 	logPath := filepath.Join(dir, "brain", agyTestID, ".system_generated", "tasks", "task-1.log")
 	logURI := agyBackgroundLogURI(logPath)
 	agyTestFile(t, dir, agyTestID, `{"step_index":0,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule"}]}`+"\n"+
-		agyBackgroundStep(1, "RUNNING", stamp, 1, "Cron: */30 * * * * Check status", logURI))
+		agyBackgroundStep(1, "RUNNING", stamp, 1, "Timer: 2h, Prompt: Check status", logURI))
 
 	const sid = "agy-" + agyTestID
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 	runtimeHost := &RuntimeHost{reg: n.runtimes}
 	setRuntimeRow := func(status, backgroundField string) {
 		t.Helper()
@@ -153,7 +154,7 @@ func TestAgyBackgroundSessionListMerge(t *testing.T) {
 	setRuntimeRow(proto.StatusIdle, "background")
 	rows := listed(t, n)
 	acp := rows[sid]
-	if len(acp.Background) != 1 || acp.Background[0].Kind != "monitor" || acp.Background[0].OutputFile != logPath ||
+	if !acp.BackgroundWaiting || len(acp.Background) != 1 || acp.Background[0].Kind != "monitor" || acp.Background[0].OutputFile != logPath ||
 		len(acp.BackgroundEnded()) != 1 || acp.BackgroundEnded()[0].Kind != "workflow" || acp.BackgroundEnded()[0].OutputFile != "" {
 		t.Fatalf("ACP fields after normalization: %+v / %+v", acp.Background, acp.BackgroundEnded())
 	}
@@ -169,7 +170,7 @@ func TestAgyBackgroundSessionListMerge(t *testing.T) {
 	if _, duplicate := rows[sid]; duplicate || row.Model != "gemini-test" || len(row.Background) != 1 || row.Background[0].Kind != "monitor" || row.Loop != nil {
 		t.Fatalf("live pane merge: pane=%+v, duplicate=%v", row, duplicate)
 	}
-	if row.Background[0].OutputFile != logPath || len(row.BackgroundEnded()) != 1 || row.BackgroundEnded()[0].OutputFile != "" {
+	if !row.BackgroundWaiting || row.Background[0].OutputFile != logPath || len(row.BackgroundEnded()) != 1 || row.BackgroundEnded()[0].OutputFile != "" {
 		t.Fatalf("pane did not keep projected tasks with verified logs: %+v / %+v", row.Background, row.BackgroundEnded())
 	}
 
@@ -200,7 +201,7 @@ func TestAgyPaneKeepsCompanionBackgroundAfterRewind(t *testing.T) {
 	seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyTestID))
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 
 	companion := proto.Session{SessionID: agyAgent + "-" + agyTestID, Status: proto.StatusIdle, Cwd: home}
 	companion.Background = []proto.BackgroundTask{{ID: kept, Kind: "monitor", StartedAt: now}}

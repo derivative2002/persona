@@ -45,6 +45,7 @@ func attributeChat(c *Chat, src Source) error {
 
 // Engine runs the pipeline: archive, compress, evolve, tag, prune (docs/assistant/knowledge.md).
 type Engine struct {
+	ArchiveFence func() []ArchiveExclusion
 	// Changed is installed on Store by ObserveChanges before the pipeline starts.
 	Changed func(Change)
 	// MineObserved reports only owner identity metadata, never message contents.
@@ -134,6 +135,8 @@ type Engine struct {
 	// read now, under which nothing is pruned). A nil func means no selection at all: everything is kept for
 	// TextDays, as before it.
 	Selection func() *Selection
+	// ConsentSelection bypasses the daily outage cache for history operations.
+	ConsentSelection func() *Selection
 
 	// failed: attachment downloads that failed this run (logged once per chat); atomic, as a history import
 	// (WriteHistory) may download while the archive runs.
@@ -151,6 +154,9 @@ type Engine struct {
 	// hub's settings changed), so they carry over (#4247); nil: the engine's own.
 	Retries    *Retries
 	ownRetries Retries
+
+	// Project refresh skips unchanged files. The journal remains authoritative after a restart.
+	summaryScans map[string]fileTime // guarded by Store.applyMu
 
 	// itemAliasScanNext throttles the background scan for hollow duplicate aliases (items_alias_dedup.go).
 	itemAliasScanMu   sync.Mutex
@@ -178,6 +184,7 @@ type Retries struct {
 	topics     retrySet // sources whose distill call failed ("<kind>/<id>") and topics whose merge failed ("topics/<slug>")
 	recordings retrySet // recordings whose summary failed, by id (SummarizeRecordings)
 	items      retrySet // documents, meetings and events whose tagging batch failed ("<kind>/<id>", TagItems)
+	docTitles  retrySet // documents whose connector DocTitle lookup returned empty (FillCollectDocTitles)
 }
 
 func (e *Engine) retries() *Retries {
@@ -441,7 +448,7 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	if cur.LastAt.IsZero() {
 		cur.LastAt = listed
 	}
-	if err := e.Store.PutChat(cur); err != nil {
+	if err := e.Store.putArchivedChat(cur); err != nil {
 		e.Store.chatMu.Unlock()
 		return err
 	}

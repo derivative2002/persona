@@ -121,16 +121,49 @@ func rapidApproxEqual(a, b float64) bool {
 	return math.Abs(a-b) <= 1e-9*scale
 }
 
+func rapidLocalDateStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	y, m, d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	ty, tm, td := t.Date()
+	if ty != y || tm != m || td != d {
+		target := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		got := time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC)
+		start, end := t.ZoneBounds()
+		if got.Before(target) && !end.IsZero() {
+			return end.In(loc)
+		}
+		if got.After(target) && !start.IsZero() {
+			sy, sm, sd := start.In(loc).Date()
+			if !time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC).Before(target) {
+				return start.In(loc)
+			}
+		}
+		return t
+	}
+	if start, _ := t.ZoneBounds(); !start.IsZero() {
+		sy, sm, sd := start.In(loc).Date()
+		if sy == y && sm == m && sd == d {
+			prev := start.Add(-time.Nanosecond).In(loc)
+			if py, pm, pd := prev.Date(); py == y && pm == m && pd == d {
+				_, prevOff := prev.Zone()
+				_, curOff := t.Zone()
+				if earlier := t.Add(time.Duration(curOff-prevOff) * time.Second); earlier.Year() == y && earlier.Month() == m && earlier.Day() == d {
+					return earlier
+				}
+			}
+		}
+	}
+	return t
+}
+
 func rapidDailyBounds(now time.Time, loc *time.Location) (time.Time, time.Time) {
-	t := now.In(loc)
-	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 0, 1)
+	y, m, d := now.In(loc).Date()
+	return rapidLocalDateStart(y, m, d, loc), rapidLocalDateStart(y, m, d+1, loc)
 }
 
 func rapidMonthlyBounds(now time.Time, loc *time.Location) (time.Time, time.Time) {
-	t := now.In(loc)
-	start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 1, 0)
+	y, m, _ := now.In(loc).Date()
+	return rapidLocalDateStart(y, m, 1, loc), rapidLocalDateStart(y, m+1, 1, loc)
 }
 
 func rapidNormalizeSafety(mode assistantwire.BudgetMode, maxCostUSD float64) (assistantwire.BudgetMode, float64) {
@@ -205,12 +238,34 @@ type rapidModelWindow struct {
 	cacheWriteTokens int64
 	totalTokens      int64
 	estimatedCostUSD float64
+	costComp         float64
 	breached         bool
 	breachMetric     string
 	ownerNotified    bool
 	ownerNotifiedAt  *time.Time
 	inflightCalls    int64
 	inflightGen      uint64
+}
+
+func (w *rapidModelWindow) addCost(delta float64) {
+	if delta <= 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return
+	}
+	t := w.estimatedCostUSD + delta
+	if math.Abs(w.estimatedCostUSD) >= math.Abs(delta) {
+		w.costComp += (w.estimatedCostUSD - t) + delta
+	} else {
+		w.costComp += (delta - t) + w.estimatedCostUSD
+	}
+	w.estimatedCostUSD = t
+}
+
+func (w rapidModelWindow) costUSD() float64 {
+	return w.estimatedCostUSD + w.costComp
+}
+
+func rapidCostLimitReached(used, limit float64) bool {
+	return used > 0 && limit > 0 && used >= limit*(1-1e-15)
 }
 
 func (w rapidModelWindow) snapshot() assistantwire.SpendingCapWindowUsage {
@@ -226,7 +281,7 @@ func (w rapidModelWindow) snapshot() assistantwire.SpendingCapWindowUsage {
 		CacheReadTokens:  w.cacheReadTokens,
 		CacheWriteTokens: w.cacheWriteTokens,
 		TotalTokens:      w.totalTokens,
-		EstimatedCostUSD: w.estimatedCostUSD,
+		EstimatedCostUSD: w.costUSD(),
 		Breached:         w.breached,
 		BreachMetric:     w.breachMetric,
 		OwnerNotified:    w.ownerNotified,
@@ -304,7 +359,7 @@ func (m *rapidModel) clearSafety() {
 
 func (m *rapidModel) evalSafety(now time.Time) bool {
 	if m.policy.Enabled || m.safetyMode == assistantwire.BudgetModeOff || m.safetyDailyUSD <= 0 ||
-		m.daily.estimatedCostUSD < m.safetyDailyUSD {
+		!rapidCostLimitReached(m.daily.costUSD(), m.safetyDailyUSD) {
 		m.clearSafety()
 		return false
 	}
@@ -333,7 +388,7 @@ func (m *rapidModel) rollover(now time.Time) {
 }
 
 func (m *rapidModel) checkExceeded(w *rapidModelWindow, cfg assistantwire.SpendingCapWindowConfig, includeInflight bool) (string, bool) {
-	if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && w.estimatedCostUSD >= *cfg.MaxCostUSD {
+	if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && rapidCostLimitReached(w.costUSD(), *cfg.MaxCostUSD) {
 		return assistantwire.SpendingCapMetricCostUSD, true
 	}
 	if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 && w.totalTokens >= *cfg.MaxTokens {
@@ -369,7 +424,7 @@ func (m *rapidModel) buildExceeded(w *rapidModelWindow, cfg assistantwire.Spendi
 		action:    rapidFirstNonEmpty(action, assistantwire.SpendingCapActionStop),
 		resetsAt:  w.resetsAt,
 		source:    source,
-		usedCost:  w.estimatedCostUSD,
+		usedCost:  w.costUSD(),
 		usedTok:   w.totalTokens,
 		usedCalls: w.calls,
 	}
@@ -392,7 +447,7 @@ func (m *rapidModel) buildNotice(w *rapidModelWindow, cfg assistantwire.Spending
 		ResetsAt:    w.resetsAt,
 		Metric:      metric,
 		Action:      rapidFirstNonEmpty(m.policy.Action, assistantwire.SpendingCapActionStop),
-		UsedCostUSD: w.estimatedCostUSD,
+		UsedCostUSD: w.costUSD(),
 		UsedTokens:  w.totalTokens,
 		UsedCalls:   w.calls,
 		Source:      source,
@@ -501,7 +556,7 @@ func (m *rapidModel) recordModel(now time.Time, modelName, source string, usage 
 		w.cacheReadTokens += crTok
 		w.cacheWriteTokens += cwTok
 		w.totalTokens += total
-		w.estimatedCostUSD += cost
+		w.addCost(cost)
 	}
 	add(&m.daily)
 	add(&m.monthly)
@@ -540,7 +595,7 @@ func (m *rapidModel) recordAgentUsage(now time.Time, modelName, agent string, in
 		w.cacheReadTokens += crTok
 		w.cacheWriteTokens += cwTok
 		w.totalTokens += total
-		w.estimatedCostUSD += cost
+		w.addCost(cost)
 	}
 	add(&m.daily)
 	add(&m.monthly)
@@ -1046,7 +1101,7 @@ func (h *rapidLimiterHarness) predictedAdmissionBlocked(priority string) bool {
 	snap := h.lastSnap
 	if !p.Enabled {
 		if h.safetyMode == assistantwire.BudgetModeEnforce && h.safetyUSD > 0 &&
-			snap.Daily.EstimatedCostUSD >= h.safetyUSD && priority != assistantwire.SpendingCapPriorityP0 {
+			rapidCostLimitReached(snap.Daily.EstimatedCostUSD, h.safetyUSD) && priority != assistantwire.SpendingCapPriorityP0 {
 			return true
 		}
 		return false
@@ -1066,7 +1121,7 @@ func (h *rapidLimiterHarness) predictedAdmissionBlocked(priority string) bool {
 		return n
 	}
 	exceeded := func(w assistantwire.SpendingCapWindowUsage, cfg assistantwire.SpendingCapWindowConfig, window string) bool {
-		if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && w.EstimatedCostUSD >= *cfg.MaxCostUSD {
+		if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && rapidCostLimitReached(w.EstimatedCostUSD, *cfg.MaxCostUSD) {
 			return true
 		}
 		if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 && w.TotalTokens >= *cfg.MaxTokens {
@@ -1140,7 +1195,7 @@ func (h *rapidLimiterHarness) begin(tb rapid.TB, priority, callerSource, route, 
 	}
 	predicted := h.predictedAdmissionBlocked(priority)
 	preSafetyTripping := !h.model.policy.Enabled && h.safetyUSD > 0 &&
-		h.lastSnap.Daily.EstimatedCostUSD >= h.safetyUSD
+		rapidCostLimitReached(h.lastSnap.Daily.EstimatedCostUSD, h.safetyUSD)
 	mark := h.noticeMark()
 	finish, err := h.lim.BeginModelCall(ctx, modelName, route)
 	now := h.clk.Now()
@@ -1531,6 +1586,15 @@ func (s *rapidWindowStore) LoadSpendCapWindow(_ context.Context, window string, 
 	k := rapidStoreKey(window, start)
 	u, ok := s.rows[k]
 	return u, s.updated[k], ok, nil
+}
+
+func (s *rapidWindowStore) UpsertSpendCapWindows(ctx context.Context, windows []assistantwire.SpendingCapWindowUsage, _ int64) error {
+	for _, u := range windows {
+		if err := s.UpsertSpendCapWindow(ctx, u); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *rapidWindowStore) UpsertSpendCapWindow(_ context.Context, u assistantwire.SpendingCapWindowUsage) error {
@@ -4061,5 +4125,102 @@ func TestRapidLimiterResetInflightGenerationRegression(t *testing.T) {
 			t.Fatalf("ABA: snapshot after B ran = daily=%+v monthly=%+v", snap.Daily, snap.Monthly)
 		}
 		rapidProbeInflightClean(t, lim, snap)
+	})
+}
+
+func TestRapidCalendarBoundsAcrossMidnightDST(t *testing.T) {
+	t.Parallel()
+
+	type zoneAnchor struct {
+		zone   string
+		anchor time.Time
+	}
+	cases := []zoneAnchor{
+		{"America/Havana", time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC)},
+		{"America/Havana", time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC)},
+		{"America/Asuncion", time.Date(2023, 10, 1, 4, 0, 0, 0, time.UTC)},
+		{"America/Asuncion", time.Date(2023, 11, 1, 3, 0, 0, 0, time.UTC)},
+		{"America/Santiago", time.Date(2026, 4, 5, 3, 0, 0, 0, time.UTC)},
+		{"America/Santiago", time.Date(2026, 9, 6, 4, 0, 0, 0, time.UTC)},
+		{"America/Sao_Paulo", time.Date(2018, 11, 4, 3, 0, 0, 0, time.UTC)},
+		{"Asia/Beirut", time.Date(2026, 3, 29, 0, 0, 0, 0, time.UTC)},
+		{"Pacific/Apia", time.Date(2011, 12, 30, 10, 0, 0, 0, time.UTC)},
+		{"America/New_York", time.Date(2026, 3, 8, 7, 0, 0, 0, time.UTC)},
+		{"UTC", time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	locs := make([]*time.Location, len(cases))
+	for i, c := range cases {
+		locs[i] = rapidLoadLocation(t, c.zone)
+	}
+
+	rapid.Check(t, func(t *rapid.T) {
+		idx := rapid.IntRange(0, len(cases)-1).Draw(t, "case_idx")
+		loc := locs[idx]
+		offsetMin := rapid.IntRange(-48*60, 48*60).Draw(t, "offset_min")
+		offsetSec := rapid.IntRange(0, 59).Draw(t, "offset_sec")
+		now := cases[idx].anchor.Add(time.Duration(offsetMin)*time.Minute + time.Duration(offsetSec)*time.Second).In(loc)
+
+		clock := now
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return clock }),
+			spendcap.WithLocation(func() *time.Location { return loc }),
+		)
+		snap := lim.Snapshot()
+		dStart, dEnd := snap.Daily.PeriodStart, snap.Daily.ResetsAt
+		mStart, mEnd := snap.Monthly.PeriodStart, snap.Monthly.ResetsAt
+
+		if now.Before(dStart) || !now.Before(dEnd) {
+			t.Fatalf("%s now=%s outside daily [%s, %s)", cases[idx].zone, now, dStart, dEnd)
+		}
+		ny, nm, nd := now.In(loc).Date()
+		dy, dm, dd := dStart.In(loc).Date()
+		if dy != ny || dm != nm || dd != nd {
+			t.Fatalf("%s daily start %s has date %04d-%02d-%02d, want %04d-%02d-%02d",
+				cases[idx].zone, dStart.In(loc), dy, dm, dd, ny, nm, nd)
+		}
+		py, pm, pd := dStart.Add(-time.Nanosecond).In(loc).Date()
+		if py == dy && pm == dm && pd == dd {
+			t.Fatalf("%s daily start %s is not earliest instant of %04d-%02d-%02d",
+				cases[idx].zone, dStart.In(loc), dy, dm, dd)
+		}
+
+		if now.Before(mStart) || !now.Before(mEnd) {
+			t.Fatalf("%s now=%s outside monthly [%s, %s)", cases[idx].zone, now, mStart, mEnd)
+		}
+		my, mm, _ := mStart.In(loc).Date()
+		if my != ny || mm != nm {
+			t.Fatalf("%s monthly start %s has month %04d-%02d, want %04d-%02d",
+				cases[idx].zone, mStart.In(loc), my, mm, ny, nm)
+		}
+		pmy, pmm, _ := mStart.Add(-time.Nanosecond).In(loc).Date()
+		if pmy == my && pmm == mm {
+			t.Fatalf("%s monthly start %s is not earliest instant of %04d-%02d",
+				cases[idx].zone, mStart.In(loc), my, mm)
+		}
+
+		// Contiguous partitioning: next period starts exactly where this period resets.
+		clock = dEnd
+		nextDay := lim.Snapshot().Daily
+		if !nextDay.PeriodStart.Equal(dEnd) {
+			t.Fatalf("%s daily partition gap/overlap: end=%s next.start=%s", cases[idx].zone, dEnd, nextDay.PeriodStart)
+		}
+		clock = mEnd
+		nextMonth := lim.Snapshot().Monthly
+		if !nextMonth.PeriodStart.Equal(mEnd) {
+			t.Fatalf("%s monthly partition gap/overlap: end=%s next.start=%s", cases[idx].zone, mEnd, nextMonth.PeriodStart)
+		}
+
+		// Calls at start and 1s before reset stay in the same daily window without resetting.
+		clock = dStart
+		sameDayLim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return clock }),
+			spendcap.WithLocation(func() *time.Location { return loc }),
+		)
+		_ = sameDayLim.AdmitAgentRun(context.Background(), "m1", "test")
+		clock = dEnd.Add(-time.Second)
+		_ = sameDayLim.AdmitAgentRun(context.Background(), "m1", "test")
+		if got := sameDayLim.Snapshot().Daily.Calls; got != 2 {
+			t.Fatalf("%s same-day calls across [%s, %s) = %d, want 2", cases[idx].zone, dStart, dEnd, got)
+		}
 	})
 }

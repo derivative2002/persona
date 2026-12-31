@@ -14,6 +14,7 @@ import (
 
 type Translator struct {
 	pending          atomic.Pointer[firstOutput]
+	compact          atomic.Pointer[compactWait]
 	busy, apiPending bool            // apiPending: main-thread request waits; start preserves it, explicit local commands clear
 	toolPending      map[string]bool // tool_use ids still waiting for their tool_result; the turn is not idle
 	awaitingModel    bool            // the main thread's next output is due (last tool returned, or only thinking written so far)
@@ -95,6 +96,14 @@ func (t *Translator) Row(line []byte) []map[string]any {
 		blocks := r.blocks()
 		for _, b := range blocks {
 			text := strings.TrimSpace(b.Text)
+			if b.Type == "text" && (strings.HasPrefix(text, "<command-name>/compact</command-name>") || isCompactCommandText(text)) {
+				if w := t.compact.Load(); w != nil {
+					if !w.accepts(r.Timestamp) {
+						return nil
+					}
+					w.command = true
+				}
+			}
 			// A local command starts no model request of its own; discard an earlier turn's stale request.
 			if b.Type == "text" && (strings.HasPrefix(text, "<command-name>/") || text == "/compact" || strings.HasPrefix(text, "/compact ")) {
 				at, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
@@ -151,6 +160,9 @@ func (t *Translator) Row(line []byte) []map[string]any {
 		t.observePrompt(line, &r)
 	case "assistant":
 		at, _ := time.Parse(time.RFC3339Nano, r.Timestamp)
+		if w := t.compact.Load(); w != nil && !w.command && r.APIError {
+			return nil // transient upstream failure while the command retries
+		}
 		if r.APIError && !r.Meta {
 			t.releasePrompt(at)
 			t.awaitingModel = false
@@ -219,6 +231,9 @@ func (t *Translator) Row(line []byte) []map[string]any {
 	case "system":
 		switch r.Subtype {
 		case "compact_boundary":
+			if w := t.compact.Load(); w != nil && (!w.accepts(r.Timestamp) || !t.finishCompact(w)) {
+				return nil // stale boundaries must not reach the node either
+			}
 			return []map[string]any{{"type": "system", "subtype": "compact_boundary", "compact_metadata": map[string]any{"post_tokens": r.Compact.Post}}}
 		case "turn_duration":
 			return t.end(t.lastText, t.apiError, r.Timestamp)
@@ -243,6 +258,9 @@ func (t *Translator) end(text string, failed bool, timestamp string) []map[strin
 	at, _ := time.Parse(time.RFC3339Nano, timestamp)
 	t.releasePrompt(at)
 	if !t.busy {
+		return nil
+	}
+	if w := t.compact.Load(); w != nil && (!w.command || !w.accepts(timestamp) || !t.finishCompact(w)) {
 		return nil
 	}
 	t.busy, t.apiPending, t.apiRequestAt, t.awaitingModel, t.idleSettled = false, false, time.Time{}, false, false
@@ -280,6 +298,9 @@ func (t *Translator) undeliverable(note string) []map[string]any {
 // receipt of one that a Stop cancelled says so already. That fails nothing: it ends the turn the node expects of the
 // message, and a turn under way keeps its own outcome.
 func (t *Translator) Undelivered(err error, count int) []map[string]any {
+	if errors.Is(err, errCompactTimeout) {
+		return append(t.start(), t.end(err.Error(), true, "")...)
+	}
 	if errors.Is(err, ErrInputStopped) {
 		if t.busy {
 			return nil
@@ -287,6 +308,10 @@ func (t *Translator) Undelivered(err error, count int) []map[string]any {
 		return append(t.start(), t.end("Request interrupted by user", false, "")...)
 	}
 	note := "Interactive Claude Code did not get your message (" + err.Error() + "). Send it again."
+	if errors.Is(err, errCompactRetired) {
+		// The watcher is exiting. No later idle event can flush a deferred error.
+		return append(t.start(), t.end(note, true, "")...)
+	}
 	if count > 1 {
 		note = fmt.Sprintf("Interactive Claude Code did not get your last %d messages (%v). Send them again.", count, err)
 	}

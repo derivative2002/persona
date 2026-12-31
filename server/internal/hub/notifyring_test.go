@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -89,22 +90,17 @@ func ringAlert(h *Hub, title string) {
 }
 
 func ringPending(h *Hub, ixs ...proto.Interaction) {
-	f := &h.reported
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.interactions == nil {
-		f.interactions = map[string]proto.Interaction{}
-	}
 	for _, ix := range ixs {
-		f.interactions[ix.ID] = ix
+		_, _, _ = h.reported.cards.Announce(ix)
 	}
 }
 
 func ringResolve(h *Hub, id string) {
-	f := &h.reported
-	f.mu.Lock()
-	delete(f.interactions, id)
-	f.mu.Unlock()
+	owner := ""
+	if ix, ok := h.reported.cards.Find(id); ok {
+		owner = ix.Manager
+	}
+	_, _ = h.reported.cards.Resolve(owner, id, time.Time{})
 }
 
 // A question asked and a turn finished while the phone's socket was down reach it after its next client_hello, as
@@ -381,7 +377,7 @@ func TestNotifyRingRemembersOnlyTheDevicesThatTakeIt(t *testing.T) {
 	if remembered("device-1") {
 		t.Fatal("a hello without ws_notify kept the device")
 	}
-	h.revoked("device-2")
+	h.devtok.devices.RevokeCredential("device-2", h.revocationDeps())
 	if remembered("device-2") {
 		t.Fatal("revoking the credential kept its ring")
 	}
