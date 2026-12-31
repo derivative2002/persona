@@ -1348,3 +1348,99 @@ func TestPlacementBlockedTerminalWaitsForRecovery(t *testing.T) {
 	e.s.sweepPendingPlacement(ctx)
 	fallbackStartedOn(t, e, id, "linux-idle")
 }
+
+// enableSlowCandidate sets the slow-candidate policy and the assign RPC budget the way the queue reads them.
+func enableSlowCandidate(e *placementTestEnv, probeMS, cooldownSec, maxCand int) {
+	on := true
+	cfg := AdmissionSettings{Enabled: &on, SlowCandidateBackoff: &assistantwire.SlowCandidateBackoffConfig{
+		Enabled: true, ProbeTimeoutMS: probeMS, CooldownSeconds: cooldownSec, MaxCandidates: maxCand,
+	}}
+	_ = e.store.PutSetting(context.Background(), admissionSettingsKey, cfg)
+	e.s.admission.cached, e.s.admission.at = &cfg, time.Now()
+	e.s.placementSched.assignRPCBudget, e.s.placementSched.now = time.Second, func() time.Time { return time.Now().UTC() }
+}
+
+func TestPlacementSlowCandidateSkipsBlockedTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newPlacementTestEnv(t)
+		enableSlowCandidate(e, 250, 45, 0)
+		e.s.devs = placementHerdrDevices{e.d}
+		hub := e.f.Hub.(*fakeHub)
+		hub.mu.Lock()
+		for i := range hub.devices {
+			if hub.devices[i].ID == "linux-idle" {
+				hub.devices[i].Engine = proto.EngineHerdr
+			}
+		}
+		hub.mu.Unlock()
+		hub.answerNode("herdr.server.status", func(machine string, _ json.RawMessage) (any, error) {
+			if machine == "linux-idle" {
+				return map[string]bool{"known": true, "running": false, "start_blocked": true}, nil
+			}
+			return map[string]bool{"known": true, "running": true}, nil
+		})
+		planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
+		e.s.sweepPendingPlacement(context.Background())
+		synctest.Wait()
+		p := fallbackStartedOn(t, e, planID, "hub-1")
+		if hits := placementAuditHitKeys(t, p.Tasks[0].Placement, "linux-idle"); !slices.Contains(hits, placementHerdrUnavailable) {
+			t.Fatalf("linux-idle audit hits = %v, want %s", hits, placementHerdrUnavailable)
+		}
+		if n := e.s.placementSched.cooldowns.Len(); n != 0 {
+			t.Fatalf("cooldowns = %d, want 0 after a confirmed refusal", n)
+		}
+	})
+}
+
+func TestPlacementSlowCandidateHerdrProbeHonorsStage1Deadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newPlacementTestEnv(t)
+		enableSlowCandidate(e, 250, 45, 0)
+		e.s.devs = placementHerdrDevices{e.d}
+		hub := e.f.Hub.(*fakeHub)
+		hub.mu.Lock()
+		for i := range hub.devices {
+			if hub.devices[i].ID == "linux-idle" {
+				hub.devices[i].Engine = proto.EngineHerdr
+			}
+		}
+		hub.mu.Unlock()
+		var mu sync.Mutex
+		calls := 0
+		hub.beforeNodeCall("herdr.server.status", func(ctx context.Context, c DeviceCall) error {
+			if c.Device != "linux-idle" {
+				return nil
+			}
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			if n > 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		})
+		hub.answerNode("herdr.server.status", func(string, json.RawMessage) (any, error) {
+			return map[string]bool{"known": true, "running": true}, nil
+		})
+		var workspace []string
+		hub.beforeNodeCall("worktree.status", func(_ context.Context, c DeviceCall) error {
+			if c.Device == "linux-idle" {
+				mu.Lock()
+				workspace = append(workspace, c.Device)
+				mu.Unlock()
+			}
+			return nil
+		})
+		planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
+		e.s.sweepPendingPlacement(context.Background())
+		synctest.Wait()
+		fallbackStartedOn(t, e, planID, "hub-1")
+		mu.Lock()
+		defer mu.Unlock()
+		if len(workspace) != 0 {
+			t.Fatalf("linux-idle workspace prepared after the stage1 deadline: %v", workspace)
+		}
+	})
+}
