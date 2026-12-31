@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 	"time"
 
@@ -15,59 +14,21 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// AgentToolNames returns the knowledge tools exposed to linked worker Agents.
-func AgentToolNames() []string {
-	return []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead}
-}
-
-// IsPrivateTool reports whether name is a knowledge tool that guest sessions must never see or call.
-func IsPrivateTool(name string) bool {
-	return IsFolderTool(name) || slices.Contains(AgentToolNames(), name)
-}
-
-// AllowsDestination reports whether machine may receive owner knowledge rules and searches.
-func (c *Component) AllowsDestination(ctx context.Context, machine string, pending bool, workMachines []string, same func(string, string) bool) bool {
-	return machine != "" && c.On(ctx) && !pending && !slices.ContainsFunc(workMachines, func(work string) bool { return same(machine, work) })
-}
-
-// AppendDispatchedAgentNotes resolves optional device/named inputs, applies caller guest/visitor
-// and destination checks, and appends matching agent-notes when enabled.
-func (c *Component) AppendDispatchedAgentNotes(
-	ctx context.Context,
-	enabled bool,
-	m assistantwire.Device,
-	resolveDevice func() (assistantwire.Device, bool),
-	destination func(string) bool,
-	visitor func() string,
-	guestCheck func() (bool, error),
-	cwd, project string,
-	hasNamed bool,
-	named []string,
-	resolveNamed func() []string,
-	budget int,
-	lookup time.Duration,
-	prompt string,
-) string {
-	if !enabled || (visitor != nil && visitor() != "") {
-		return prompt
+// AllowOwnerContext reports whether a task may receive owner-scoped working rules or narrative context.
+// It fails closed on guest sessions, visitor trees, persisted Visitor() flags, outward origins, or unreadable origin state.
+func AllowOwnerContext(guest bool, visitor string, convs []string, notOwner func(string) (bool, bool)) bool {
+	if guest || visitor != "" {
+		return false
 	}
-	if guestCheck != nil {
-		if guest, err := guestCheck(); err != nil || guest {
-			return prompt
+	for _, conv := range convs {
+		if conv == "" {
+			continue
+		}
+		if nonOwner, known := notOwner(conv); nonOwner || !known {
+			return false
 		}
 	}
-	if m.ID == "" && resolveDevice != nil {
-		if resolved, ok := resolveDevice(); ok {
-			m = resolved
-		}
-	}
-	if !destination(m.ID) {
-		return prompt
-	}
-	if !hasNamed && resolveNamed != nil {
-		named = resolveNamed()
-	}
-	return c.AppendAgentNotes(ctx, m, cwd, project, named, budget, lookup, prompt)
+	return true
 }
 
 func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device, cwd, project string, named []string, budget int, lookup time.Duration, prompt string) string {

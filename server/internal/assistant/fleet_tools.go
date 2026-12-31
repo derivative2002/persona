@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
@@ -290,10 +291,10 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, s.inboxReadTools(ctx, machine, session, false)...)
 			tools = append(tools, s.webPublish.port.AgentDiscoveryTools(ctx, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
-		cfg := s.a2aConfig(ctx)
-		_, hasA2A := s.a2aStore()
-		if hasA2A == nil && (session == "" && s.a2aMachineAllowed(ctx, cfg, s.canonical(machine)) ||
-			s.a2aToolAllowed(ctx, cfg, a2aRef{s.canonical(machine), session})) {
+		cfg := s.a2aHop.A2AConfig(ctx)
+		_, hasA2A := s.a2aHop.A2AStore()
+		if hasA2A == nil && (session == "" && s.a2aHop.A2AMachineAllowed(ctx, cfg, s.canonical(machine)) ||
+			s.a2aHop.A2AToolAllowed(ctx, cfg, a2ahop.Ref{s.canonical(machine), session})) {
 			tools = append(tools, toolsNamed(assistantwire.A2AToolNames)...)
 			if !assistant && s.laneAgent(ctx, machine, session) {
 				tools = append(tools, toolsNamed([]string{assistantwire.ResourceLaneTool})...)
@@ -315,7 +316,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if s.ext != nil {
 		tools = slices.DeleteFunc(tools, func(t proto.Tool) bool { return !s.ext.ConnectorTool(t.Name) })
 	}
-	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return knowledge.IsPrivateTool(t.Name) }), nil
+	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 }
 
 // guestRefuses refuses a guest conversation's call of a tool it was not given (and any call of one the hub cannot
@@ -331,7 +332,7 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 		return proto.TextResult("tool unavailable for the moment: "+name, true), true
 	case !guest && guestHint:
 		return proto.TextResult("unknown tool "+name, true), true
-	case guest && (knowledge.IsPrivateTool(name) || !slices.Contains(allowed, name)):
+	case guest && (isPrivateKnowledgeTool(name) || !slices.Contains(allowed, name)):
 		return proto.TextResult("unknown tool "+name, true), true
 	}
 	if guest {
@@ -437,7 +438,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.toolSecretStoreFor(ctx, machine, session, args, assistant)
 	}
 	if assistantwire.IsA2ATool(name) {
-		return s.a2aTool(toolscope.Caller(ctx, assistant), a2aRef{s.canonical(machine), session}, name, args)
+		return s.a2aTool(toolscope.Caller(ctx, assistant), a2ahop.Ref{s.canonical(machine), session}, name, args)
 	}
 	if name == fileTransferTool { // Agents' and assistant conversations' alike (file_transfer.go)
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
