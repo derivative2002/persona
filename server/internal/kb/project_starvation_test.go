@@ -256,7 +256,7 @@ func TestRefreshProjectsMissingTimeStarvation(t *testing.T) {
 	if !projectStarved(p, now, every) {
 		t.Fatal("a project waiting projectStarveAfter cooldowns from its update was not starved")
 	}
-	untimed := &Project{Slug: "untimed"}
+	untimed := &Project{Slug: "untimed", Name: "Project untimed", Kind: "long", Status: "active", Dirty: true}
 	if !projectStarved(untimed, now, every) {
 		t.Fatal("a project with no recorded time at all was not starved at once")
 	}
@@ -269,11 +269,8 @@ func TestRefreshProjectsMissingTimeStarvation(t *testing.T) {
 	if err := e.Store.putEntity(KindProject, "untimed", untimed, &untimed.Tagging, false); err != nil {
 		t.Fatal(err)
 	}
-	untimed = mustProject(t, e, "untimed")
-	untimed.Dirty = true
-	untimed.Updated = time.Time{}
-	if err := e.Store.putEntity(KindProject, "untimed", untimed, &untimed.Tagging, false); err != nil {
-		t.Fatal(err)
+	if !projectWaitStart(mustProject(t, e, "untimed")).IsZero() {
+		t.Fatal("the stored untimed project did not read back with all times zero")
 	}
 	if n := e.RefreshProjects(ctx, 1); n != 1 {
 		t.Fatalf("RefreshProjects = %d, want 1", n)
@@ -299,7 +296,7 @@ func TestProjectRefreshBeforeStrictWeakOrder(t *testing.T) {
 		{Slug: "future", Relevance: 10, RewrittenAt: now.Add(every), Created: past},
 		{Slug: "due-high", Relevance: 90, RewrittenAt: due, Created: past},
 		{Slug: "due-low", Relevance: 10, RewrittenAt: due, Created: past},
-		{Slug: "tie-older-rewrite", Relevance: 50, RewrittenAt: now.Add(-2 * every), Created: past},
+		{Slug: "tie-older-rewrite", Relevance: 50, RewrittenAt: now.Add(-3 * every / 2), Created: past},
 		{Slug: "tie-newer-rewrite", Relevance: 50, RewrittenAt: now.Add(-every), Created: past},
 		{Slug: "tie-older-created", Relevance: 50, RewrittenAt: now.Add(-every / 2), Created: past.Add(-24 * time.Hour)},
 		{Slug: "tie-newer-created", Relevance: 50, RewrittenAt: now.Add(-every / 2), Created: past},
@@ -338,6 +335,9 @@ func TestProjectRefreshBeforeStrictWeakOrder(t *testing.T) {
 		{"tie-newer-created", "tie-slug-b"},
 	} {
 		a, b := projectBySlug(t, projects, pair[0]), projectBySlug(t, projects, pair[1])
+		if projectStarved(a, now, every) || projectStarved(b, now, every) {
+			t.Fatalf("tie-breaker pair %s, %s is not non-starved", a.Slug, b.Slug)
+		}
 		if !less(a, b) || less(b, a) {
 			t.Fatalf("tie-breaker did not put %s before %s", a.Slug, b.Slug)
 		}
