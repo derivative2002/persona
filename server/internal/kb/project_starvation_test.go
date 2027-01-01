@@ -217,3 +217,140 @@ func TestRefreshProjectsFutureRewriteNotStarved(t *testing.T) {
 		t.Fatal("a future rewrite time let the lower-relevance project go ahead of the higher-relevance one")
 	}
 }
+
+// Starved projects drain in order of how long they have waited (projectWaitStart, oldest first), not by relevance, so
+// a more recent starved project cannot starve an older one a second time.
+func TestRefreshProjectsStarvedDrainOldestWaitFirst(t *testing.T) {
+	ctx := context.Background()
+	clock := &pacingClock{now: pacingStart().Add(9 * time.Hour)}
+	m := &pacingModel{}
+	e := pacingEngine(t, t.TempDir(), clock, m, DefaultPacing())
+	now := clock.now
+	every := DefaultPacing().projectEvery
+	dirtyPacedProject(t, e, "older", 10, now.Add(-30*24*time.Hour), now.Add(-5*every))
+	dirtyPacedProject(t, e, "newer", 90, now.Add(-30*24*time.Hour), now.Add(-3*every))
+	dirtyPacedProject(t, e, "fresh", 95, now.Add(-30*24*time.Hour), now.Add(-every))
+	for _, want := range []string{"older", "newer"} {
+		if n := e.RefreshProjects(ctx, 1); n != 1 {
+			t.Fatalf("RefreshProjects = %d, want 1", n)
+		}
+		if p := mustProject(t, e, want); p.Dirty {
+			t.Fatalf("starved project %s did not go first", want)
+		}
+	}
+	if p := mustProject(t, e, "fresh"); !p.Dirty {
+		t.Fatal("a project that has only just come due was rewritten before starved ones")
+	}
+}
+
+// With no rewrite time, a project waits from its creation, or from its update when creation is missing. A project
+// with no recorded time at all is starved at once and goes ahead of timed starved projects.
+func TestRefreshProjectsMissingTimeStarvation(t *testing.T) {
+	now := pacingStart().Add(9 * time.Hour)
+	every := DefaultPacing().projectEvery
+	updated := now.Add(-2 * every)
+	p := &Project{Slug: "no-created", RewrittenAt: time.Time{}, Created: time.Time{}, Updated: updated}
+	if projectStarved(p, now.Add(-time.Minute), every) {
+		t.Fatal("a project waiting from its update was starved before projectStarveAfter cooldowns")
+	}
+	if !projectStarved(p, now, every) {
+		t.Fatal("a project waiting projectStarveAfter cooldowns from its update was not starved")
+	}
+	untimed := &Project{Slug: "untimed"}
+	if !projectStarved(untimed, now, every) {
+		t.Fatal("a project with no recorded time at all was not starved at once")
+	}
+
+	ctx := context.Background()
+	clock := &pacingClock{now: now}
+	m := &pacingModel{}
+	e := pacingEngine(t, t.TempDir(), clock, m, DefaultPacing())
+	dirtyPacedProject(t, e, "timed", 90, now.Add(-30*24*time.Hour), now.Add(-5*every))
+	if err := e.Store.putEntity(KindProject, "untimed", untimed, &untimed.Tagging, false); err != nil {
+		t.Fatal(err)
+	}
+	untimed = mustProject(t, e, "untimed")
+	untimed.Dirty = true
+	untimed.Updated = time.Time{}
+	if err := e.Store.putEntity(KindProject, "untimed", untimed, &untimed.Tagging, false); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.RefreshProjects(ctx, 1); n != 1 {
+		t.Fatalf("RefreshProjects = %d, want 1", n)
+	}
+	if p := mustProject(t, e, "untimed"); p.Dirty {
+		t.Fatal("a project with no recorded time did not go before a timed starved project")
+	}
+}
+
+// projectRefreshBefore is a strict weak order: irreflexive, asymmetric and transitive over representative projects.
+// Without starvation, ties go by the oldest rewrite, then creation, then slug.
+func TestProjectRefreshBeforeStrictWeakOrder(t *testing.T) {
+	now := pacingStart().Add(9 * time.Hour)
+	every := DefaultPacing().projectEvery
+	due := now.Add(-every)
+	past := now.Add(-30 * 24 * time.Hour)
+	asked := &Project{Slug: "asked", RefreshAsked: true, Relevance: 10, RewrittenAt: due, Created: past}
+	projects := []*Project{
+		asked,
+		{Slug: "starved-low", Relevance: 10, RewrittenAt: now.Add(-5 * every), Created: past},
+		{Slug: "starved-high", Relevance: 90, RewrittenAt: now.Add(-3 * every), Created: past},
+		{Slug: "starved-untimed"},
+		{Slug: "future", Relevance: 10, RewrittenAt: now.Add(every), Created: past},
+		{Slug: "due-high", Relevance: 90, RewrittenAt: due, Created: past},
+		{Slug: "due-low", Relevance: 10, RewrittenAt: due, Created: past},
+		{Slug: "tie-older-rewrite", Relevance: 50, RewrittenAt: now.Add(-2 * every), Created: past},
+		{Slug: "tie-newer-rewrite", Relevance: 50, RewrittenAt: now.Add(-every), Created: past},
+		{Slug: "tie-older-created", Relevance: 50, RewrittenAt: now.Add(-every / 2), Created: past.Add(-24 * time.Hour)},
+		{Slug: "tie-newer-created", Relevance: 50, RewrittenAt: now.Add(-every / 2), Created: past},
+		{Slug: "tie-slug-b", Relevance: 50, RewrittenAt: now.Add(-every / 2), Created: past},
+	}
+	less := func(a, b *Project) bool { return projectRefreshBefore(a, b, now, every) }
+	for i, a := range projects {
+		if less(a, a) {
+			t.Fatalf("%s compares less than itself", a.Slug)
+		}
+		for j, b := range projects {
+			if i == j {
+				continue
+			}
+			if less(a, b) && less(b, a) {
+				t.Fatalf("%s and %s each compare less than the other", a.Slug, b.Slug)
+			}
+		}
+	}
+	for _, a := range projects {
+		for _, b := range projects {
+			if !less(a, b) {
+				continue
+			}
+			for _, c := range projects {
+				if less(b, c) && !less(a, c) {
+					t.Fatalf("not transitive: %s < %s < %s but not %s < %s", a.Slug, b.Slug, c.Slug, a.Slug, c.Slug)
+				}
+			}
+		}
+	}
+	// Ties among non-starved projects of the same relevance: rewrite time, then creation, then slug.
+	for _, pair := range [][2]string{
+		{"tie-older-rewrite", "tie-newer-rewrite"},
+		{"tie-older-created", "tie-newer-created"},
+		{"tie-newer-created", "tie-slug-b"},
+	} {
+		a, b := projectBySlug(t, projects, pair[0]), projectBySlug(t, projects, pair[1])
+		if !less(a, b) || less(b, a) {
+			t.Fatalf("tie-breaker did not put %s before %s", a.Slug, b.Slug)
+		}
+	}
+}
+
+func projectBySlug(t *testing.T, projects []*Project, slug string) *Project {
+	t.Helper()
+	for _, p := range projects {
+		if p.Slug == slug {
+			return p
+		}
+	}
+	t.Fatalf("no project %s", slug)
+	return nil
+}

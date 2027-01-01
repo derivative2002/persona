@@ -146,9 +146,10 @@ func projectWaitStart(p *Project) time.Time {
 	return p.Updated
 }
 
-// projectStarved reports whether p has waited projectStarveAfter cooldowns (or more) since it became due, so it goes
-// ahead of a project with a higher relevance that has only just come due. A project with no recorded time at all has
-// waited longest.
+// projectStarved reports whether p has waited projectStarveAfter cooldowns (or more) since projectWaitStart (its
+// last rewrite, or for a never-rewritten project its creation, or its update when that is missing), so it goes ahead
+// of a project with a higher relevance that has only just come due. A cooldown of zero or less counts as
+// defaultProjectEvery. A project with no recorded time at all has waited longest and is starved at once.
 func projectStarved(p *Project, now time.Time, cooldown time.Duration) bool {
 	start := projectWaitStart(p)
 	if start.IsZero() {
@@ -195,8 +196,9 @@ func projectRefreshBefore(a, b *Project, now time.Time, cooldown time.Duration) 
 // serve, 404 every two minutes) does not cost a call and a log line every round. A project rewritten less than the
 // pacing's project_cooldown ago waits too, still dirty, so the news it gets meanwhile is one rewrite at the end of the
 // cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. A project that has waited
-// projectStarveAfter cooldowns since it became due (from its last rewrite, or for a never-rewritten project from its
-// creation or update) goes ahead of higher-relevance ones so none is starved (projectRefreshBefore).
+// projectStarveAfter cooldowns without a rewrite (since its last rewrite, or for a never-rewritten project since its
+// creation or update; at once when it records no time at all) goes ahead of higher-relevance ones so none is starved
+// (projectRefreshBefore).
 // Only the knowledge base loop calls it.
 func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 	if e.Model == nil {
