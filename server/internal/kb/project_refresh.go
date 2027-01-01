@@ -128,12 +128,74 @@ type projectDigest struct {
 	Keywords   []string        `json:"keywords"`
 }
 
+// projectStarveAfter is how many cooldowns a project may wait without a rewrite before it goes ahead of
+// higher-relevance projects. Without it a project with relevance 0 (never rewritten, or locked: applyTags keeps its
+// relevance) and a lower-relevance one would never be picked while higher ones come due again every cooldown.
+const projectStarveAfter = 2
+
+// projectWaitStart is since when p has been waiting for a rewrite: its last rewrite, or for a project never rewritten
+// (whose first score is written by the rewrite itself) since it was created (its update when the creation time is
+// missing). A zero start is a project with no recorded time at all.
+func projectWaitStart(p *Project) time.Time {
+	if !p.RewrittenAt.IsZero() {
+		return p.RewrittenAt
+	}
+	if !p.Created.IsZero() {
+		return p.Created
+	}
+	return p.Updated
+}
+
+// projectStarved reports whether p has waited projectStarveAfter cooldowns (or more) since it became due, so it goes
+// ahead of a project with a higher relevance that has only just come due. A project with no recorded time at all has
+// waited longest.
+func projectStarved(p *Project, now time.Time, cooldown time.Duration) bool {
+	start := projectWaitStart(p)
+	if start.IsZero() {
+		return true
+	}
+	if cooldown <= 0 {
+		cooldown = defaultProjectEvery
+	}
+	return now.Sub(start) >= projectStarveAfter*cooldown
+}
+
+// projectRefreshBefore orders the dirty projects a round may rewrite: a refresh the owner or the assistant asked for
+// goes first; then starved projects (never rewritten, or waiting projectStarveAfter cooldowns), the longest waiting
+// first; then the rest by relevance. Ties go by the oldest rewrite, creation and slug, so the order is deterministic.
+func projectRefreshBefore(a, b *Project, now time.Time, cooldown time.Duration) bool {
+	if a.RefreshAsked != b.RefreshAsked {
+		return a.RefreshAsked
+	}
+	as, bs := projectStarved(a, now, cooldown), projectStarved(b, now, cooldown)
+	if as != bs {
+		return as
+	}
+	if as {
+		if aw, bw := projectWaitStart(a), projectWaitStart(b); !aw.Equal(bw) {
+			return aw.Before(bw)
+		}
+	}
+	if a.Relevance != b.Relevance {
+		return a.Relevance > b.Relevance
+	}
+	if !a.RewrittenAt.Equal(b.RewrittenAt) {
+		return a.RewrittenAt.Before(b.RewrittenAt)
+	}
+	if !a.Created.Equal(b.Created) {
+		return a.Created.Before(b.Created)
+	}
+	return a.Slug < b.Slug
+}
+
 // RefreshProjects updates projects with news, including summaries when enabled. It returns the number refreshed
 // and makes at most max model calls, including failures. A project whose rewrite failed waits like a chat
 // whose compression failed (retryWait), so a model that keeps failing (2026-11-08: a model name the endpoint did not
 // serve, 404 every two minutes) does not cost a call and a log line every round. A project rewritten less than the
 // pacing's project_cooldown ago waits too, still dirty, so the news it gets meanwhile is one rewrite at the end of the
-// cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. Only the knowledge base loop calls it.
+// cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. A project never rewritten, or
+// waiting projectStarveAfter cooldowns, goes ahead of higher-relevance ones so none is starved (projectRefreshBefore).
+// Only the knowledge base loop calls it.
 func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 	if e.Model == nil {
 		return 0
@@ -153,10 +215,7 @@ func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 	}
 	e.retries().projects.keep(live) // done, merged or gone in the meantime
 	sort.Slice(dirty, func(i, j int) bool {
-		if dirty[i].RefreshAsked != dirty[j].RefreshAsked {
-			return dirty[i].RefreshAsked
-		}
-		return dirty[i].Relevance > dirty[j].Relevance
+		return projectRefreshBefore(dirty[i], dirty[j], now, pace.projectEvery)
 	})
 	n, calls := 0, 0
 	for _, p := range dirty {
