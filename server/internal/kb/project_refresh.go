@@ -161,7 +161,8 @@ func projectStarved(p *Project, now time.Time, cooldown time.Duration) bool {
 }
 
 // projectRefreshBefore orders the dirty projects a round may rewrite: a refresh the owner or the assistant asked for
-// goes first; then starved projects (never rewritten, or waiting projectStarveAfter cooldowns), the longest waiting
+// goes first; then starved projects (waiting projectStarveAfter cooldowns since their last rewrite, or for a project
+// never rewritten since it was created or updated, and at once when it records no time at all), the longest waiting
 // first; then the rest by relevance. Ties go by the oldest rewrite, creation and slug, so the order is deterministic.
 func projectRefreshBefore(a, b *Project, now time.Time, cooldown time.Duration) bool {
 	if a.RefreshAsked != b.RefreshAsked {
@@ -193,8 +194,9 @@ func projectRefreshBefore(a, b *Project, now time.Time, cooldown time.Duration) 
 // whose compression failed (retryWait), so a model that keeps failing (2026-11-08: a model name the endpoint did not
 // serve, 404 every two minutes) does not cost a call and a log line every round. A project rewritten less than the
 // pacing's project_cooldown ago waits too, still dirty, so the news it gets meanwhile is one rewrite at the end of the
-// cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. A project never rewritten, or
-// waiting projectStarveAfter cooldowns, goes ahead of higher-relevance ones so none is starved (projectRefreshBefore).
+// cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. A project that has waited
+// projectStarveAfter cooldowns since it became due (from its last rewrite, or for a never-rewritten project from its
+// creation or update) goes ahead of higher-relevance ones so none is starved (projectRefreshBefore).
 // Only the knowledge base loop calls it.
 func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 	if e.Model == nil {
